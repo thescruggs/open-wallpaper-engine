@@ -577,7 +577,12 @@ the persisted, normalised canvas:
    "x": 0.0, "y": 0.4, "w": 0.05, "h": 0.3, "rotation": 90, "reverse": false, "layout": "line"}]}}
 ```
 
-`{"canvas": {"version": 1, "placements": []}}` when nothing is stored.
+`{"canvas": {"version": 1, "placements": [], "zone_names": []}}` when nothing
+is stored. *Zone names* (additive): the answer always carries
+`"zone_names"` (possibly `[]`), the user's names for zones
+(`[{"device", "zone", "zone_name", "name"}]`, display only;
+`LED_PROTOCOL_V1.md` §Canvas file). A daemon older than this (release 18 and
+before) answers without the key; a client reads that as no names.
 Every placement always carries `label`, `first` and `count` (canvas parts:
 a labelled LED sub-range of a zone, `count` 0 = to the end of the zone,
 `first: 0, count: 0` = the whole zone; `LED_PROTOCOL_V1.md` §Canvas file),
@@ -590,7 +595,14 @@ validates and normalises with `kwe-led-protocol` (`rotation`, `reverse`,
 whole-zone behaviour; coordinates up to 0.001 outside the frame are clamped
 in), checks the encoded size (≤ 64 KiB), persists,
 forwards, and answers the effective canvas in the `led.canvas.get` shape.
-The whole canvas is replaced; `placements: []` clears it. Errors:
+The whole canvas is replaced; `placements: []` clears it. `zone_names` may
+be absent (= no names, so a set without it clears them too). A daemon
+older than zone names rejects the key as an unknown field
+(`invalid_params`), so **clients must not send `zone_names` while the list
+is empty** — the manager leaves it off the wire then, and an older daemon
+keeps accepting every canvas without names. Name errors (`invalid_params`):
+empty or > 80-char `name`, zone ≥ 64, a duplicate `(device, zone)`, > 256
+entries, unknown fields, or the whole encoding over 64 KiB. Errors:
 `invalid_params` (with `detail`) for unknown params or canvas fields,
 version ≠ 1, any placement bound (also `label` > 80 chars, `first` > 8191,
 `count` > 8192), a duplicate `(device, zone, first)` (`detail` "placement

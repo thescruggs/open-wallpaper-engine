@@ -41,6 +41,11 @@
 // (device, zone, first); parts of one zone never overlap. The three fields
 // are left off the wire for a whole-zone placement without a label, so a
 // daemon from before parts keeps accepting such canvases.
+//
+// Channel names: the canvas also carries the user's names for zones
+// (`zone_names`), edited with setChannelName and written by the same
+// debounced led.canvas.set; the key is left off the wire while no zone is
+// named, so an older daemon keeps accepting the canvas.
 class LedSyncClient final : public QObject {
     Q_OBJECT
     // "loading" (no answer yet), "ready", "unsupported" (older daemon without
@@ -146,6 +151,8 @@ public:
     // Part bounds of the daemon contract.
     static constexpr int MaxPartFirst = 8191;
     static constexpr int MaxPartCount = 8192;
+    // Protocol MAX_ZONE_NAMES.
+    static constexpr int MaxZoneNames = 256;
 
     explicit LedSyncClient(QString socketPath, QObject *parent = nullptr);
 
@@ -257,6 +264,17 @@ public:
     // Rewrites the zone_name of every part of the zone to the listed
     // zone's current name.
     Q_INVOKABLE void relinkPlacement(const QString &device, int zone);
+    // Channel (zone) names: the user's name for a zone, independent of its
+    // placements (canvas `zone_names`, display only). channelName is "" when
+    // the zone has none or its entry is stale (made for a zone OpenRGB now
+    // lists under another name: the entry is kept untouched until renamed).
+    Q_INVOKABLE QString channelName(const QString &device, int zone) const;
+    Q_INVOKABLE bool isChannelNameStale(const QString &device, int zone) const;
+    // Sets the name (trimmed, cut to 80 code points); "" removes it.
+    // Entries of other zones, unplugged devices included, are kept.
+    // Ignored until the canvas is loaded.
+    Q_INVOKABLE void setChannelName(const QString &device, int zone, const QString &name);
+    Q_INVOKABLE void clearChannelName(const QString &device, int zone) { setChannelName(device, zone, {}); }
     // Flashes the zone, or only LEDs [first, first + count) of it (count 0
     // = to the end) when first > 0 or count > 0.
     Q_INVOKABLE void identify(const QString &device, int zone, int first = 0, int count = 0);
@@ -310,6 +328,7 @@ private:
     bool writesPending() const;
     void editCanvas(QJsonArray placements);
     int placementIndex(const QString &device, int zone, int first) const;
+    int zoneNameIndex(const QString &device, int zone) const;
     QString zoneNameFor(const QString &device, int zone) const;
     // The listed zone's LED count, or -1 (device or zone not listed).
     int zoneLeds(const QString &device, int zone) const;
@@ -368,6 +387,10 @@ private:
     QString m_canvasState = QStringLiteral("idle");
     QJsonArray m_canvasConfirmed;
     QJsonArray m_canvasLocal;
+    // Canvas `zone_names` (confirmed / local), [{device, zone, zone_name,
+    // name}]; sent only while non-empty.
+    QJsonArray m_zoneNamesConfirmed;
+    QJsonArray m_zoneNamesLocal;
     QStringList m_placementKeys;
     int m_canvasRevision = 0;
     bool m_canvasDirty = false;

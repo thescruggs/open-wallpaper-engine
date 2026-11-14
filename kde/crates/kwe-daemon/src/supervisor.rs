@@ -4921,6 +4921,7 @@ mod tests {
         let root = temporary_directory("led-canvas");
         let file = root.join("state").join(crate::led_canvas::CANVAS_FILE);
         let canvas = Canvas {
+            zone_names: Vec::new(),
             version: 1,
             placements: vec![Placement {
                 device: "0123456789abcdef".into(),

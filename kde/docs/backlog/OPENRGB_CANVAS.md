@@ -125,6 +125,14 @@ Status (2026-11-14, all uncommitted, not packaged or installed):
     `identify`; polls `led.status` only while the page is shown (same rule
     as Settings).
   - Per-device enable stays in Settings; the Lighting tab links to it.
+- **C3b — feedback after release 18 (2026-11-14).** *Done (uncommitted
+  at handoff).* Rotation/Ring now turn/square the rectangle (UI geometry
+  only); properties nested under the selected row with an expand toggle
+  (old separate panel removed); channel names (`zone_names` in the canvas,
+  additive, omitted from files and the wire while empty; display only);
+  `kwe-lighting-page-test` drives the real page offscreen. Device names
+  were not added (they would need their own canvas entries keyed by device
+  id; not trivial enough to fold in).
 - **C4 — segments.** Placements may name a segment of a zone (one ARGB
   header with several daisy-chained fans). Depends on Part B being usable,
   since segments only make sense with the right LED count.

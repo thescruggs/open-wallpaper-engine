@@ -35,9 +35,10 @@ target_link_libraries(kwe-settings-client-test PRIVATE Qt6::Core Qt6::Network Qt
 add_test(NAME kwe-settings-client-test COMMAND kwe-settings-client-test)
 
 # OpenRGB L4: led.status / led.reprobe / settings.set {led} against a fake
-# daemon socket.
+# daemon socket (fakeleddaemon.h, shared with the Lighting page test).
 qt_add_executable(kwe-led-sync-client-test
     ledsyncclienttest.cpp
+    fakeleddaemon.h
     ../src/ledsyncclient.cpp
     ../src/ledsyncclient.h
 )
@@ -151,3 +152,28 @@ if(KWE_QMLTESTRUNNER)
 else()
     message(WARNING "Qt 6 qmltestrunner not found: kwe-unsubscribe-dialog-qmltest is not registered")
 endif()
+
+# Lighting page interaction test: the real LightingPage.qml and
+# PlacementItem.qml compiled into this test's own QML module (qmlcachegen,
+# like the manager) and driven offscreen against FakeLedDaemon.
+qt_add_executable(kwe-lighting-page-test
+    lightingpagetest.cpp
+    fakeleddaemon.h
+    ../src/ledsyncclient.cpp
+    ../src/ledsyncclient.h
+)
+set_source_files_properties(../qml/LightingPage.qml PROPERTIES QT_RESOURCE_ALIAS LightingPage.qml)
+set_source_files_properties(../qml/PlacementItem.qml PROPERTIES QT_RESOURCE_ALIAS PlacementItem.qml)
+set_source_files_properties(lighting/LightingHarness.qml PROPERTIES QT_RESOURCE_ALIAS LightingHarness.qml)
+qt_add_qml_module(kwe-lighting-page-test
+    URI KweLightingTest
+    VERSION 1.0
+    NO_IMPORT_SCAN
+    QML_FILES
+        ../qml/LightingPage.qml
+        ../qml/PlacementItem.qml
+        lighting/LightingHarness.qml
+)
+target_link_libraries(kwe-lighting-page-test PRIVATE
+    Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Test)
+add_test(NAME kwe-lighting-page-test COMMAND kwe-lighting-page-test -platform offscreen)

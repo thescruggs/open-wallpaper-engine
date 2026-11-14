@@ -1525,6 +1525,7 @@ fn restore_saved_pass_restores_leftovers_and_is_quiet_otherwise() {
 
 fn canvas_file(path: &Path, placements: Vec<Placement>) {
     let bytes = encode_canvas_file(&Canvas {
+        zone_names: Vec::new(),
         version: 1,
         placements,
     })

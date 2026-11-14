@@ -172,6 +172,36 @@ std::optional<QJsonArray> parsedCanvas(const QJsonObject &result) {
     return out;
 }
 
+// The `zone_names` of a daemon canvas answer: invalid entries and
+// duplicates (device, zone) are skipped, at most MaxZoneNames are kept. An
+// answer from a daemon older than zone names has none.
+QJsonArray parsedZoneNames(const QJsonObject &canvas) {
+    QJsonArray out;
+    QSet<QString> seen;
+    for (const auto &value : canvas.value(QStringLiteral("zone_names")).toArray()) {
+        if (out.size() >= LedSyncClient::MaxZoneNames)
+            break;
+        const auto entry = value.toObject();
+        const auto device = entry.value(QStringLiteral("device")).toString();
+        const int zone = entry.value(QStringLiteral("zone")).toInt(-1);
+        const auto name = LedSyncClient::cutCodePoints(entry.value(QStringLiteral("name")).toString().trimmed());
+        if (!deviceIdPattern().match(device).hasMatch() || zone < 0 || zone > LedSyncClient::MaxZoneIndex
+            || name.isEmpty())
+            continue;
+        const auto key = device + QLatin1Char('/') + QString::number(zone);
+        if (seen.contains(key))
+            continue;
+        seen.insert(key);
+        out.push_back(QJsonObject{
+            {QStringLiteral("device"), device},
+            {QStringLiteral("zone"), zone},
+            {QStringLiteral("zone_name"),
+             LedSyncClient::cutCodePoints(entry.value(QStringLiteral("zone_name")).toString())},
+            {QStringLiteral("name"), name}});
+    }
+    return out;
+}
+
 // Same placements in the same order; geometry within GeometryTolerance.
 bool sameCanvas(const QJsonArray &a, const QJsonArray &b) {
     if (a.size() != b.size())
@@ -1002,6 +1032,73 @@ QString LedSyncClient::zoneNameFor(const QString &device, int zone) const {
     return {};
 }
 
+int LedSyncClient::zoneNameIndex(const QString &device, int zone) const {
+    for (qsizetype i = 0; i < m_zoneNamesLocal.size(); ++i) {
+        const auto entry = m_zoneNamesLocal.at(i).toObject();
+        if (entry.value(QStringLiteral("device")).toString() == device
+            && entry.value(QStringLiteral("zone")).toInt(-1) == zone)
+            return int(i);
+    }
+    return -1;
+}
+
+bool LedSyncClient::isChannelNameStale(const QString &device, int zone) const {
+    const int index = zoneNameIndex(device, zone);
+    if (index < 0)
+        return false;
+    const auto stored = m_zoneNamesLocal.at(index).toObject().value(QStringLiteral("zone_name")).toString();
+    const auto listed = zoneNameFor(device, zone);
+    // Same rule as a placement's zone_name: "" (either side) is a wildcard.
+    return !stored.isEmpty() && !listed.isEmpty() && cutCodePoints(listed) != stored;
+}
+
+QString LedSyncClient::channelName(const QString &device, int zone) const {
+    const int index = zoneNameIndex(device, zone);
+    if (index < 0 || isChannelNameStale(device, zone))
+        return {};
+    return m_zoneNamesLocal.at(index).toObject().value(QStringLiteral("name")).toString();
+}
+
+void LedSyncClient::setChannelName(const QString &device, int zone, const QString &name) {
+    if (m_canvasState != QStringLiteral("ready") || !deviceIdPattern().match(device).hasMatch()
+        || zone < 0 || zone > MaxZoneIndex)
+        return;
+    const auto cut = cutCodePoints(name.trimmed());
+    const int index = zoneNameIndex(device, zone);
+    auto next = m_zoneNamesLocal;
+    if (cut.isEmpty()) {
+        if (index < 0)
+            return;
+        next.removeAt(index);
+    } else {
+        // The listed zone's name ties the entry to this zone (staleness);
+        // unknown (not listed): what the entry already carried.
+        QString zoneName = cutCodePoints(zoneNameFor(device, zone));
+        if (zoneName.isEmpty() && index >= 0)
+            zoneName = m_zoneNamesLocal.at(index).toObject().value(QStringLiteral("zone_name")).toString();
+        const QJsonObject entry{{QStringLiteral("device"), device},
+                                {QStringLiteral("zone"), zone},
+                                {QStringLiteral("zone_name"), zoneName},
+                                {QStringLiteral("name"), cut}};
+        if (index >= 0) {
+            if (m_zoneNamesLocal.at(index).toObject() == entry)
+                return;
+            next.replace(index, entry);
+        } else {
+            if (next.size() >= MaxZoneNames) {
+                setCanvasError(tr("At most %1 channels can be named.").arg(MaxZoneNames));
+                return;
+            }
+            next.push_back(entry);
+        }
+    }
+    m_zoneNamesLocal = next;
+    m_canvasDirty = true;
+    canvasEdited();
+    setCanvasBusy(true);
+    m_canvasDebounce.start();
+}
+
 void LedSyncClient::loadCanvas() {
     if ((m_inFlight && m_current.kind == Kind::CanvasGet) || hasQueued(Kind::CanvasGet))
         return;
@@ -1293,9 +1390,12 @@ void LedSyncClient::flushCanvas() {
     QJsonArray wire;
     for (const auto &value : m_canvasLocal)
         wire.push_back(wirePlacement(value.toObject()));
-    const QJsonObject params{
-        {QStringLiteral("canvas"),
-         QJsonObject{{QStringLiteral("version"), 1}, {QStringLiteral("placements"), wire}}}};
+    QJsonObject canvas{{QStringLiteral("version"), 1}, {QStringLiteral("placements"), wire}};
+    // A daemon older than zone names rejects the key (unknown field), so it
+    // is sent only while there is a name; absent = no names.
+    if (!m_zoneNamesLocal.isEmpty())
+        canvas.insert(QStringLiteral("zone_names"), m_zoneNamesLocal);
+    const QJsonObject params{{QStringLiteral("canvas"), canvas}};
     // The whole canvas is sent each time, so one queued write is enough:
     // a newer edit replaces the older queued one.
     for (auto &queued : m_queue) {
@@ -1346,6 +1446,7 @@ void LedSyncClient::applyCanvasAnswer(Kind kind, const QJsonObject &result,
         return;
     }
     m_canvasConfirmed = *parsed;
+    m_zoneNamesConfirmed = parsedZoneNames(result.value(QStringLiteral("canvas")).toObject());
     if (kind == Kind::CanvasSet)
         setCanvasError({});
     else if (m_canvasState != QStringLiteral("ready") && m_canvasError.isEmpty())
@@ -1360,8 +1461,10 @@ void LedSyncClient::settleCanvas() {
         || (m_inFlight && m_current.kind == Kind::CanvasSet);
     // A value-equal answer (f32 round trip) changes nothing: no signal, so
     // a drag that started meanwhile is not disturbed.
-    if (!pending && !sameCanvas(m_canvasLocal, m_canvasConfirmed)) {
+    if (!pending
+        && (!sameCanvas(m_canvasLocal, m_canvasConfirmed) || m_zoneNamesLocal != m_zoneNamesConfirmed)) {
         m_canvasLocal = m_canvasConfirmed;
+        m_zoneNamesLocal = m_zoneNamesConfirmed;
         canvasEdited();
     }
     setCanvasBusy(pending);

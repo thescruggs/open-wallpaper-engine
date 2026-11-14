@@ -979,6 +979,7 @@ fn placement(device: &str, zone: u32, name: &str, x: f32, w: f32) -> Placement {
 
 fn write_canvas(path: &std::path::Path, placements: Vec<Placement>) {
     let bytes = encode_canvas_file(&Canvas {
+        zone_names: Vec::new(),
         version: 1,
         placements,
     })

@@ -67,6 +67,16 @@ mod tests {
         let good = dir.join("c.json");
         std::fs::write(&good, br#"{"version":1,"placements":[]}"#).unwrap();
         assert!(read_canvas_file(&good).unwrap().is_empty());
+        // Zone names (display only) decode and change no mapping.
+        let named = dir.join("named.json");
+        std::fs::write(
+            &named,
+            br#"{"version":1,"placements":[{"device":"0123456789abcdef","zone":0,"zone_name":"Channel A1","x":0,"y":0,"w":1,"h":0.1}],"zone_names":[{"device":"0123456789abcdef","zone":0,"zone_name":"Channel A1","name":"Case front"}]}"#,
+        )
+        .unwrap();
+        let canvas = read_canvas_file(&named).unwrap();
+        assert_eq!(canvas.placements.len(), 1);
+        assert_eq!(canvas.zone_names[0].name, "Case front");
 
         assert_eq!(
             read_canvas_file(&dir.join("missing")).unwrap_err(),

@@ -21,14 +21,18 @@ import org.kde.kirigami as Kirigami
 Item {
     id: item
 
-    // The model's current placement. While a move or resize is in
-    // progress a refresh (a save answer, another edit) is held back and
-    // applied on release, so it never disturbs the drag.
+    // The model's current placement. Its rotation, order and layout are
+    // drawn as they change, always. Only the rectangle is held while a move
+    // or resize is in progress: a refresh (a save answer, another edit) then
+    // reaches the geometry on release, so it never disturbs the drag.
     required property var livePlacement
     property var placement: ({})
     Component.onCompleted: placement = livePlacement
     onLivePlacementChanged: if (!dragging) placement = livePlacement
     onDraggingChanged: if (!dragging) placement = livePlacement
+    // Drawing state, straight from the model (never held).
+    readonly property int ledRotation: livePlacement.rotation || 0
+    readonly property bool ledReverse: livePlacement.reverse === true
     required property real frameWidth
     required property real frameHeight
     // "single" | "line" | "ring" | "matrix"
@@ -81,9 +85,9 @@ Item {
     readonly property int ledCount: partLeds > 0 ? partLeds
         : partLeds === 0 ? 1
         : zone !== null ? Math.max(1, zone.leds) : 8
-    readonly property bool firstAtEnd: (placement.rotation === 180 || placement.rotation === 270) !== (placement.reverse === true)
+    readonly property bool firstAtEnd: (ledRotation === 180 || ledRotation === 270) !== ledReverse
     // A line's axis comes from the rotation, as in the worker.
-    readonly property bool lineHorizontal: placement.rotation !== 90 && placement.rotation !== 270
+    readonly property bool lineHorizontal: ledRotation !== 90 && ledRotation !== 270
     // The second LED: between the first LED's colour and the others', so
     // the running direction shows on a line and a ring alike.
     readonly property color secondColor: Qt.tint(Kirigami.Theme.highlightColor,
@@ -147,6 +151,7 @@ Item {
                 readonly property bool first: item.firstAtEnd ? index === lineRepeater.count - 1 : index === 0
                 readonly property bool second: lineRepeater.count > 2
                     && (item.firstAtEnd ? index === lineRepeater.count - 2 : index === 1)
+                objectName: first ? "firstLed" : ""
                 width: first ? leds.dot * 1.6 : leds.dot
                 height: width
                 radius: width / 2
@@ -164,9 +169,10 @@ Item {
             model: item.shape === "ring" ? Math.min(item.ledCount, 48) : 0
             delegate: Rectangle {
                 required property int index
-                readonly property real angle: (item.placement.rotation - 90
-                    + (item.placement.reverse ? -1 : 1) * index * 360 / ringRepeater.count) * Math.PI / 180
+                readonly property real angle: (item.ledRotation - 90
+                    + (item.ledReverse ? -1 : 1) * index * 360 / ringRepeater.count) * Math.PI / 180
                 readonly property bool first: index === 0
+                objectName: first ? "firstLed" : ""
                 width: first ? leds.dot * 1.6 : leds.dot
                 height: width
                 radius: width / 2
@@ -185,8 +191,8 @@ Item {
             id: ringArrow
             anchors.fill: parent
             visible: item.shape === "ring" && ringRepeater.count > 1
-            readonly property real startAngle: ((item.placement.rotation || 0) - 90) * Math.PI / 180
-            readonly property real sweep: (item.placement.reverse ? -1 : 1)
+            readonly property real startAngle: (item.ledRotation - 90) * Math.PI / 180
+            readonly property real sweep: (item.ledReverse ? -1 : 1)
                 * Math.min(Math.PI / 2, Math.max(Math.PI / 6, 2 * Math.PI / Math.max(1, ringRepeater.count) * 2))
             readonly property color strokeColor: Kirigami.Theme.positiveTextColor
             readonly property var paintKey: [width, height, startAngle, sweep, leds.dot, visible, strokeColor]
@@ -240,7 +246,7 @@ Item {
             id: matrixGrid
             visible: item.shape === "matrix"
             anchors.centerIn: parent
-            readonly property bool turned: item.placement.rotation === 90 || item.placement.rotation === 270
+            readonly property bool turned: item.ledRotation === 90 || item.ledRotation === 270
             readonly property int baseColumns: item.zone !== null && item.zone.matrixWidth > 0
                 ? item.zone.matrixWidth : Math.max(1, Math.ceil(Math.sqrt(item.ledCount)))
             readonly property int baseRows: item.zone !== null && item.zone.matrixHeight > 0

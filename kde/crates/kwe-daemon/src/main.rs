@@ -2627,7 +2627,11 @@ mod tests {
         let (ok, result) =
             process_with_supervisor(r#"{"version":1,"method":"led.canvas.get"}"#, &handle);
         assert!(ok, "{result}");
-        assert_eq!(result, json!({"canvas": {"version": 1, "placements": []}}));
+        // `zone_names` is always answered (possibly empty).
+        assert_eq!(
+            result,
+            json!({"canvas": {"version": 1, "placements": [], "zone_names": []}})
+        );
         let placement = json!({"device":"0123456789abcdef","zone":0,"zone_name":"Channel A1",
             "x":0.0,"y":0.0,"w":1.0,"h":0.1,"rotation":0,"reverse":false,"layout":"auto"});
         let set = json!({"version":1,"method":"led.canvas.set",
@@ -2643,7 +2647,7 @@ mod tests {
         answered["count"] = json!(0);
         assert_eq!(
             result,
-            json!({"canvas": {"version": 1, "placements": [answered]}})
+            json!({"canvas": {"version": 1, "placements": [answered], "zone_names": []}})
         );
         let (ok, got) = process_with_supervisor(
             r#"{"version":1,"method":"led.canvas.get","params":{}}"#,
@@ -2700,6 +2704,18 @@ mod tests {
             json!({"canvas": {"version": 1, "placements": [
                 {"device":"0123456789abcdef","zone":0,"zone_name":"","label":"l".repeat(81),
                  "x":0,"y":0,"w":1,"h":1}]}}),
+            // Zone names: bounds, duplicates, unknown fields.
+            json!({"canvas": {"version": 1, "zone_names": [
+                {"device":"0123456789abcdef","zone":0,"zone_name":"","name":""}]}}),
+            json!({"canvas": {"version": 1, "zone_names": [
+                {"device":"0123456789abcdef","zone":0,"zone_name":"","name":"n".repeat(81)}]}}),
+            json!({"canvas": {"version": 1, "zone_names": [
+                {"device":"0123456789abcdef","zone":64,"zone_name":"","name":"x"}]}}),
+            json!({"canvas": {"version": 1, "zone_names": [
+                {"device":"0123456789abcdef","zone":0,"zone_name":"","name":"a"},
+                {"device":"0123456789abcdef","zone":0,"zone_name":"","name":"b"}]}}),
+            json!({"canvas": {"version": 1, "zone_names": [
+                {"device":"0123456789abcdef","zone":0,"zone_name":"","name":"x","extra":1}]}}),
         ] {
             let request = json!({"version":1,"method":"led.canvas.set","params":bad}).to_string();
             let (ok, result) = process_with_supervisor(&request, &handle);
@@ -2738,6 +2754,19 @@ mod tests {
             ),
             (json!("Graphics Card Under"), json!(7), json!(0))
         );
+        let (_, got) =
+            process_with_supervisor(r#"{"version":1,"method":"led.canvas.get"}"#, &handle);
+        assert_eq!(got, result);
+        // Zone names: carried by set and get, with or without placements.
+        let names = json!([
+            {"device":"0123456789abcdef","zone":0,"zone_name":"Channel A1","name":"Case front"},
+            {"device":"0123456789abcdef","zone":3,"zone_name":"","name":"Pump"}]);
+        let set = json!({"version":1,"method":"led.canvas.set",
+            "params":{"canvas":{"version":1,"placements":[example.clone()],"zone_names":names}}});
+        let (ok, result) = process_with_supervisor(&set.to_string(), &handle);
+        assert!(ok, "{result}");
+        assert_eq!(result["canvas"]["zone_names"], names);
+        assert_eq!(result["canvas"]["placements"][0], example);
         let (_, got) =
             process_with_supervisor(r#"{"version":1,"method":"led.canvas.get"}"#, &handle);
         assert_eq!(got, result);

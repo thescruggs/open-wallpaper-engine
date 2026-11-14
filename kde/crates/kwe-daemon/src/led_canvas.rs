@@ -184,6 +184,7 @@ mod tests {
             ..placement(2)
         };
         let canvas = Canvas {
+            zone_names: Vec::new(),
             version: 1,
             placements: vec![placement(0), overshoot, front.clone(), gpu.clone()],
         };
@@ -211,11 +212,50 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
+    /// A file written by release 18 (parts, no zone names) loads unchanged
+    /// and is rewritten byte-identically; names are persisted and reloaded,
+    /// and a names-only canvas tells the worker `null` (nothing placed).
+    #[test]
+    fn release_18_files_load_unchanged_and_zone_names_persist() {
+        let dir = directory("r18");
+        let release_18 = b"{\"version\":1,\"placements\":[{\"device\":\"0123456789abcdef\",\"zone\":0,\"zone_name\":\"Channel A1\",\"label\":\"Front Panel\",\"count\":7,\"x\":0.02,\"y\":0.1,\"w\":0.06,\"h\":0.6,\"rotation\":90,\"reverse\":false,\"layout\":\"line\"},{\"device\":\"0123456789abcdef\",\"zone\":0,\"zone_name\":\"Channel A1\",\"label\":\"Graphics Card Under\",\"first\":7,\"x\":0.25,\"y\":0.88,\"w\":0.5,\"h\":0.07,\"rotation\":0,\"reverse\":false,\"layout\":\"line\"}]}\n";
+        fs::write(dir.join(CANVAS_FILE), release_18).unwrap();
+        let mut store = CanvasStore::open(&dir);
+        assert_eq!(store.canvas().placements.len(), 2);
+        assert!(store.canvas().zone_names.is_empty());
+        let same = store.canvas().clone();
+        store.set(&same).unwrap();
+        assert_eq!(
+            fs::read(dir.join(CANVAS_FILE)).unwrap(),
+            release_18.to_vec()
+        );
+        assert_eq!(invalid_siblings(&dir), 0);
+
+        let mut named = same.clone();
+        named.zone_names = vec![kwe_led_protocol::ZoneName {
+            device: "0123456789abcdef".into(),
+            zone: 0,
+            zone_name: "Channel A1".into(),
+            name: "Case front".into(),
+        }];
+        store.set(&named).unwrap();
+        assert_eq!(CanvasStore::open(&dir).canvas(), &named);
+        let names_only = Canvas {
+            placements: Vec::new(),
+            ..named
+        };
+        store.set(&names_only).unwrap();
+        assert!(store.worker_path().is_none());
+        assert_eq!(CanvasStore::open(&dir).canvas(), &names_only);
+        fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn invalid_set_changes_nothing() {
         let dir = directory("invalid");
         let mut store = CanvasStore::open(&dir);
         let good = Canvas {
+            zone_names: Vec::new(),
             version: 1,
             placements: vec![placement(0)],
         };
@@ -224,10 +264,12 @@ mod tests {
         let mut bad = placement(1);
         bad.rotation = 45;
         let duplicate = Canvas {
+            zone_names: Vec::new(),
             version: 1,
             placements: vec![placement(0), placement(0)],
         };
         let overlap = Canvas {
+            zone_names: Vec::new(),
             version: 1,
             placements: vec![
                 Placement {
@@ -242,12 +284,14 @@ mod tests {
         };
         for canvas in [
             Canvas {
+                zone_names: Vec::new(),
                 version: 1,
                 placements: vec![placement(0), bad],
             },
             duplicate,
             overlap,
             Canvas {
+                zone_names: Vec::new(),
                 version: 2,
                 placements: vec![],
             },
@@ -279,6 +323,7 @@ mod tests {
             assert_eq!(invalid_siblings(&dir), 1, "{label}: kept for diagnosis");
             // The next set writes a fresh file.
             let canvas = Canvas {
+                zone_names: Vec::new(),
                 version: 1,
                 placements: vec![placement(0)],
             };

@@ -183,10 +183,34 @@ enabled; turning sync off while the tab is open falls back to Settings.
   release through a debounced whole-canvas `led.canvas.set`; a save answer
   arriving mid-drag is held until release, and pending edits are sent
   (bounded, 1.5 s) when the manager quits.
-- **Side list** (bottom on narrow windows): devices → zones → strips. A
-  zone shows its name (or its whole-zone label, with the zone name below),
-  type, LED count and "Placed"/"Not placed" in text; "Place" adds a default
-  rectangle for the zone's shape. A split zone shows "N strips" and lists
+- **Side list** (bottom on narrow windows): devices → channels (zones) →
+  strips. A channel shows the user's channel name (else its whole-zone
+  label, else OpenRGB's zone name) as its title, with OpenRGB's name below
+  when the title differs, then type, LED count and "Placed"/"Not placed"
+  in text; "Place" adds a default rectangle for the zone's shape. Every
+  channel row, placed or not, has a "Rename channel…" button: a small
+  dialog (prefilled, Return applies) with Rename / Reset name / Cancel.
+  Names are stored in the canvas (`zone_names`), independent of placements
+  and splits, and kept for unplugged devices. Canvas labels and accessible
+  names fall back strip label → channel name (+ LED range for a strip) →
+  "Device — OpenRGB zone name"; the split dialog's title uses the channel
+  name. A name given to a zone OpenRGB now lists under another name is
+  stale: the OpenRGB name is shown and the entry is kept until renamed.
+- **Properties nested in the list** (since 2026-11-14): the selected
+  channel or strip shows its properties directly under its row; there is
+  no separate panel. Selecting a row — in the list or by clicking it on
+  the canvas — expands its properties and scrolls the row into view; the
+  selected row's chevron toggle (a real button announced as expanded /
+  collapsed) collapses and expands them without deselecting; other rows
+  stay collapsed, and a new selection always opens expanded. A placed
+  channel or strip shows the properties below; an unplaced channel shows
+  "Not placed" with Place, Split into strips…, Rename channel… and
+  Identify; a split channel's own row shows its strips summary with Edit
+  strips…, Merge into one, Rename channel… and Identify. Selecting on the
+  canvas keeps the keyboard focus on the canvas (arrows move, Shift+arrows
+  resize); selecting in the list keeps it in the list. The strip rows of a
+  channel are rebuilt only when its set of strips changes, so an open
+  panel survives every edit and save answer. A split zone shows "N strips" and lists
   its strips indented, each with its label (fallback: zone name plus the
   range), its 1-based LED range ("LEDs 8–19") and "Placed" / "Placed,
   shortened to the zone" / "Ignored by LED sync"; LEDs in no strip are
@@ -213,8 +237,8 @@ enabled; turning sync off while the tab is open falls back to Settings.
   with a readable reason instead of a failed save. A whole-zone placement
   without a name is sent without `label`/`first`/`count`, so a daemon from
   before parts keeps accepting such layouts.
-- **Selected strip or zone**: name (the label; empty = zone name — this is
-  also the quick rename of a whole-zone placement), LEDs (read-only, e.g.
+- **Properties of a placed strip or channel**: name (the label; empty =
+  channel name), LEDs (read-only, e.g.
   "LEDs 8–19 of 19", with "Split into strips…"/"Edit strips…"), rotation
   (0/90/180/270°), shape (Auto / Line / Ring; replaced by "One block" text
   for single-type zones and 1-LED zones or strips), reverse LED order, a
@@ -224,18 +248,34 @@ enabled; turning sync off while the tab is open falls back to Settings.
   explanation for a device excluded in Settings), Remove (a strip's LEDs
   then take the whole wallpaper; "Edit strips…" adds it back). Selecting a
   split zone itself lists its strips and the LEDs in none, with "Edit
-  strips…", "Merge into one zone" and Identify for the whole zone. A line whose rectangle runs the other way
-  than its rotation's axis shows a small hint ("The LEDs run across the
-  short side — rotate to run them along it") with a one-click Rotate
-  (0↔90°, 180↔270°); rotation is never changed silently. "Reset all…" asks
-  for confirmation first.
+  strips…", "Merge into one zone" and Identify for the whole zone. The
+  controls are set from the placement whenever it changes (never left on a
+  binding a user activation could break), and the canvas draws rotation,
+  order and shape straight from the model (only the rectangle is held
+  during a drag). *The rectangle follows the choice* (UI geometry only; the
+  worker's mapping is unchanged): choosing a rotation on the other axis
+  (0/180° ↔ 90/270°) turns a rectangle that runs along the old axis — its
+  on-screen width and height swap about its centre, so a strip keeps its
+  on-screen length and thickness (clamped inside the frame); choosing Ring
+  makes the rectangle a square on screen with side ≈ the strip's on-screen
+  length ÷ π (at least 8 % of the frame height, at most what fits),
+  centred on the old one; going back from Ring to Line/Auto gives a strip
+  about as long as the ring's circumference along the rotation's axis
+  (capped to the frame). A rectangle already about the target shape is
+  kept. A line whose rectangle runs the other way than its rotation's axis
+  (after a manual resize) still shows a small hint ("The LEDs run across
+  the short side — rotate to run them along it") with a one-click Rotate
+  (0↔90°, 180↔270°) that keeps the rectangle; rotation is never changed
+  silently. The Rotation and Shape boxes ignore the mouse wheel, so
+  scrolling the list never edits a strip. "Reset all…" asks for
+  confirmation first (channel names are kept).
 - **Stale placements**: the worker's `canvas.error` (layout file not
   loaded, previous kept) and `canvas.stale` (beyond the placements of
   devices that are not connected) are shown as warnings above the canvas.
   A placement whose stored zone name differs from the listed zone at that
   index (names compared cut to 80 code points, like the worker), or whose
   index is beyond the device's complete zone list, gets a warning border and
-  icon, says so in its accessible name, and the selected-zone panel offers
+  icon, says so in its accessible name, and its nested properties offer
   "Re-link to this zone" (rewrites `zone_name` of every strip of the zone).
   A strip that starts at or beyond the zone's current LED count is stale
   too ("starts at LED 11, but the zone has only 10 LEDs now"); one that

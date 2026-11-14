@@ -307,6 +307,32 @@ placement without these fields is the whole zone, exactly as before.
   earlier one), `placement <i>: label longer than 80 chars`, `placement
   <i>: first must be at most 8191`, `placement <i>: count must be at most
   8192`.
+- *Zone names* (optional, display only): `zone_names` is a list of the
+  user's names for zones (an OpenRGB "channel"), independent of placements
+  — a zone may be named whether it is placed, split or neither:
+
+  ```json
+  "zone_names":[{"device":"0123456789abcdef","zone":1,"zone_name":"Channel B7","name":"Motherboard edge"}]
+  ```
+
+  | Field | Rule |
+  |---|---|
+  | `device` | a device id (16 lowercase hex) |
+  | `zone` | zone index < 64 |
+  | `zone_name` | ≤ 80 chars; the zone's OpenRGB name when it was named, same staleness rule as a placement's (`""` = wildcard). A stale entry is kept unchanged; the manager then shows the OpenRGB name until the user renames the zone again |
+  | `name` | the user's name, 1..=80 chars (Unicode scalar values, `MAX_ZONE_NAME_CHARS`) |
+
+  Unique per `(device, zone)`, ≤ 256 entries (`MAX_ZONE_NAMES`), unknown
+  fields rejected; errors `zone name <i>: …`, `zone name <i>: duplicate
+  device/zone`, `more than 256 zone names`. Absent = empty; **the encoder
+  omits `zone_names` while it is empty**, so a canvas without names is
+  byte-identical to one written before names existed (release 18 files
+  load and re-encode unchanged). Names count against the 64 KiB cap like
+  everything else (256 names with 80-char ASCII names fit alone, ≈ 56 KiB;
+  beside a full canvas they do not and the canvas is refused,
+  `TooLarge`). The worker decodes and ignores them: they change no mapping
+  and no `canvas.stale` count, and a canvas holding only names is
+  "empty" (`led_canvas null`).
 - Any violation rejects the whole file (`Canvas::validate`, error names the
   placement index). The worker then keeps its previous canvas and reports
   the error in `canvas.error` (C2).
@@ -765,7 +791,7 @@ open items.) The worker therefore:
 | status line | 32 KiB; ≤ 4/s; heartbeat 5 s |
 | devices listed / zones per device / text | 32 / 16 / 80 chars |
 | disabled ids | 128 |
-| canvas file | 64 KiB; ≤ 256 placements (parts included); zone index < 64; rect ≥ 0.01, epsilon 0.001; label ≤ 80 chars; `first` ≤ 8191, `count` ≤ 8192 |
+| canvas file | 64 KiB; ≤ 256 placements (parts included); zone index < 64; rect ≥ 0.01, epsilon 0.001; label ≤ 80 chars; `first` ≤ 8191, `count` ≤ 8192; ≤ 256 `zone_names`, name 1..=80 chars |
 | identify | 100..=5000 ms; others dimmed to 10 % |
 | rate | 1..=20 Hz; ≤ 1 UpdateLEDs per device per tick |
 | frame grid | 64×36 samples, ≤ 36 row reads, 4 seqlock attempts |

@@ -281,7 +281,7 @@ leds_are() {
 }
 # json_is <json> <expected json>: structural equality (key order ignored).
 json_is() { jq -e --argjson want "$2" '. == $want' <<<"$1" >/dev/null; }
-readonly EMPTY_CANVAS='{"canvas":{"version":1,"placements":[]}}'
+readonly EMPTY_CANVAS='{"canvas":{"version":1,"placements":[],"zone_names":[]}}'
 readonly CANVAS_OK='{"loaded":true,"placements":2,"stale":0,"error":null}'
 merge() { jq -cn --argjson a "$1" --argjson b "$2" '$a + $b'; }
 canvas_status() { led_status | jq -c '.result.worker_status.canvas'; }
@@ -325,6 +325,21 @@ wait_for "canvas status loaded/2/stale 0" \
     'json_is "$(canvas_status)" "$CANVAS_OK"'
 leds_are "$WHOLE_FRAME" && fail "placed output equals the whole-frame output"
 echo "led smoke passed: canvas: Strip A left → all red, Strip B right → all blue, keyboard unplaced (whole frame); status loaded/2/stale 0"
+
+# Channel names (display only): answered and stored, output unchanged;
+# left out of the file again once cleared.
+[[ "$(jq -c '.result.canvas.zone_names' <<<"$reply")" == "[]" ]] || fail "zone_names not answered: $reply"
+grep -q zone_names "$CANVAS_FILE" && fail "name-free canvas file carries zone_names"
+named="$(canvas_params "$zone_a" "$zone_b" | jq -c --arg d "$strip_id" --arg a "$zone_a" \
+    '.canvas.zone_names = [{device: $d, zone: 0, zone_name: $a, name: "Desk edge"}]')"
+reply="$(canvas_set "$named")"
+[[ "$(jq -r '.result.canvas.zone_names[0].name' <<<"$reply")" == "Desk edge" ]] || fail "zone_names set: $reply"
+grep -q '"zone_names"' "$CANVAS_FILE" || fail "zone_names not stored"
+json_is "$(canvas_status)" "$CANVAS_OK" || fail "zone names changed the canvas status"
+leds_are "$placed" || fail "zone names changed the output"
+canvas_set "$(canvas_params "$zone_a" "$zone_b")" >/dev/null
+grep -q zone_names "$CANVAS_FILE" && fail "cleared zone_names still in the file"
+echo "led smoke passed: canvas: channel names answered, stored, display only, and left out of the file once cleared"
 
 # Wrong zone_name → stale, that zone back to whole-frame; "" → wildcard.
 canvas_set "$(canvas_params "$zone_a" "Renamed Zone")" >/dev/null

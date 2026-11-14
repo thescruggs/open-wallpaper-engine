@@ -28,8 +28,9 @@ use thiserror::Error;
 
 pub use canvas::{
     CANVAS_VERSION, Canvas, CanvasError, Layout, MAX_CANVAS_FILE_BYTES, MAX_LABEL_CHARS,
-    MAX_PART_COUNT, MAX_PART_FIRST, MAX_PLACEMENTS, MAX_ZONE_INDEX, MIN_PLACEMENT_SIZE,
-    PLACEMENT_EPSILON, PartRange, Placement, ROTATIONS, decode_canvas_file, encode_canvas_file,
+    MAX_PART_COUNT, MAX_PART_FIRST, MAX_PLACEMENTS, MAX_ZONE_INDEX, MAX_ZONE_NAME_CHARS,
+    MAX_ZONE_NAMES, MIN_PLACEMENT_SIZE, PLACEMENT_EPSILON, PartRange, Placement, ROTATIONS,
+    ZoneName, decode_canvas_file, encode_canvas_file,
 };
 
 pub const VERSION: u32 = 1;

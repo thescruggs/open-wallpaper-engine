@@ -36,6 +36,10 @@ pub const MAX_PART_FIRST: u32 = 8191;
 pub const MAX_PART_COUNT: u32 = 8192;
 /// `Placement::label` length cap (Unicode scalar values).
 pub const MAX_LABEL_CHARS: usize = 80;
+/// Entries in `Canvas::zone_names`.
+pub const MAX_ZONE_NAMES: usize = 256;
+/// `ZoneName::name` length cap (Unicode scalar values).
+pub const MAX_ZONE_NAME_CHARS: usize = 80;
 
 /// A sub-range of a zone's LEDs: `first` (zero-based) and `count`, where
 /// `count == 0` means "from `first` to the end of the zone". The default
@@ -229,6 +233,48 @@ impl Placement {
     }
 }
 
+/// A user name for one zone (an OpenRGB "channel"), shown by the manager
+/// instead of the zone's OpenRGB name. Display only: the worker decodes and
+/// ignores it. Independent of placements (a zone may be named whether it is
+/// placed, split or neither).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneName {
+    /// [`crate::device_id`] of the device.
+    pub device: String,
+    /// Zone index within the device (`< MAX_ZONE_INDEX`).
+    pub zone: u32,
+    /// The zone's OpenRGB name when it was named (≤ [`MAX_STATUS_TEXT`]
+    /// chars, as cut in `led_status`); same staleness rule as
+    /// [`Placement::zone_name`] (`""` = wildcard). A stale entry is kept
+    /// unchanged; the manager then shows the OpenRGB name.
+    pub zone_name: String,
+    /// The user's name: 1..=[`MAX_ZONE_NAME_CHARS`] chars.
+    pub name: String,
+}
+
+impl ZoneName {
+    fn validate(&self) -> Result<(), &'static str> {
+        if !is_device_id(&self.device) {
+            return Err("device must be 16 lowercase hex digits");
+        }
+        if self.zone >= MAX_ZONE_INDEX {
+            return Err("zone index must be below 64");
+        }
+        if self.zone_name.chars().count() > MAX_STATUS_TEXT {
+            return Err("zone_name longer than 80 chars");
+        }
+        let chars = self.name.chars().count();
+        if chars == 0 {
+            return Err("name must not be empty");
+        }
+        if chars > MAX_ZONE_NAME_CHARS {
+            return Err("name longer than 80 chars");
+        }
+        Ok(())
+    }
+}
+
 /// The whole canvas. No placements = every zone samples the whole frame
 /// (the behaviour without a canvas).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -237,6 +283,11 @@ pub struct Canvas {
     pub version: u32,
     #[serde(default)]
     pub placements: Vec<Placement>,
+    /// User names of zones (display only). Optional on decode (default
+    /// empty); always serialised by serde (the RPC shape); left out of the
+    /// file while empty ([`encode_canvas_file`]).
+    #[serde(default)]
+    pub zone_names: Vec<ZoneName>,
 }
 
 impl Default for Canvas {
@@ -244,6 +295,7 @@ impl Default for Canvas {
         Self {
             version: CANVAS_VERSION,
             placements: Vec::new(),
+            zone_names: Vec::new(),
         }
     }
 }
@@ -266,6 +318,13 @@ pub enum CanvasError {
     /// LED range overlaps placement `other` (earlier, same device/zone).
     #[error("placement {index}: LED range overlaps placement {other} on the same device/zone")]
     Overlap { index: usize, other: usize },
+    #[error("more than {MAX_ZONE_NAMES} zone names")]
+    TooManyZoneNames,
+    #[error("zone name {index}: {what}")]
+    ZoneName { index: usize, what: &'static str },
+    /// Same `(device, zone)` as an earlier zone name.
+    #[error("zone name {index}: duplicate device/zone")]
+    DuplicateZoneName { index: usize },
 }
 
 impl Canvas {
@@ -293,6 +352,17 @@ impl Canvas {
                 return Err(CanvasError::Overlap { index, other });
             }
         }
+        if self.zone_names.len() > MAX_ZONE_NAMES {
+            return Err(CanvasError::TooManyZoneNames);
+        }
+        let mut named = HashSet::with_capacity(self.zone_names.len());
+        for (index, n) in self.zone_names.iter().enumerate() {
+            n.validate()
+                .map_err(|what| CanvasError::ZoneName { index, what })?;
+            if !named.insert((n.device.as_str(), n.zone)) {
+                return Err(CanvasError::DuplicateZoneName { index });
+            }
+        }
         Ok(())
     }
 
@@ -312,8 +382,16 @@ impl Canvas {
             .filter(move |p| p.device == device && p.zone == zone)
     }
 
+    /// No placements (zone names alone change no mapping).
     pub fn is_empty(&self) -> bool {
         self.placements.is_empty()
+    }
+
+    /// The user name of `(device, zone)`, if any.
+    pub fn zone_name(&self, device: &str, zone: u32) -> Option<&ZoneName> {
+        self.zone_names
+            .iter()
+            .find(|n| n.device == device && n.zone == zone)
     }
 }
 
@@ -335,11 +413,13 @@ pub fn decode_canvas_file(bytes: &[u8]) -> Result<Canvas, CanvasError> {
 }
 
 /// File form of [`Canvas`]: the same fields in the same order, with the
-/// part fields left out while they hold their defaults.
+/// part fields and an empty `zone_names` left out.
 #[derive(Serialize)]
 struct FileCanvas<'a> {
     version: u32,
     placements: Vec<FilePlacement<'a>>,
+    #[serde(skip_serializing_if = "<[ZoneName]>::is_empty")]
+    zone_names: &'a [ZoneName],
 }
 
 #[derive(Serialize)]
@@ -389,13 +469,16 @@ impl<'a> From<&'a Placement> for FilePlacement<'a> {
 /// Encodes a canvas file: validated, normalised, compact JSON plus a
 /// newline, ≤ [`MAX_CANVAS_FILE_BYTES`] (otherwise `TooLarge`). `label`,
 /// `first` and `count` are left out while they hold their defaults (`""`,
-/// 0, 0), so whole-zone placements encode exactly as before parts existed.
+/// 0, 0), so whole-zone placements encode exactly as before parts existed;
+/// `zone_names` is left out while empty, so a canvas without names encodes
+/// exactly as before names existed.
 pub fn encode_canvas_file(canvas: &Canvas) -> Result<Vec<u8>, CanvasError> {
     let mut canvas = canvas.clone();
     canvas.normalize()?;
     let file = FileCanvas {
         version: canvas.version,
         placements: canvas.placements.iter().map(FilePlacement::from).collect(),
+        zone_names: &canvas.zone_names,
     };
     let mut bytes = serde_json::to_vec(&file).map_err(json_err)?;
     bytes.push(b'\n');
@@ -433,7 +516,158 @@ mod tests {
         Canvas {
             version: CANVAS_VERSION,
             placements,
+            zone_names: Vec::new(),
         }
+    }
+
+    fn zone_name(zone: u32, name: &str) -> ZoneName {
+        ZoneName {
+            device: ID.into(),
+            zone,
+            zone_name: format!("Channel {zone}"),
+            name: name.into(),
+        }
+    }
+
+    /// A release-18 canvas file (parts, no zone names) decodes unchanged
+    /// and re-encodes byte-identically.
+    #[test]
+    fn release_18_files_load_and_encode_unchanged() {
+        let file = b"{\"version\":1,\"placements\":[{\"device\":\"0123456789abcdef\",\"zone\":0,\"zone_name\":\"Channel A1\",\"label\":\"Front Panel\",\"count\":7,\"x\":0.02,\"y\":0.1,\"w\":0.06,\"h\":0.6,\"rotation\":90,\"reverse\":false,\"layout\":\"line\"},{\"device\":\"0123456789abcdef\",\"zone\":0,\"zone_name\":\"Channel A1\",\"label\":\"Graphics Card Under\",\"first\":7,\"count\":12,\"x\":0.25,\"y\":0.88,\"w\":0.5,\"h\":0.07,\"rotation\":0,\"reverse\":false,\"layout\":\"line\"},{\"device\":\"0123456789abcdef\",\"zone\":3,\"zone_name\":\"Channel B8\",\"x\":0.42,\"y\":0.2,\"w\":0.18,\"h\":0.32,\"rotation\":0,\"reverse\":false,\"layout\":\"ring\"}]}\n";
+        let c = decode_canvas_file(file).unwrap();
+        assert_eq!(c.placements.len(), 3);
+        assert!(c.zone_names.is_empty());
+        assert_eq!(encode_canvas_file(&c).unwrap(), file.to_vec());
+        // The release-18 RPC shape (serde, every part field present, no
+        // zone_names) decodes too.
+        let rpc = serde_json::json!({"version":1,"placements":[{"device":ID,"zone":0,"zone_name":"Channel A1","label":"","first":0,"count":0,"x":0.0,"y":0.0,"w":1.0,"h":0.1,"rotation":0,"reverse":false,"layout":"auto"}]});
+        let c: Canvas = serde_json::from_value(rpc).unwrap();
+        assert_eq!(c, canvas(vec![placement(0)]));
+        // ... and answers with `zone_names: []` from now on.
+        assert_eq!(
+            serde_json::to_value(&c).unwrap()["zone_names"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn zone_names_round_trip_and_stay_out_of_name_free_files() {
+        let mut c = canvas(vec![placement(0)]);
+        c.zone_names = vec![zone_name(0, "Case front"), zone_name(5, "Pump ☃")];
+        let bytes = encode_canvas_file(&c).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(
+            text.ends_with(&(r#""layout":"auto"}],"zone_names":[{"device":"0123456789abcdef","zone":0,"zone_name":"Channel 0","name":"Case front"},{"device":"0123456789abcdef","zone":5,"zone_name":"Channel 5","name":"Pump ☃"}]}"#.to_owned() + "\n")),
+            "{text}"
+        );
+        assert_eq!(decode_canvas_file(&bytes).unwrap(), c);
+        assert_eq!(c.zone_name(ID, 5).unwrap().name, "Pump ☃");
+        assert!(c.zone_name(ID, 1).is_none());
+        // Names without placements: a valid canvas, still "empty" (no
+        // mapping change).
+        let names_only = Canvas {
+            placements: vec![],
+            ..c.clone()
+        };
+        assert!(names_only.is_empty());
+        assert_eq!(
+            decode_canvas_file(&encode_canvas_file(&names_only).unwrap()).unwrap(),
+            names_only
+        );
+        // An explicit empty list decodes and encodes like an absent one.
+        let explicit = br#"{"version":1,"placements":[],"zone_names":[]}"#;
+        assert_eq!(decode_canvas_file(explicit).unwrap(), Canvas::default());
+        assert_eq!(
+            encode_canvas_file(&Canvas::default()).unwrap(),
+            b"{\"version\":1,\"placements\":[]}\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn invalid_zone_names_are_rejected() {
+        type Mutate = fn(&mut ZoneName);
+        let cases: [(Mutate, &str); 6] = [
+            (|n| n.device = "XYZ".into(), "device"),
+            (|n| n.zone = MAX_ZONE_INDEX, "zone"),
+            (
+                |n| n.zone_name = "z".repeat(MAX_STATUS_TEXT + 1),
+                "zone_name",
+            ),
+            (|n| n.name = String::new(), "empty"),
+            (
+                |n| n.name = "n".repeat(MAX_ZONE_NAME_CHARS + 1),
+                "name longer",
+            ),
+            (
+                |n| n.name = "é".repeat(MAX_ZONE_NAME_CHARS + 1),
+                "name longer",
+            ),
+        ];
+        for (mutate, want) in cases {
+            let mut n = zone_name(0, "ok");
+            mutate(&mut n);
+            let mut c = canvas(vec![]);
+            c.zone_names = vec![zone_name(1, "fine"), n.clone()];
+            let err = c.validate().unwrap_err();
+            assert!(
+                matches!(&err, CanvasError::ZoneName { index: 1, what } if what.contains(want)),
+                "{n:?}: {err}"
+            );
+        }
+        // 80 multi-byte chars are fine.
+        let mut c = canvas(vec![]);
+        c.zone_names = vec![zone_name(0, &"é".repeat(MAX_ZONE_NAME_CHARS))];
+        c.validate().unwrap();
+        // Unique per (device, zone); another device is fine.
+        c.zone_names = vec![zone_name(0, "a"), zone_name(1, "b"), zone_name(0, "c")];
+        assert_eq!(
+            c.validate(),
+            Err(CanvasError::DuplicateZoneName { index: 2 })
+        );
+        let mut other = zone_name(0, "c");
+        other.device = "fedcba9876543210".into();
+        c.zone_names = vec![zone_name(0, "a"), other];
+        c.validate().unwrap();
+        // At most MAX_ZONE_NAMES entries.
+        let many: Vec<ZoneName> = (0..=MAX_ZONE_NAMES)
+            .map(|i| ZoneName {
+                device: format!("{:016x}", i / 64),
+                ..zone_name((i % 64) as u32, "n")
+            })
+            .collect();
+        c.zone_names = many.clone();
+        assert_eq!(c.validate(), Err(CanvasError::TooManyZoneNames));
+        c.zone_names = many[..MAX_ZONE_NAMES].to_vec();
+        c.validate().unwrap();
+        // Unknown fields are rejected, like placements.
+        let bad = br#"{"version":1,"zone_names":[{"device":"0123456789abcdef","zone":0,"zone_name":"","name":"x","extra":1}]}"#;
+        assert!(matches!(decode_canvas_file(bad), Err(CanvasError::Json(_))));
+    }
+
+    #[test]
+    fn zone_names_count_against_the_file_cap() {
+        // 256 names with 80-char ASCII zone names and names fit alone
+        // (≈ 56 KiB) ...
+        let names: Vec<ZoneName> = (0..MAX_ZONE_NAMES)
+            .map(|i| ZoneName {
+                device: format!("{:016x}", i / 64),
+                zone: (i % 64) as u32,
+                zone_name: "z".repeat(MAX_STATUS_TEXT),
+                name: "n".repeat(MAX_ZONE_NAME_CHARS),
+            })
+            .collect();
+        let mut c = canvas(vec![]);
+        c.zone_names = names.clone();
+        let bytes = encode_canvas_file(&c).unwrap();
+        assert!(bytes.len() <= MAX_CANVAS_FILE_BYTES, "{}", bytes.len());
+        // ... but not beside a full canvas: refused cleanly.
+        c.placements = (0..MAX_PLACEMENTS)
+            .map(|i| Placement {
+                device: format!("{:016x}", i / 64),
+                ..placement((i % 64) as u32)
+            })
+            .collect();
+        assert_eq!(encode_canvas_file(&c), Err(CanvasError::TooLarge));
     }
 
     #[test]

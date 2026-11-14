@@ -18,42 +18,44 @@ Kirigami.Page {
     // Asks Main.qml to show Settings (per-device enable lives there).
     signal openSettingsRequested()
 
+    // Binding dependencies on the client's revision counters. Every helper
+    // below that asks ledSync something reads them through fresh() inside
+    // the expression it returns, so the read is part of the result and can
+    // never be dropped as an unused statement.
+    readonly property int canvasRevision: ledSync.canvasRevision
+    readonly property int devicesRevision: ledSync.devicesRevision
+    function fresh() {
+        return lightingPage.canvasRevision >= 0 && lightingPage.devicesRevision >= 0;
+    }
+
     // Selection: device id + zone index + the part's first LED (zero-based;
     // 0 for a whole zone). selectedFirst -1 selects a split zone itself
     // (its strips summary). selectedDevice "" when nothing is selected.
     property string selectedDevice: ""
     property int selectedZone: -1
     property int selectedFirst: 0
-    readonly property var selectedPlacement: {
-        ledSync.canvasRevision; // re-evaluate on every canvas change
-        return selectedDevice === "" || selectedFirst < 0
-            ? ({}) : ledSync.placement(selectedDevice, selectedZone, selectedFirst);
-    }
+    // The selected row's properties are shown nested under it in the list;
+    // its toggle collapses them without deselecting. Selecting expands.
+    property bool selectionExpanded: true
+    // Bumped by select(): the selected row scrolls itself into view.
+    property int revealSerial: 0
+    readonly property var selectedPlacement: fresh() && selectedDevice !== "" && selectedFirst >= 0
+        ? ledSync.placement(selectedDevice, selectedZone, selectedFirst) : ({})
     readonly property bool selectedPlaced: selectedPlacement.device !== undefined
     readonly property var selectedZoneInfo: zoneInfo(selectedDevice, selectedZone)
-    readonly property bool selectedSplit: {
-        ledSync.canvasRevision;
-        return selectedDevice !== "" && ledSync.isZoneSplit(selectedDevice, selectedZone);
-    }
-    readonly property var selectedParts: {
-        ledSync.canvasRevision;
-        return selectedDevice === "" ? [] : ledSync.zoneParts(selectedDevice, selectedZone);
-    }
+    readonly property bool selectedSplit: fresh() && selectedDevice !== ""
+        && ledSync.isZoneSplit(selectedDevice, selectedZone)
+    readonly property var selectedParts: fresh() && selectedDevice !== ""
+        ? ledSync.zoneParts(selectedDevice, selectedZone) : []
     // The worker lights the whole rect for these whatever the layout.
     readonly property bool selectedIsBlock: isBlockZone(selectedZoneInfo)
         || (selectedPlaced && partLeds(selectedPlacement) === 1)
     readonly property bool selectedDeviceSynced: selectedDevice !== ""
         && ledSync.disabledDevices.indexOf(selectedDevice) < 0
-    readonly property bool selectedStale: {
-        ledSync.canvasRevision;
-        ledSync.devicesRevision;
-        return selectedPlaced && ledSync.isPlacementStale(selectedDevice, selectedZone, selectedFirst);
-    }
-    readonly property bool selectedClamped: {
-        ledSync.canvasRevision;
-        ledSync.devicesRevision;
-        return selectedPlaced && ledSync.isPartClamped(selectedDevice, selectedZone, selectedFirst);
-    }
+    readonly property bool selectedStale: fresh() && selectedPlaced
+        && ledSync.isPlacementStale(selectedDevice, selectedZone, selectedFirst)
+    readonly property bool selectedClamped: fresh() && selectedPlaced
+        && ledSync.isPartClamped(selectedDevice, selectedZone, selectedFirst)
     // The part starts beyond the zone's current LEDs (the name still
     // matches): its own stale explanation.
     readonly property bool selectedBeyondZone: selectedStale && selectedZoneInfo !== null
@@ -75,8 +77,8 @@ Kirigami.Page {
     // Placements the worker ignores that are not explained by a device
     // that is simply not connected (those are counted in their own note).
     readonly property int unlistedPlacements: {
-        ledSync.canvasRevision;
-        ledSync.devicesRevision;
+        if (!fresh())
+            return 0;
         let count = 0;
         for (const p of ledSync.placements) {
             if (deviceInfo(p.device) === null)
@@ -164,12 +166,31 @@ Kirigami.Page {
         return device.zones[zone];
     }
 
+    // The user's name of the channel (zone), "" for none or a stale entry.
+    function channelName(id, zone) {
+        return fresh() && id !== "" ? ledSync.channelName(id, zone) : "";
+    }
+
+    // The zone's OpenRGB name ("Zone N" when not listed).
+    function openRgbZoneName(id, zone) {
+        const info = zoneInfo(id, zone);
+        return info !== null ? info.name : qsTr("Zone %1").arg(zone + 1);
+    }
+
+    // What the channel is called: the user's name, else OpenRGB's.
+    function channelTitle(id, zone) {
+        const name = channelName(id, zone);
+        return name !== "" ? name : openRgbZoneName(id, zone);
+    }
+
     function zoneLabel(id, zone) {
         const device = deviceInfo(id);
-        const info = zoneInfo(id, zone);
-        if (device === null)
-            return qsTr("Zone %1 of a device that is not connected").arg(zone + 1);
-        return qsTr("%1 — %2").arg(device.name).arg(info !== null ? info.name : qsTr("Zone %1").arg(zone + 1));
+        if (device === null) {
+            const name = channelName(id, zone);
+            return name !== "" ? qsTr("%1 (device not connected)").arg(name)
+                               : qsTr("Zone %1 of a device that is not connected").arg(zone + 1);
+        }
+        return qsTr("%1 — %2").arg(device.name).arg(channelTitle(id, zone));
     }
 
     function kindText(info) {
@@ -184,17 +205,35 @@ Kirigami.Page {
         }
     }
 
-    function select(id, zone, first) {
+    // Selects a zone or strip and expands its properties under its row in
+    // the list (scrolled into view). From the canvas, the canvas keeps the
+    // keyboard focus (arrow keys move the selection); from the list, the
+    // row keeps it.
+    function select(id, zone, first, fromList) {
         selectedDevice = id;
         selectedZone = zone;
         selectedFirst = first;
-        canvasArea.forceActiveFocus();
+        selectionExpanded = true;
+        ++revealSerial;
+        if (!fromList)
+            canvasArea.forceActiveFocus();
+    }
+
+    function clearSelection() {
+        selectedDevice = "";
+        selectedZone = -1;
+        selectedFirst = 0;
     }
 
     // A zone row: a split zone selects itself (its strips summary), any
     // other zone its whole-zone placement (placed or not).
     function selectZone(id, zone) {
-        select(id, zone, ledSync.isZoneSplit(id, zone) ? -1 : 0);
+        select(id, zone, ledSync.isZoneSplit(id, zone) ? -1 : 0, true);
+    }
+
+    // The row of (id, zone, first) is the selected one.
+    function isSelected(id, zone, first) {
+        return selectedDevice === id && selectedZone === zone && selectedFirst === first;
     }
 
     function removeSelected() {
@@ -231,36 +270,37 @@ Kirigami.Page {
 
     // The LEDs the worker draws for the part (n), or -1 when not listed.
     function partLeds(p) {
-        ledSync.canvasRevision;
-        ledSync.devicesRevision;
-        return p.device === undefined ? -1 : ledSync.partLedCount(p.device, p.zone, p.first);
+        return fresh() && p.device !== undefined ? ledSync.partLedCount(p.device, p.zone, p.first) : -1;
     }
 
-    // Side list / panel title of a part: its label, else the zone name and
-    // its range.
+    // Side list title of a part: its label, else the channel's name (the
+    // user's, else OpenRGB's) and its range.
     function partTitle(p) {
         if (p.label !== "")
             return p.label;
-        const info = zoneInfo(p.device, p.zone);
-        const name = info !== null ? info.name : qsTr("Zone %1").arg(p.zone + 1);
+        const name = channelTitle(p.device, p.zone);
         const range = placementRange(p);
         return range === "" ? name : qsTr("%1 %2").arg(name).arg(range);
     }
 
-    // Canvas label: the part's label, else "Device — Zone" and its range.
+    // Canvas label (and accessible name): the strip's label, else the
+    // channel's user name (with its LED range for a part), else "Device —
+    // Zone" with the range.
     function canvasLabel(p) {
         if (p.device === undefined)
             return "";
         if (p.label !== "")
             return p.label;
         const range = placementRange(p);
-        const zone = zoneLabel(p.device, p.zone);
+        const channel = channelName(p.device, p.zone);
+        const zone = channel !== "" ? channel : zoneLabel(p.device, p.zone);
         return range === "" ? zone : qsTr("%1 · %2").arg(zone).arg(range);
     }
 
     // LED ranges of the zone covered by no part, as 1-based text.
     function uncoveredRanges(id, zone) {
-        ledSync.canvasRevision;
+        if (!fresh())
+            return [];
         const leds = zoneLeds(id, zone);
         if (leds <= 0)
             return [];
@@ -319,16 +359,114 @@ Kirigami.Page {
             h = Math.max(0.05, Math.min(0.9, w * frameAspect * info.matrixHeight / info.matrixWidth));
         }
         ledSync.setPlacement(id, zone, 0, (1 - w) / 2, Math.min(1 - h, 0.1 + offset), w, h, 0, false, "auto");
-        select(id, zone, 0);
+        select(id, zone, 0, true);
     }
 
     function updateSelected(changes) {
-        const p = selectedPlacement;
+        // Read fresh from the client, never a cached binding value.
+        const p = selectedDevice === "" || selectedFirst < 0
+            ? ({}) : ledSync.placement(selectedDevice, selectedZone, selectedFirst);
         if (p.device === undefined)
             return;
-        const next = Object.assign({}, p, changes);
+        const next = {
+            x: p.x, y: p.y, w: p.w, h: p.h,
+            rotation: p.rotation, reverse: p.reverse, layout: p.layout
+        };
+        for (const key in changes)
+            next[key] = changes[key];
         ledSync.setPlacement(p.device, p.zone, p.first, next.x, next.y, next.w, next.h,
                              next.rotation, next.reverse, next.layout);
+    }
+
+    // ---- Rectangle follows rotation and shape (UI geometry only) -----------
+    // The worker's mapping is unchanged: the rotation still only picks the
+    // axis and the first LED's end inside the rectangle. These turn the
+    // rectangle on screen so a strip keeps its on-screen length and
+    // thickness, and give a ring a square. Units: frame heights on both
+    // axes (an on-screen width of w × frameAspect).
+
+    // A rect of on-screen size (sw, sh) centred on (cx, cy), clamped inside.
+    function fittedRect(cx, cy, sw, sh) {
+        const w = Math.max(0.01, Math.min(1, sw / frameAspect));
+        const h = Math.max(0.01, Math.min(1, sh));
+        return {
+            x: Math.max(0, Math.min(1 - w, cx - w / 2)),
+            y: Math.max(0, Math.min(1 - h, cy - h / 2)),
+            w: w,
+            h: h
+        };
+    }
+
+    // New rotation: a rectangle that runs along the old axis is turned
+    // with it (on-screen width and height swapped about its centre). One
+    // that already runs along the new axis (resized by hand) or is about
+    // square stays as it is; so does a ring or a single block.
+    function rectForRotation(p, rotation) {
+        const shape = shapeOf(p);
+        if (shape === "ring" || shape === "single")
+            return {};
+        const wasVertical = p.rotation === 90 || p.rotation === 270;
+        const vertical = rotation === 90 || rotation === 270;
+        if (wasVertical === vertical)
+            return {};
+        const sw = p.w * frameAspect;
+        const sh = p.h;
+        const alongOld = wasVertical ? sh > sw * 1.2 : sw > sh * 1.2;
+        if (!alongOld)
+            return {};
+        return fittedRect(p.x + p.w / 2, p.y + p.h / 2, sh, sw);
+    }
+
+    // New layout: to a ring, the rectangle becomes a square whose
+    // circumference is about the strip's on-screen length (side = length /
+    // π, at least 8 % of the frame height, at most what fits); from a ring
+    // back to a line, a strip about as long as the ring's circumference
+    // along the rotation's axis. A rect already about the target shape is
+    // kept.
+    function rectForLayout(p, layout) {
+        const before = shapeOf(p);
+        const after = shapeOf({ device: p.device, zone: p.zone, first: p.first, layout: layout });
+        const sw = p.w * frameAspect;
+        const sh = p.h;
+        const cx = p.x + p.w / 2;
+        const cy = p.y + p.h / 2;
+        const square = Math.max(sw, sh) <= Math.min(sw, sh) * 1.2;
+        if (after === "ring" && before !== "ring") {
+            if (square)
+                return {};
+            const side = Math.min(Math.min(1, frameAspect), Math.max(0.08, Math.max(sw, sh) / Math.PI));
+            return fittedRect(cx, cy, side, side);
+        }
+        if (before === "ring" && after === "line") {
+            if (!square)
+                return {};
+            const side = (sw + sh) / 2;
+            const thickness = Math.max(0.02, Math.min(0.06, side));
+            const vertical = p.rotation === 90 || p.rotation === 270;
+            const length = Math.max(thickness * 2, side * Math.PI);
+            return vertical ? fittedRect(cx, cy, thickness, Math.min(1, length))
+                            : fittedRect(cx, cy, Math.min(frameAspect, length), thickness);
+        }
+        return {};
+    }
+
+    // The Rotation and Shape choices of the properties panel.
+    function setSelectedRotation(rotation) {
+        const p = selectedPlacement;
+        if (p.device === undefined || p.rotation === rotation)
+            return;
+        const changes = rectForRotation(p, rotation);
+        changes.rotation = rotation;
+        updateSelected(changes);
+    }
+
+    function setSelectedLayout(layout) {
+        const p = selectedPlacement;
+        if (p.device === undefined || p.layout === layout)
+            return;
+        const changes = rectForLayout(p, layout);
+        changes.layout = layout;
+        updateSelected(changes);
     }
 
     // A single-type or 1-LED zone: the worker lights the whole rectangle
@@ -456,7 +594,7 @@ Kirigami.Page {
             splitDialog.device = device;
             splitDialog.zone = zone;
             splitDialog.leds = info.leds;
-            splitDialog.zoneName = info.name;
+            splitDialog.zoneName = lightingPage.channelTitle(device, zone);
             splitDialog.applyError = "";
             stripRows.clear();
             for (const p of ledSync.zoneParts(device, zone)) {
@@ -573,7 +711,7 @@ Kirigami.Page {
                 return;
             }
             const split = ledSync.isZoneSplit(device, zone);
-            lightingPage.select(device, zone, split ? -1 : 0);
+            lightingPage.select(device, zone, split ? -1 : 0, true);
             close();
         }
 
@@ -707,6 +845,506 @@ Kirigami.Page {
         }
     }
 
+    // The expand / collapse toggle of the selected row.
+    component ExpandToggle: Controls.ToolButton {
+        property bool expanded: false
+        property string rowName: ""
+        objectName: "expandToggle"
+        display: Controls.AbstractButton.IconOnly
+        icon.name: expanded ? "arrow-down" : (mirrored ? "arrow-left" : "arrow-right")
+        text: expanded ? qsTr("Hide the properties of %1").arg(rowName)
+                       : qsTr("Show the properties of %1").arg(rowName)
+        Accessible.name: text
+        Accessible.expandable: true
+        Accessible.expanded: expanded
+        Controls.ToolTip.visible: hovered
+        Controls.ToolTip.text: text
+    }
+
+    // Scrolls the list so the row (and its nested properties) is visible;
+    // after the layout settled.
+    function reveal(row) {
+        revealTimer.row = row;
+        revealTimer.restart();
+    }
+    Timer {
+        id: revealTimer
+        property Item row: null
+        interval: 0
+        onTriggered: {
+            if (row === null)
+                return;
+            const flick = listScroll.contentItem;
+            const top = row.mapToItem(listColumn, 0, 0).y;
+            const bottom = top + row.height;
+            const viewTop = flick.contentY;
+            const viewBottom = viewTop + flick.height;
+            let target = viewTop;
+            if (top < viewTop)
+                target = top;
+            else if (bottom > viewBottom)
+                target = Math.min(top, bottom - flick.height);
+            const maxY = Math.max(0, flick.contentHeight - flick.height);
+            flick.contentY = Math.max(0, Math.min(maxY, target));
+            row = null;
+        }
+    }
+
+    // "Rename channel…": the user's name of one zone (canvas zone_names),
+    // whether it is placed, split or neither.
+    Kirigami.Dialog {
+        id: renameDialog
+
+        property string device: ""
+        property int zone: -1
+        readonly property string openRgbName: lightingPage.openRgbZoneName(device, zone)
+        readonly property bool hasName: lightingPage.fresh() && device !== ""
+            && (ledSync.channelName(device, zone) !== "" || ledSync.isChannelNameStale(device, zone))
+
+        title: qsTr("Rename channel")
+        preferredWidth: Kirigami.Units.gridUnit * 24
+        standardButtons: Controls.Dialog.NoButton
+        padding: Kirigami.Units.largeSpacing
+
+        function openFor(device, zone) {
+            renameDialog.device = device;
+            renameDialog.zone = zone;
+            channelNameField.text = ledSync.channelName(device, zone);
+            open();
+            channelNameField.forceActiveFocus();
+            channelNameField.selectAll();
+        }
+
+        function accept() {
+            if (channelNameField.text.trim() === "")
+                return;
+            ledSync.setChannelName(device, zone, channelNameField.text);
+            close();
+        }
+
+        customFooterActions: [
+            Kirigami.Action {
+                text: qsTr("Rename")
+                icon.name: "dialog-ok-apply"
+                enabled: channelNameField.text.trim() !== ""
+                onTriggered: renameDialog.accept()
+            },
+            Kirigami.Action {
+                text: qsTr("Reset name")
+                icon.name: "edit-reset"
+                visible: renameDialog.hasName
+                tooltip: qsTr("Show this channel under its OpenRGB name again")
+                onTriggered: {
+                    ledSync.clearChannelName(renameDialog.device, renameDialog.zone);
+                    renameDialog.close();
+                }
+            },
+            Kirigami.Action {
+                text: qsTr("Cancel")
+                icon.name: "dialog-cancel"
+                onTriggered: renameDialog.close()
+            }
+        ]
+
+        ColumnLayout {
+            spacing: Kirigami.Units.smallSpacing
+            Controls.Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("OpenRGB calls this channel “%1”. Your name is shown in this list and on the canvas; LED sync itself is not affected.")
+                    .arg(renameDialog.openRgbName)
+            }
+            Controls.TextField {
+                id: channelNameField
+                objectName: "channelNameField"
+                Layout.fillWidth: true
+                maximumLength: 160 // UTF-16 units; the client cuts to 80 code points
+                placeholderText: renameDialog.openRgbName
+                Accessible.name: qsTr("Name of channel %1").arg(renameDialog.openRgbName)
+                onAccepted: renameDialog.accept()
+            }
+        }
+    }
+
+    // A note while a name was given to a zone OpenRGB now lists under
+    // another name: the entry is kept, the OpenRGB name shown.
+    readonly property bool selectedChannelNameStale: fresh() && selectedDevice !== ""
+        && ledSync.isChannelNameStale(selectedDevice, selectedZone)
+
+    // Properties of the selected zone or strip that is placed: nested under
+    // its row in the list. The controls are set from the placement whenever
+    // it changes (never left on a broken binding).
+    Component {
+        id: stripPanelComponent
+
+        ColumnLayout {
+            id: stripPanel
+            spacing: Kirigami.Units.smallSpacing
+
+            function sync() {
+                const p = lightingPage.selectedPlacement;
+                if (p.device === undefined)
+                    return;
+                rotationCombo.currentIndex = Math.max(0, rotationCombo.indexOfValue(p.rotation));
+                shapeCombo.currentIndex = Math.max(0, shapeCombo.indexOfValue(p.layout));
+                reverseCheck.checked = p.reverse;
+                if (!labelField.activeFocus)
+                    labelField.text = p.label;
+            }
+            Component.onCompleted: sync()
+            Connections {
+                target: lightingPage
+                function onSelectedPlacementChanged() { stripPanel.sync(); }
+            }
+
+            Kirigami.FormLayout {
+                Layout.fillWidth: true
+
+                Controls.TextField {
+                    id: labelField
+                    objectName: "stripNameField"
+                    Kirigami.FormData.label: qsTr("Name:")
+                    Layout.fillWidth: true
+                    maximumLength: 160 // UTF-16 units; the client cuts to 80 code points
+                    placeholderText: lightingPage.channelTitle(lightingPage.selectedDevice, lightingPage.selectedZone)
+                    Accessible.name: qsTr("Name of the selected strip")
+                    Accessible.description: qsTr("Shown on the canvas and in the list, for example “Front Panel”. Leave empty to use the channel name.")
+                    onEditingFinished: {
+                        const p = lightingPage.selectedPlacement;
+                        if (p.device !== undefined && text !== p.label)
+                            ledSync.setPartLabel(p.device, p.zone, p.first, text);
+                    }
+                }
+                RowLayout {
+                    Kirigami.FormData.label: qsTr("LEDs:")
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+                    Controls.Label {
+                        id: rangeSummary
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: {
+                            const p = lightingPage.selectedPlacement;
+                            if (p.device === undefined)
+                                return "";
+                            const info = lightingPage.selectedZoneInfo;
+                            const range = lightingPage.placementRange(p);
+                            if (info === null)
+                                return range === "" ? qsTr("The whole zone") : range;
+                            return range === "" ? qsTr("All %1 of the zone").arg(info.leds)
+                                                : qsTr("%1 of %2").arg(range).arg(info.leds);
+                        }
+                    }
+                    Controls.Button {
+                        visible: lightingPage.canSplit(lightingPage.selectedZoneInfo)
+                        text: lightingPage.selectedSplit ? qsTr("Edit strips…") : qsTr("Split…")
+                        icon.name: "view-split-left-right"
+                        Accessible.name: lightingPage.selectedSplit
+                            ? qsTr("Edit the strips of this channel") : qsTr("Split this channel into strips")
+                        Accessible.description: rangeSummary.text
+                        onClicked: splitDialog.openFor(lightingPage.selectedDevice, lightingPage.selectedZone)
+                    }
+                }
+                Controls.ComboBox {
+                    id: rotationCombo
+                    objectName: "rotationCombo"
+                    Kirigami.FormData.label: qsTr("Rotation:")
+                    textRole: "text"
+                    valueRole: "value"
+                    model: [
+                        { text: qsTr("0°"), value: 0 },
+                        { text: qsTr("90°"), value: 90 },
+                        { text: qsTr("180°"), value: 180 },
+                        { text: qsTr("270°"), value: 270 }
+                    ]
+                    // A wheel over the list must scroll it, not rotate.
+                    wheelEnabled: false
+                    Accessible.name: qsTr("Rotation of the selected strip")
+                    Accessible.description: directionLabel.text
+                    onActivated: function(index) { lightingPage.setSelectedRotation(valueAt(index)); }
+                }
+                // Single-type and 1-LED zones are one block of colour
+                // whatever the layout: no choice to offer.
+                Controls.Label {
+                    Kirigami.FormData.label: qsTr("Shape:")
+                    visible: lightingPage.selectedIsBlock
+                    text: qsTr("One block (the whole rectangle shows one colour)")
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+                Controls.ComboBox {
+                    id: shapeCombo
+                    objectName: "shapeCombo"
+                    Kirigami.FormData.label: qsTr("Shape:")
+                    visible: !lightingPage.selectedIsBlock
+                    textRole: "text"
+                    valueRole: "value"
+                    model: [
+                        { text: qsTr("Auto (from the zone type)"), value: "auto" },
+                        { text: qsTr("Line"), value: "line" },
+                        { text: qsTr("Ring (fan)"), value: "ring" }
+                    ]
+                    wheelEnabled: false
+                    Accessible.name: qsTr("LED layout of the selected strip")
+                    Accessible.description: qsTr("Auto follows the zone type; Ring places the LEDs on a circle, for fans and coolers.")
+                    onActivated: function(index) { lightingPage.setSelectedLayout(valueAt(index)); }
+                }
+                Controls.CheckBox {
+                    id: reverseCheck
+                    objectName: "reverseCheck"
+                    Kirigami.FormData.label: qsTr("Order:")
+                    text: qsTr("Reverse LED order")
+                    Accessible.name: qsTr("Reverse the LED order of the selected strip")
+                    Accessible.description: directionLabel.text
+                    onToggled: lightingPage.updateSelected({ reverse: checked })
+                }
+                // "First LED at the top, then clockwise." — the drawing
+                // says the same with its marker and arrow.
+                Controls.Label {
+                    id: directionLabel
+                    Kirigami.FormData.label: qsTr("Direction:")
+                    visible: text !== ""
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: lightingPage.selectedIsBlock ? ""
+                        : lightingPage.directionText(lightingPage.selectedPlacement,
+                                                     lightingPage.shapeOf(lightingPage.selectedPlacement))
+                }
+            }
+
+            // A strip whose rectangle runs the other way than its rotation
+            // (after a manual resize): offered, never changed silently.
+            RowLayout {
+                Layout.fillWidth: true
+                visible: lightingPage.selectedAxisMismatch
+                spacing: Kirigami.Units.smallSpacing
+                Kirigami.Icon {
+                    source: "dialog-information"
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                    Accessible.ignored: true
+                }
+                Controls.Label {
+                    id: axisHint
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    font: Kirigami.Theme.smallFont
+                    text: qsTr("The LEDs run across the short side — rotate to run them along it.")
+                }
+                Controls.Button {
+                    text: qsTr("Rotate")
+                    icon.name: "object-rotate-right"
+                    Accessible.name: qsTr("Rotate the selected strip by 90°")
+                    Accessible.description: axisHint.text
+                    // 0↔90 and 180↔270 keep the first LED at the start
+                    // (left/top) or the end (right/bottom). The rectangle
+                    // already runs the new way: it is kept.
+                    onClicked: {
+                        const r = lightingPage.selectedPlacement.rotation;
+                        lightingPage.updateSelected({ rotation: r === 0 ? 90 : r === 90 ? 0 : r === 180 ? 270 : 180 });
+                    }
+                }
+            }
+
+            // Reaches past the end of the zone: the worker drives the LEDs
+            // that exist. A hint, not a warning.
+            RowLayout {
+                Layout.fillWidth: true
+                visible: lightingPage.selectedClamped
+                spacing: Kirigami.Units.smallSpacing
+                Kirigami.Icon {
+                    source: "dialog-information"
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                    Accessible.ignored: true
+                }
+                Controls.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    font: Kirigami.Theme.smallFont
+                    text: lightingPage.selectedClamped
+                        ? qsTr("This strip reaches past the zone's %1 LEDs; LED sync drives the %2 that exist.")
+                            .arg(lightingPage.selectedZoneInfo.leds)
+                            .arg(lightingPage.partLeds(lightingPage.selectedPlacement))
+                        : ""
+                }
+            }
+
+            // Placed, but the worker ignores it: the stored zone name no
+            // longer matches the zone at that index, or the strip starts
+            // beyond the zone's LEDs.
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: lightingPage.selectedStale
+                spacing: Kirigami.Units.smallSpacing
+                Controls.Label {
+                    id: staleNote
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: lightingPage.selectedBeyondZone
+                        ? qsTr("This strip starts at LED %1, but the zone has only %2 LEDs now. LED sync ignores it until its LEDs are edited.")
+                            .arg(lightingPage.selectedPlacement.first + 1).arg(lightingPage.selectedZoneInfo.leds)
+                        : qsTr("This placement was made for “%1”, but this zone is now “%2”. LED sync ignores it until it is re-linked.")
+                            .arg(lightingPage.selectedPlaced ? lightingPage.selectedPlacement.zoneName : "")
+                            .arg(lightingPage.selectedZoneInfo !== null ? lightingPage.selectedZoneInfo.name : qsTr("not listed"))
+                }
+                Controls.Button {
+                    visible: !lightingPage.selectedBeyondZone
+                    text: qsTr("Re-link to this zone")
+                    icon.name: "insert-link"
+                    enabled: lightingPage.selectedZoneInfo !== null && lightingPage.selectedZoneInfo.hasName
+                    Accessible.description: staleNote.text
+                    onClicked: ledSync.relinkPlacement(lightingPage.selectedDevice, lightingPage.selectedZone)
+                }
+            }
+
+            Flow {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                Controls.Button {
+                    text: qsTr("Identify")
+                    icon.name: "flashlight-on"
+                    enabled: lightingPage.identifyEnabled
+                    Accessible.name: lightingPage.identifyName
+                    Accessible.description: lightingPage.identifyDescription
+                    Controls.ToolTip.visible: hovered
+                    Controls.ToolTip.text: Accessible.description
+                    onClicked: lightingPage.identifySelected()
+                }
+                Controls.Button {
+                    text: qsTr("Remove")
+                    icon.name: "list-remove"
+                    Accessible.name: lightingPage.selectedSplit
+                        ? qsTr("Remove the selected strip from the canvas")
+                        : qsTr("Remove the selected channel from the canvas")
+                    Accessible.description: lightingPage.selectedSplit
+                        ? qsTr("Its LEDs then take the colours of the whole wallpaper. Edit strips adds it back.") : ""
+                    onClicked: lightingPage.removeSelected()
+                }
+            }
+            Controls.Label {
+                Layout.fillWidth: true
+                visible: identifyTimer.running
+                wrapMode: Text.Wrap
+                text: qsTr("Flashing the LEDs…")
+                Accessible.role: Accessible.AlertMessage
+            }
+        }
+    }
+
+    // Actions of a selected channel that is not placed as a whole: not
+    // placed at all, or split into strips (its strips summary).
+    Component {
+        id: zonePanelComponent
+
+        ColumnLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            Controls.Label {
+                Layout.fillWidth: true
+                visible: lightingPage.selectedFirst < 0
+                wrapMode: Text.Wrap
+                text: {
+                    const parts = lightingPage.selectedParts;
+                    let text = parts.length === 1 ? qsTr("Split into 1 strip:")
+                                                  : qsTr("Split into %1 strips:").arg(parts.length);
+                    for (const p of parts)
+                        text += "\n• " + qsTr("%1 (%2)").arg(lightingPage.partTitle(p)).arg(lightingPage.placementRange(p));
+                    const rest = lightingPage.uncoveredRanges(lightingPage.selectedDevice, lightingPage.selectedZone);
+                    if (rest.length > 0)
+                        text += "\n" + qsTr("%1 are in no strip: they take the colours of the whole wallpaper.").arg(rest.join(", "));
+                    return text;
+                }
+            }
+            Controls.Label {
+                Layout.fillWidth: true
+                visible: lightingPage.selectedFirst >= 0
+                wrapMode: Text.Wrap
+                text: qsTr("Not placed: this channel takes the colours of the whole wallpaper.")
+            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                Controls.Button {
+                    visible: lightingPage.selectedFirst >= 0 && lightingPage.selectedZoneInfo !== null
+                    text: qsTr("Place")
+                    icon.name: "list-add"
+                    enabled: ledSync.placements.length < ledSync.maxPlacements
+                    Accessible.name: qsTr("Place the selected channel on the canvas")
+                    onClicked: lightingPage.place(lightingPage.selectedDevice, lightingPage.selectedZone)
+                }
+                Controls.Button {
+                    visible: lightingPage.canSplit(lightingPage.selectedZoneInfo)
+                    text: lightingPage.selectedSplit ? qsTr("Edit strips…") : qsTr("Split into strips…")
+                    icon.name: "view-split-left-right"
+                    Accessible.name: lightingPage.selectedSplit
+                        ? qsTr("Edit the strips of this channel")
+                        : qsTr("Split this channel into strips, each placed on its own")
+                    onClicked: splitDialog.openFor(lightingPage.selectedDevice, lightingPage.selectedZone)
+                }
+                Controls.Button {
+                    visible: lightingPage.selectedSplit && lightingPage.selectedFirst < 0
+                    text: qsTr("Merge into one")
+                    icon.name: "merge"
+                    Accessible.name: qsTr("Merge the strips back into one channel")
+                    Accessible.description: qsTr("The channel becomes one placement again, where its first strip is.")
+                    onClicked: {
+                        ledSync.mergeZone(lightingPage.selectedDevice, lightingPage.selectedZone);
+                        lightingPage.selectedFirst = 0;
+                    }
+                }
+                Controls.Button {
+                    text: qsTr("Rename channel…")
+                    icon.name: "edit-rename"
+                    onClicked: renameDialog.openFor(lightingPage.selectedDevice, lightingPage.selectedZone)
+                }
+                Controls.Button {
+                    text: qsTr("Identify")
+                    icon.name: "flashlight-on"
+                    enabled: lightingPage.identifyEnabled
+                    Accessible.name: lightingPage.identifyName
+                    Accessible.description: lightingPage.identifyDescription
+                    Controls.ToolTip.visible: hovered
+                    Controls.ToolTip.text: Accessible.description
+                    onClicked: lightingPage.identifySelected()
+                }
+            }
+            Controls.Label {
+                Layout.fillWidth: true
+                visible: identifyTimer.running
+                wrapMode: Text.Wrap
+                text: qsTr("Flashing the LEDs…")
+                Accessible.role: Accessible.AlertMessage
+            }
+        }
+    }
+
+    // Identify (both panels): flashes the selected strip, or the channel.
+    readonly property bool identifyEnabled: ledSync.state === "active" && selectedZoneInfo !== null
+        && selectedDeviceSynced
+    readonly property string identifyName: selectedPlaced && placementRange(selectedPlacement) !== ""
+        ? qsTr("Identify the selected strip") : qsTr("Identify the selected channel")
+    readonly property string identifyDescription: !selectedDeviceSynced
+        ? qsTr("Not available: LED sync leaves this device alone. Turn it on in Settings to identify its zones.")
+        : ledSync.state !== "active"
+        ? qsTr("Available while LED sync is connected to OpenRGB and not paused.")
+        : qsTr("Flashes these LEDs for about two seconds so you can see which ones they are.")
+    function identifySelected() {
+        const p = selectedPlacement;
+        if (p.device !== undefined)
+            ledSync.identify(p.device, p.zone, p.first, p.count);
+        else
+            ledSync.identify(selectedDevice, selectedZone);
+    }
+    Timer {
+        id: identifyTimer
+        interval: 2500
+    }
+    Connections {
+        target: ledSync
+        function onIdentifySent() { identifyTimer.restart(); }
+    }
+
     // ---- Content -------------------------------------------------------------
     Kirigami.PlaceholderMessage {
         anchors.centerIn: parent
@@ -808,6 +1446,7 @@ Kirigami.Page {
 
                 FocusScope {
                     id: canvasArea
+                    objectName: "canvasArea"
 
                     readonly property real fitWidth: Math.min(canvasContainer.width,
                                                               canvasContainer.height * lightingPage.frameAspect)
@@ -893,9 +1532,7 @@ Kirigami.Page {
                     MouseArea {
                         anchors.fill: parent
                         onClicked: {
-                            lightingPage.selectedDevice = "";
-                            lightingPage.selectedZone = -1;
-                            lightingPage.selectedFirst = 0;
+                            lightingPage.clearSelection();
                             canvasArea.forceActiveFocus();
                         }
                     }
@@ -907,14 +1544,13 @@ Kirigami.Page {
                         model: ledSync.placementKeys
                         delegate: PlacementItem {
                             required property string modelData
+                            objectName: "placement/" + modelData
                             readonly property var keyParts: modelData.split("/")
                             readonly property string device: keyParts[0]
                             readonly property int zoneIndex: parseInt(keyParts[1])
                             readonly property int firstLed: parseInt(keyParts[2])
-                            livePlacement: {
-                                ledSync.canvasRevision;
-                                return ledSync.placement(device, zoneIndex, firstLed);
-                            }
+                            livePlacement: lightingPage.fresh()
+                                ? ledSync.placement(device, zoneIndex, firstLed) : ({})
                             frameWidth: canvasArea.width
                             frameHeight: canvasArea.height
                             shape: lightingPage.shapeOf(livePlacement)
@@ -923,16 +1559,8 @@ Kirigami.Page {
                             label: lightingPage.canvasLabel(livePlacement)
                             direction: lightingPage.directionText(livePlacement, shape)
                             connected: lightingPage.deviceInfo(device) !== null
-                            stale: {
-                                ledSync.canvasRevision;
-                                ledSync.devicesRevision;
-                                return ledSync.isPlacementStale(device, zoneIndex, firstLed);
-                            }
-                            clamped: {
-                                ledSync.canvasRevision;
-                                ledSync.devicesRevision;
-                                return ledSync.isPartClamped(device, zoneIndex, firstLed);
-                            }
+                            stale: lightingPage.fresh() && ledSync.isPlacementStale(device, zoneIndex, firstLed)
+                            clamped: lightingPage.fresh() && ledSync.isPartClamped(device, zoneIndex, firstLed)
                             selected: device === lightingPage.selectedDevice
                                 && zoneIndex === lightingPage.selectedZone
                                 && firstLed === lightingPage.selectedFirst
@@ -962,169 +1590,120 @@ Kirigami.Page {
             }
         }
 
-        // ---- Side panel: devices → zones, selected zone ------------------
+        // ---- Side panel: devices → channels → strips ----------------------
+        // The selected row carries its properties nested under it (one
+        // place to edit), with a toggle to collapse them.
         ColumnLayout {
             Layout.fillHeight: true
             Layout.fillWidth: !lightingPage.wide
-            Layout.preferredWidth: lightingPage.wide ? Kirigami.Units.gridUnit * 20 : -1
-            Layout.maximumWidth: lightingPage.wide ? Kirigami.Units.gridUnit * 20 : Number.POSITIVE_INFINITY
+            Layout.preferredWidth: lightingPage.wide ? Kirigami.Units.gridUnit * 22 : -1
+            Layout.maximumWidth: lightingPage.wide ? Kirigami.Units.gridUnit * 22 : Number.POSITIVE_INFINITY
             Layout.maximumHeight: lightingPage.wide ? Number.POSITIVE_INFINITY : lightingPage.height * 0.5
             spacing: Kirigami.Units.smallSpacing
 
             Controls.ScrollView {
+                id: listScroll
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.minimumHeight: Kirigami.Units.gridUnit * 6
+                contentWidth: availableWidth
+                Accessible.name: qsTr("Devices and channels")
 
-                ListView {
-                    id: deviceList
-                    clip: true
-                    model: ledSync.devices
+                ColumnLayout {
+                    id: listColumn
+                    width: listScroll.availableWidth
                     spacing: Kirigami.Units.smallSpacing
-                    Accessible.name: qsTr("Devices and zones")
 
-                    delegate: ColumnLayout {
-                        id: deviceDelegate
-                        required property var modelData
-                        readonly property bool synced: ledSync.disabledDevices.indexOf(modelData.id) < 0
-                        width: ListView.view.width
-                        spacing: 0
+                    Repeater {
+                        model: ledSync.devices
+                        delegate: ColumnLayout {
+                            id: deviceDelegate
+                            required property var modelData
+                            readonly property bool synced: ledSync.disabledDevices.indexOf(modelData.id) < 0
+                            Layout.fillWidth: true
+                            spacing: 0
 
-                        Kirigami.ListSectionHeader {
-                            Layout.fillWidth: true
-                            text: deviceDelegate.modelData.name
-                        }
-                        Controls.Label {
-                            Layout.fillWidth: true
-                            Layout.leftMargin: Kirigami.Units.largeSpacing
-                            visible: !deviceDelegate.synced
-                            wrapMode: Text.Wrap
-                            opacity: 0.7
-                            text: qsTr("Not synced: LED sync leaves this device alone. Turn it on in Settings.")
-                        }
-                        Controls.Label {
-                            Layout.fillWidth: true
-                            Layout.leftMargin: Kirigami.Units.largeSpacing
-                            visible: deviceDelegate.modelData.zones.length === 0
-                            wrapMode: Text.Wrap
-                            opacity: 0.7
-                            text: qsTr("OpenRGB lists no zones for this device.")
-                        }
-
-                        Repeater {
-                            model: deviceDelegate.modelData.zones
-                            delegate: ColumnLayout {
-                                id: zoneColumn
-                                required property var modelData
-                                readonly property string deviceId: deviceDelegate.modelData.id
-                                readonly property var parts: {
-                                    ledSync.canvasRevision;
-                                    return ledSync.zoneParts(deviceId, modelData.index);
-                                }
-                                readonly property bool split: {
-                                    ledSync.canvasRevision;
-                                    return ledSync.isZoneSplit(deviceId, modelData.index);
-                                }
-                                // The whole-zone placement (unsplit), or undefined.
-                                readonly property var whole: !split && parts.length === 1 ? parts[0] : undefined
-                                readonly property bool placed: parts.length > 0
-                                readonly property var uncovered: split ? lightingPage.uncoveredRanges(deviceId, modelData.index) : []
-                                readonly property string title: whole !== undefined && whole.label !== ""
-                                    ? whole.label : modelData.name
-                                readonly property string stateText: split
-                                    ? (parts.length === 1 ? qsTr("1 strip") : qsTr("%1 strips").arg(parts.length))
-                                    : placed ? qsTr("Placed") : qsTr("Not placed")
+                            Kirigami.ListSectionHeader {
                                 Layout.fillWidth: true
-                                spacing: 0
+                                text: deviceDelegate.modelData.name
+                            }
+                            Controls.Label {
+                                Layout.fillWidth: true
+                                Layout.leftMargin: Kirigami.Units.largeSpacing
+                                visible: !deviceDelegate.synced
+                                wrapMode: Text.Wrap
+                                opacity: 0.7
+                                text: qsTr("Not synced: LED sync leaves this device alone. Turn it on in Settings.")
+                            }
+                            Controls.Label {
+                                Layout.fillWidth: true
+                                Layout.leftMargin: Kirigami.Units.largeSpacing
+                                visible: deviceDelegate.modelData.zones.length === 0
+                                wrapMode: Text.Wrap
+                                opacity: 0.7
+                                text: qsTr("OpenRGB lists no zones for this device.")
+                            }
 
-                                Controls.ItemDelegate {
-                                    id: zoneDelegate
+                            Repeater {
+                                model: deviceDelegate.modelData.zones
+                                delegate: ColumnLayout {
+                                    id: zoneColumn
+                                    required property var modelData
+                                    readonly property string deviceId: deviceDelegate.modelData.id
+                                    readonly property int zoneIndex: modelData.index
+                                    readonly property var parts: lightingPage.fresh()
+                                        ? ledSync.zoneParts(deviceId, zoneIndex) : []
+                                    readonly property bool split: lightingPage.fresh()
+                                        && ledSync.isZoneSplit(deviceId, zoneIndex)
+                                    // The whole-zone placement (unsplit), or undefined.
+                                    readonly property var whole: !split && parts.length === 1 ? parts[0] : undefined
+                                    readonly property bool placed: parts.length > 0
+                                    // The strips' first LEDs ("0,7"): a string, so it
+                                    // notifies only when the set of strips changes and
+                                    // the strip rows (and an open properties panel) are
+                                    // not rebuilt by every edit.
+                                    readonly property string stripFirsts: split
+                                        ? parts.map(p => p.first).join(",") : ""
+                                    readonly property var uncovered: split ? lightingPage.uncoveredRanges(deviceId, zoneIndex) : []
+                                    readonly property string userName: lightingPage.channelName(deviceId, zoneIndex)
+                                    // The user's channel name, else a whole placement's
+                                    // label, else OpenRGB's name.
+                                    readonly property string title: userName !== "" ? userName
+                                        : whole !== undefined && whole.label !== "" ? whole.label : modelData.name
+                                    readonly property string stateText: split
+                                        ? (parts.length === 1 ? qsTr("1 strip") : qsTr("%1 strips").arg(parts.length))
+                                        : placed ? qsTr("Placed") : qsTr("Not placed")
+                                    readonly property bool rowSelected: lightingPage.isSelected(deviceId, zoneIndex, split ? -1 : 0)
+                                    readonly property bool expanded: rowSelected && lightingPage.selectionExpanded
                                     Layout.fillWidth: true
-                                    highlighted: lightingPage.selectedDevice === zoneColumn.deviceId
-                                        && lightingPage.selectedZone === zoneColumn.modelData.index
-                                        && (zoneColumn.split ? lightingPage.selectedFirst === -1 : lightingPage.selectedFirst === 0)
-                                    text: zoneColumn.title
-                                    Accessible.name: zoneColumn.title === zoneColumn.modelData.name
-                                        ? qsTr("%1, %2").arg(zoneColumn.title).arg(zoneColumn.stateText)
-                                        : qsTr("%1 (%2), %3").arg(zoneColumn.title).arg(zoneColumn.modelData.name).arg(zoneColumn.stateText)
-                                    Accessible.description: lightingPage.kindText(zoneColumn.modelData)
-                                    onClicked: lightingPage.selectZone(zoneColumn.deviceId, zoneColumn.modelData.index)
+                                    spacing: 0
 
-                                    contentItem: RowLayout {
-                                        spacing: Kirigami.Units.smallSpacing
-                                        Kirigami.Icon {
-                                            // Placed state is also in the text below.
-                                            source: zoneColumn.split ? "view-split-left-right"
-                                                : zoneColumn.placed ? "checkmark" : ""
-                                            Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                                            Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                                            Accessible.ignored: true
-                                        }
-                                        ColumnLayout {
-                                            Layout.fillWidth: true
-                                            spacing: 0
-                                            Controls.Label {
-                                                Layout.fillWidth: true
-                                                text: zoneColumn.title
-                                                elide: Text.ElideRight
-                                            }
-                                            Controls.Label {
-                                                Layout.fillWidth: true
-                                                text: zoneColumn.title !== zoneColumn.modelData.name
-                                                    ? qsTr("%1 · %2 · %3").arg(zoneColumn.modelData.name)
-                                                        .arg(lightingPage.kindText(zoneColumn.modelData)).arg(zoneColumn.stateText)
-                                                    : qsTr("%1 · %2").arg(lightingPage.kindText(zoneColumn.modelData))
-                                                        .arg(zoneColumn.stateText)
-                                                elide: Text.ElideRight
-                                                font: Kirigami.Theme.smallFont
-                                                opacity: 0.7
-                                            }
-                                        }
-                                        Controls.Button {
-                                            visible: !zoneColumn.placed
-                                            text: qsTr("Place")
-                                            icon.name: "list-add"
-                                            enabled: ledSync.placements.length < ledSync.maxPlacements
-                                            Accessible.name: qsTr("Place %1 on the canvas").arg(zoneColumn.modelData.name)
-                                            onClicked: lightingPage.place(zoneColumn.deviceId, zoneColumn.modelData.index)
+                                    Connections {
+                                        target: lightingPage
+                                        function onRevealSerialChanged() {
+                                            if (zoneColumn.rowSelected)
+                                                lightingPage.reveal(zoneColumn);
                                         }
                                     }
-                                }
 
-                                // Strips of a split zone, by first LED.
-                                Repeater {
-                                    model: zoneColumn.split ? zoneColumn.parts : []
-                                    delegate: Controls.ItemDelegate {
-                                        id: partDelegate
-                                        required property var modelData
-                                        readonly property string range: lightingPage.placementRange(modelData)
-                                        readonly property bool stale: {
-                                            ledSync.canvasRevision;
-                                            ledSync.devicesRevision;
-                                            return ledSync.isPlacementStale(modelData.device, modelData.zone, modelData.first);
-                                        }
-                                        readonly property bool clamped: {
-                                            ledSync.canvasRevision;
-                                            ledSync.devicesRevision;
-                                            return ledSync.isPartClamped(modelData.device, modelData.zone, modelData.first);
-                                        }
-                                        readonly property string stateText: stale ? qsTr("Ignored by LED sync")
-                                            : clamped ? qsTr("Placed, shortened to the zone")
-                                            : qsTr("Placed")
+                                    Controls.ItemDelegate {
+                                        id: zoneDelegate
+                                        objectName: "zoneRow/" + zoneColumn.deviceId + "/" + zoneColumn.zoneIndex
                                         Layout.fillWidth: true
-                                        leftPadding: Kirigami.Units.gridUnit * 1.5
-                                        highlighted: lightingPage.selectedDevice === modelData.device
-                                            && lightingPage.selectedZone === modelData.zone
-                                            && lightingPage.selectedFirst === modelData.first
-                                        text: lightingPage.partTitle(modelData)
-                                        Accessible.name: qsTr("%1, %2, %3").arg(text).arg(range).arg(stateText)
-                                        Accessible.description: qsTr("Strip of %1").arg(zoneColumn.modelData.name)
-                                        onClicked: lightingPage.select(modelData.device, modelData.zone, modelData.first)
+                                        highlighted: zoneColumn.rowSelected
+                                        text: zoneColumn.title
+                                        Accessible.name: zoneColumn.title === zoneColumn.modelData.name
+                                            ? qsTr("%1, %2").arg(zoneColumn.title).arg(zoneColumn.stateText)
+                                            : qsTr("%1 (%2), %3").arg(zoneColumn.title).arg(zoneColumn.modelData.name).arg(zoneColumn.stateText)
+                                        Accessible.description: lightingPage.kindText(zoneColumn.modelData)
+                                        onClicked: lightingPage.selectZone(zoneColumn.deviceId, zoneColumn.zoneIndex)
 
                                         contentItem: RowLayout {
                                             spacing: Kirigami.Units.smallSpacing
                                             Kirigami.Icon {
-                                                source: partDelegate.stale ? "emblem-warning" : "checkmark"
+                                                // Placed state is also in the text below.
+                                                source: zoneColumn.split ? "view-split-left-right"
+                                                    : zoneColumn.placed ? "checkmark" : ""
                                                 Layout.preferredWidth: Kirigami.Units.iconSizes.small
                                                 Layout.preferredHeight: Kirigami.Units.iconSizes.small
                                                 Accessible.ignored: true
@@ -1134,29 +1713,162 @@ Kirigami.Page {
                                                 spacing: 0
                                                 Controls.Label {
                                                     Layout.fillWidth: true
-                                                    text: partDelegate.text
+                                                    text: zoneColumn.title
                                                     elide: Text.ElideRight
+                                                    color: zoneDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                                                 }
                                                 Controls.Label {
+                                                    objectName: "zoneSubtitle"
                                                     Layout.fillWidth: true
-                                                    text: qsTr("%1 · %2").arg(partDelegate.range).arg(partDelegate.stateText)
+                                                    text: zoneColumn.title !== zoneColumn.modelData.name
+                                                        ? qsTr("%1 · %2 · %3").arg(zoneColumn.modelData.name)
+                                                            .arg(lightingPage.kindText(zoneColumn.modelData)).arg(zoneColumn.stateText)
+                                                        : qsTr("%1 · %2").arg(lightingPage.kindText(zoneColumn.modelData))
+                                                            .arg(zoneColumn.stateText)
                                                     elide: Text.ElideRight
                                                     font: Kirigami.Theme.smallFont
                                                     opacity: 0.7
+                                                    color: zoneDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                                                 }
+                                            }
+                                            Controls.ToolButton {
+                                                objectName: "renameButton"
+                                                icon.name: "edit-rename"
+                                                display: Controls.AbstractButton.IconOnly
+                                                text: qsTr("Rename channel…")
+                                                Accessible.name: qsTr("Rename channel %1").arg(zoneColumn.title)
+                                                Controls.ToolTip.visible: hovered
+                                                Controls.ToolTip.text: text
+                                                onClicked: renameDialog.openFor(zoneColumn.deviceId, zoneColumn.zoneIndex)
+                                            }
+                                            Controls.Button {
+                                                // The open panel offers it too.
+                                                visible: !zoneColumn.placed && !zoneColumn.expanded
+                                                text: qsTr("Place")
+                                                icon.name: "list-add"
+                                                enabled: ledSync.placements.length < ledSync.maxPlacements
+                                                Accessible.name: qsTr("Place %1 on the canvas").arg(zoneColumn.title)
+                                                onClicked: lightingPage.place(zoneColumn.deviceId, zoneColumn.zoneIndex)
+                                            }
+                                            ExpandToggle {
+                                                visible: zoneColumn.rowSelected
+                                                expanded: zoneColumn.expanded
+                                                onClicked: lightingPage.selectionExpanded = !lightingPage.selectionExpanded
+                                                rowName: zoneColumn.title
                                             }
                                         }
                                     }
-                                }
 
-                                Controls.Label {
-                                    Layout.fillWidth: true
-                                    Layout.leftMargin: Kirigami.Units.gridUnit * 1.5 + Kirigami.Units.iconSizes.small
-                                    visible: zoneColumn.uncovered.length > 0
-                                    wrapMode: Text.Wrap
-                                    font: Kirigami.Theme.smallFont
-                                    opacity: 0.7
-                                    text: qsTr("%1: in no strip (whole wallpaper)").arg(zoneColumn.uncovered.join(", "))
+                                    // The channel's own properties: its
+                                    // whole-zone placement, or (unplaced /
+                                    // split) the channel's actions.
+                                    Loader {
+                                        Layout.fillWidth: true
+                                        Layout.leftMargin: Kirigami.Units.gridUnit
+                                        active: zoneColumn.expanded
+                                        visible: active
+                                        sourceComponent: lightingPage.selectedPlaced ? stripPanelComponent : zonePanelComponent
+                                    }
+
+                                    // Strips of a split zone, by first LED.
+                                    Repeater {
+                                        model: zoneColumn.stripFirsts === "" ? [] : zoneColumn.stripFirsts.split(",")
+                                        delegate: ColumnLayout {
+                                            id: partColumn
+                                            required property string modelData
+                                            readonly property int firstLed: parseInt(modelData)
+                                            // The strip itself, live.
+                                            readonly property var part: lightingPage.fresh()
+                                                ? ledSync.placement(zoneColumn.deviceId, zoneColumn.zoneIndex, firstLed) : ({})
+                                            readonly property string range: partColumn.part.device !== undefined ? lightingPage.placementRange(partColumn.part) : ""
+                                            readonly property bool stale: lightingPage.fresh()
+                                                && ledSync.isPlacementStale(zoneColumn.deviceId, zoneColumn.zoneIndex, firstLed)
+                                            readonly property bool clamped: lightingPage.fresh()
+                                                && ledSync.isPartClamped(zoneColumn.deviceId, zoneColumn.zoneIndex, firstLed)
+                                            readonly property string stateText: stale ? qsTr("Ignored by LED sync")
+                                                : clamped ? qsTr("Placed, shortened to the zone")
+                                                : qsTr("Placed")
+                                            readonly property string title: partColumn.part.device !== undefined ? lightingPage.partTitle(partColumn.part) : ""
+                                            readonly property bool rowSelected: lightingPage.isSelected(zoneColumn.deviceId, zoneColumn.zoneIndex, firstLed)
+                                            readonly property bool expanded: rowSelected && lightingPage.selectionExpanded
+                                            Layout.fillWidth: true
+                                            spacing: 0
+
+                                            Connections {
+                                                target: lightingPage
+                                                function onRevealSerialChanged() {
+                                                    if (partColumn.rowSelected)
+                                                        lightingPage.reveal(partColumn);
+                                                }
+                                            }
+
+                                            Controls.ItemDelegate {
+                                                id: partDelegate
+                                                objectName: "stripRow/" + zoneColumn.deviceId + "/"
+                                                    + zoneColumn.zoneIndex + "/" + partColumn.firstLed
+                                                Layout.fillWidth: true
+                                                leftPadding: Kirigami.Units.gridUnit * 1.5
+                                                highlighted: partColumn.rowSelected
+                                                text: partColumn.title
+                                                Accessible.name: qsTr("%1, %2, %3").arg(text).arg(partColumn.range).arg(partColumn.stateText)
+                                                Accessible.description: qsTr("Strip of %1").arg(zoneColumn.title)
+                                                onClicked: lightingPage.select(zoneColumn.deviceId, zoneColumn.zoneIndex,
+                                                                               partColumn.firstLed, true)
+
+                                                contentItem: RowLayout {
+                                                    spacing: Kirigami.Units.smallSpacing
+                                                    Kirigami.Icon {
+                                                        source: partColumn.stale ? "emblem-warning" : "checkmark"
+                                                        Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                                                        Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                                                        Accessible.ignored: true
+                                                    }
+                                                    ColumnLayout {
+                                                        Layout.fillWidth: true
+                                                        spacing: 0
+                                                        Controls.Label {
+                                                            Layout.fillWidth: true
+                                                            text: partColumn.title
+                                                            elide: Text.ElideRight
+                                                            color: partDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+                                                        }
+                                                        Controls.Label {
+                                                            Layout.fillWidth: true
+                                                            text: qsTr("%1 · %2").arg(partColumn.range).arg(partColumn.stateText)
+                                                            elide: Text.ElideRight
+                                                            font: Kirigami.Theme.smallFont
+                                                            opacity: 0.7
+                                                            color: partDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+                                                        }
+                                                    }
+                                                    ExpandToggle {
+                                                        visible: partColumn.rowSelected
+                                                        expanded: partColumn.expanded
+                                                        onClicked: lightingPage.selectionExpanded = !lightingPage.selectionExpanded
+                                                        rowName: partColumn.title
+                                                    }
+                                                }
+                                            }
+
+                                            Loader {
+                                                Layout.fillWidth: true
+                                                Layout.leftMargin: Kirigami.Units.gridUnit * 2
+                                                active: partColumn.expanded
+                                                visible: active
+                                                sourceComponent: stripPanelComponent
+                                            }
+                                        }
+                                    }
+
+                                    Controls.Label {
+                                        Layout.fillWidth: true
+                                        Layout.leftMargin: Kirigami.Units.gridUnit * 1.5 + Kirigami.Units.iconSizes.small
+                                        visible: zoneColumn.uncovered.length > 0
+                                        wrapMode: Text.Wrap
+                                        font: Kirigami.Theme.smallFont
+                                        opacity: 0.7
+                                        text: qsTr("%1: in no strip (whole wallpaper)").arg(zoneColumn.uncovered.join(", "))
+                                    }
                                 }
                             }
                         }
@@ -1173,334 +1885,6 @@ Kirigami.Page {
                 text: unlisted === 1
                     ? qsTr("1 placed zone belongs to a device that is not connected right now. It is kept.")
                     : qsTr("%1 placed zones belong to devices that are not connected right now. They are kept.").arg(unlisted)
-            }
-
-            // Selected zone or strip.
-            Controls.GroupBox {
-                id: selectedBox
-                Layout.fillWidth: true
-                visible: lightingPage.selectedDevice !== ""
-                title: {
-                    if (lightingPage.selectedDevice === "")
-                        return "";
-                    const zone = lightingPage.zoneLabel(lightingPage.selectedDevice, lightingPage.selectedZone);
-                    if (!lightingPage.selectedPlaced || lightingPage.selectedPlacement.label === "")
-                        return zone;
-                    return qsTr("%1 (%2)").arg(lightingPage.selectedPlacement.label).arg(zone);
-                }
-
-                contentItem: ColumnLayout {
-                    spacing: Kirigami.Units.smallSpacing
-
-                    // A split zone itself: its strips in words.
-                    Controls.Label {
-                        id: splitSummary
-                        Layout.fillWidth: true
-                        visible: lightingPage.selectedFirst < 0
-                        wrapMode: Text.Wrap
-                        text: {
-                            const parts = lightingPage.selectedParts;
-                            let text = parts.length === 1 ? qsTr("Split into 1 strip:")
-                                                          : qsTr("Split into %1 strips:").arg(parts.length);
-                            for (const p of parts)
-                                text += "\n• " + qsTr("%1 (%2)").arg(lightingPage.partTitle(p)).arg(lightingPage.placementRange(p));
-                            const rest = lightingPage.uncoveredRanges(lightingPage.selectedDevice, lightingPage.selectedZone);
-                            if (rest.length > 0)
-                                text += "\n" + qsTr("%1 are in no strip: they take the colours of the whole wallpaper.").arg(rest.join(", "));
-                            return text;
-                        }
-                    }
-
-                    Kirigami.FormLayout {
-                        Layout.fillWidth: true
-                        visible: lightingPage.selectedPlaced
-
-                        Controls.TextField {
-                            id: labelField
-                            Kirigami.FormData.label: qsTr("Name:")
-                            Layout.fillWidth: true
-                            maximumLength: 160 // UTF-16 units; the client cuts to 80 code points
-                            text: lightingPage.selectedPlaced ? lightingPage.selectedPlacement.label : ""
-                            placeholderText: lightingPage.selectedZoneInfo !== null
-                                ? lightingPage.selectedZoneInfo.name : qsTr("No name")
-                            Accessible.name: qsTr("Name of the selected strip")
-                            Accessible.description: qsTr("Shown on the canvas and in the list, for example “Front Panel”. Leave empty to use the zone name.")
-                            onEditingFinished: {
-                                const p = lightingPage.selectedPlacement;
-                                if (p.device !== undefined && text !== p.label)
-                                    ledSync.setPartLabel(p.device, p.zone, p.first, text);
-                            }
-                        }
-                        RowLayout {
-                            Kirigami.FormData.label: qsTr("LEDs:")
-                            spacing: Kirigami.Units.smallSpacing
-                            Controls.Label {
-                                id: rangeSummary
-                                Layout.fillWidth: true
-                                wrapMode: Text.Wrap
-                                text: {
-                                    const p = lightingPage.selectedPlacement;
-                                    if (p.device === undefined)
-                                        return "";
-                                    const info = lightingPage.selectedZoneInfo;
-                                    const range = lightingPage.placementRange(p);
-                                    if (info === null)
-                                        return range === "" ? qsTr("The whole zone") : range;
-                                    return range === "" ? qsTr("All %1 of the zone").arg(info.leds)
-                                                        : qsTr("%1 of %2").arg(range).arg(info.leds);
-                                }
-                            }
-                            Controls.Button {
-                                visible: lightingPage.canSplit(lightingPage.selectedZoneInfo)
-                                text: lightingPage.selectedSplit ? qsTr("Edit strips…") : qsTr("Split into strips…")
-                                icon.name: "view-split-left-right"
-                                Accessible.name: lightingPage.selectedSplit
-                                    ? qsTr("Edit the strips of this zone") : qsTr("Split this zone into strips")
-                                Accessible.description: rangeSummary.text
-                                onClicked: splitDialog.openFor(lightingPage.selectedDevice, lightingPage.selectedZone)
-                            }
-                        }
-
-                        Controls.ComboBox {
-                            Kirigami.FormData.label: qsTr("Rotation:")
-                            textRole: "text"
-                            valueRole: "value"
-                            model: [
-                                { text: qsTr("0°"), value: 0 },
-                                { text: qsTr("90°"), value: 90 },
-                                { text: qsTr("180°"), value: 180 },
-                                { text: qsTr("270°"), value: 270 }
-                            ]
-                            currentIndex: lightingPage.selectedPlaced
-                                ? indexOfValue(lightingPage.selectedPlacement.rotation) : 0
-                            Accessible.name: qsTr("Rotation of the selected strip")
-                            Accessible.description: directionLabel.text
-                            onActivated: lightingPage.updateSelected({ rotation: currentValue })
-                        }
-                        // Single-type and 1-LED zones are one block of colour
-                        // whatever the layout: no choice to offer.
-                        Controls.Label {
-                            Kirigami.FormData.label: qsTr("Shape:")
-                            visible: lightingPage.selectedIsBlock
-                            text: qsTr("One block (the whole rectangle shows one colour)")
-                            wrapMode: Text.Wrap
-                            Layout.fillWidth: true
-                        }
-                        Controls.ComboBox {
-                            Kirigami.FormData.label: qsTr("Shape:")
-                            visible: !lightingPage.selectedIsBlock
-                            textRole: "text"
-                            valueRole: "value"
-                            model: [
-                                { text: qsTr("Auto (from the zone type)"), value: "auto" },
-                                { text: qsTr("Line"), value: "line" },
-                                { text: qsTr("Ring (fan)"), value: "ring" }
-                            ]
-                            currentIndex: lightingPage.selectedPlaced
-                                ? indexOfValue(lightingPage.selectedPlacement.layout) : 0
-                            Accessible.name: qsTr("LED layout of the selected strip")
-                            Accessible.description: qsTr("Auto follows the zone type; Ring places the LEDs on a circle, for fans and coolers.")
-                            onActivated: lightingPage.updateSelected({ layout: currentValue })
-                        }
-                        Controls.CheckBox {
-                            Kirigami.FormData.label: qsTr("Order:")
-                            text: qsTr("Reverse LED order")
-                            checked: lightingPage.selectedPlaced && lightingPage.selectedPlacement.reverse
-                            Accessible.name: qsTr("Reverse the LED order of the selected strip")
-                            Accessible.description: directionLabel.text
-                            onToggled: lightingPage.updateSelected({ reverse: checked })
-                        }
-                        // "First LED at the top, then clockwise." — the
-                        // drawing says the same with its marker and arrow.
-                        Controls.Label {
-                            id: directionLabel
-                            Kirigami.FormData.label: qsTr("Direction:")
-                            visible: text !== ""
-                            Layout.fillWidth: true
-                            wrapMode: Text.Wrap
-                            text: lightingPage.selectedIsBlock ? ""
-                                : lightingPage.directionText(lightingPage.selectedPlacement,
-                                                             lightingPage.shapeOf(lightingPage.selectedPlacement))
-                        }
-                    }
-
-                    // A strip whose rectangle runs the other way than its
-                    // rotation: offered, never changed silently.
-                    RowLayout {
-                        Layout.fillWidth: true
-                        visible: lightingPage.selectedAxisMismatch
-                        spacing: Kirigami.Units.smallSpacing
-                        Kirigami.Icon {
-                            source: "dialog-information"
-                            Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                            Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                            Accessible.ignored: true
-                        }
-                        Controls.Label {
-                            id: axisHint
-                            Layout.fillWidth: true
-                            wrapMode: Text.Wrap
-                            font: Kirigami.Theme.smallFont
-                            text: qsTr("The LEDs run across the short side — rotate to run them along it.")
-                        }
-                        Controls.Button {
-                            text: qsTr("Rotate")
-                            icon.name: "object-rotate-right"
-                            Accessible.name: qsTr("Rotate the selected strip by 90°")
-                            Accessible.description: axisHint.text
-                            // 0↔90 and 180↔270 keep the first LED at the
-                            // start (left/top) or the end (right/bottom).
-                            onClicked: {
-                                const r = lightingPage.selectedPlacement.rotation;
-                                lightingPage.updateSelected({ rotation: r === 0 ? 90 : r === 90 ? 0 : r === 180 ? 270 : 180 });
-                            }
-                        }
-                    }
-
-                    // Reaches past the end of the zone: the worker drives
-                    // the LEDs that exist. A hint, not a warning.
-                    RowLayout {
-                        Layout.fillWidth: true
-                        visible: lightingPage.selectedClamped
-                        spacing: Kirigami.Units.smallSpacing
-                        Kirigami.Icon {
-                            source: "dialog-information"
-                            Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                            Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                            Accessible.ignored: true
-                        }
-                        Controls.Label {
-                            Layout.fillWidth: true
-                            wrapMode: Text.Wrap
-                            font: Kirigami.Theme.smallFont
-                            text: lightingPage.selectedClamped
-                                ? qsTr("This strip reaches past the zone's %1 LEDs; LED sync drives the %2 that exist.")
-                                    .arg(lightingPage.selectedZoneInfo.leds)
-                                    .arg(lightingPage.partLeds(lightingPage.selectedPlacement))
-                                : ""
-                        }
-                    }
-
-                    // Placed, but the worker ignores it: the stored zone name
-                    // no longer matches the zone at that index, or the strip
-                    // starts beyond the zone's LEDs.
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        visible: lightingPage.selectedStale
-                        spacing: Kirigami.Units.smallSpacing
-                        Controls.Label {
-                            id: staleNote
-                            Layout.fillWidth: true
-                            wrapMode: Text.Wrap
-                            text: lightingPage.selectedBeyondZone
-                                ? qsTr("This strip starts at LED %1, but the zone has only %2 LEDs now. LED sync ignores it until its LEDs are edited.")
-                                    .arg(lightingPage.selectedPlacement.first + 1).arg(lightingPage.selectedZoneInfo.leds)
-                                : qsTr("This placement was made for “%1”, but this zone is now “%2”. LED sync ignores it until it is re-linked.")
-                                    .arg(lightingPage.selectedPlaced ? lightingPage.selectedPlacement.zoneName : "")
-                                    .arg(lightingPage.selectedZoneInfo !== null ? lightingPage.selectedZoneInfo.name : qsTr("not listed"))
-                        }
-                        Controls.Button {
-                            visible: !lightingPage.selectedBeyondZone
-                            text: qsTr("Re-link to this zone")
-                            icon.name: "insert-link"
-                            enabled: lightingPage.selectedZoneInfo !== null && lightingPage.selectedZoneInfo.hasName
-                            Accessible.description: staleNote.text
-                            onClicked: ledSync.relinkPlacement(lightingPage.selectedDevice, lightingPage.selectedZone)
-                        }
-                    }
-
-                    Controls.Label {
-                        Layout.fillWidth: true
-                        visible: !lightingPage.selectedPlaced && lightingPage.selectedFirst >= 0
-                        wrapMode: Text.Wrap
-                        text: qsTr("Not placed: this zone takes the colours of the whole wallpaper.")
-                    }
-
-                    Flow {
-                        Layout.fillWidth: true
-                        spacing: Kirigami.Units.smallSpacing
-
-                        Controls.Button {
-                            visible: !lightingPage.selectedPlaced && lightingPage.selectedFirst >= 0
-                                && lightingPage.selectedZoneInfo !== null
-                            text: qsTr("Place")
-                            icon.name: "list-add"
-                            enabled: ledSync.placements.length < ledSync.maxPlacements
-                            Accessible.name: qsTr("Place the selected zone on the canvas")
-                            onClicked: lightingPage.place(lightingPage.selectedDevice, lightingPage.selectedZone)
-                        }
-                        Controls.Button {
-                            visible: !lightingPage.selectedPlaced && lightingPage.canSplit(lightingPage.selectedZoneInfo)
-                            text: lightingPage.selectedSplit ? qsTr("Edit strips…") : qsTr("Split into strips…")
-                            icon.name: "view-split-left-right"
-                            Accessible.name: lightingPage.selectedSplit
-                                ? qsTr("Edit the strips of this zone")
-                                : qsTr("Split this zone into strips, each placed on its own")
-                            onClicked: splitDialog.openFor(lightingPage.selectedDevice, lightingPage.selectedZone)
-                        }
-                        Controls.Button {
-                            visible: lightingPage.selectedSplit && lightingPage.selectedFirst < 0
-                            text: qsTr("Merge into one zone")
-                            icon.name: "merge"
-                            Accessible.name: qsTr("Merge the strips back into one zone")
-                            Accessible.description: qsTr("The zone becomes one placement again, where its first strip is.")
-                            onClicked: {
-                                ledSync.mergeZone(lightingPage.selectedDevice, lightingPage.selectedZone);
-                                lightingPage.selectedFirst = 0;
-                            }
-                        }
-                        Controls.Button {
-                            text: qsTr("Identify")
-                            icon.name: "flashlight-on"
-                            enabled: ledSync.state === "active" && lightingPage.selectedZoneInfo !== null
-                                && lightingPage.selectedDeviceSynced
-                            Accessible.name: lightingPage.selectedPlaced && lightingPage.placementRange(lightingPage.selectedPlacement) !== ""
-                                ? qsTr("Identify the selected strip") : qsTr("Identify the selected zone")
-                            Accessible.description: !lightingPage.selectedDeviceSynced
-                                ? qsTr("Not available: LED sync leaves this device alone. Turn it on in Settings to identify its zones.")
-                                : ledSync.state !== "active"
-                                ? qsTr("Available while LED sync is connected to OpenRGB and not paused.")
-                                : qsTr("Flashes these LEDs for about two seconds so you can see which ones they are.")
-                            Controls.ToolTip.visible: hovered
-                            Controls.ToolTip.text: Accessible.description
-                            onClicked: {
-                                const p = lightingPage.selectedPlacement;
-                                if (p.device !== undefined)
-                                    ledSync.identify(p.device, p.zone, p.first, p.count);
-                                else
-                                    ledSync.identify(lightingPage.selectedDevice, lightingPage.selectedZone);
-                            }
-                        }
-                        Controls.Button {
-                            visible: lightingPage.selectedPlaced
-                            text: qsTr("Remove")
-                            icon.name: "list-remove"
-                            Accessible.name: lightingPage.selectedSplit
-                                ? qsTr("Remove the selected strip from the canvas")
-                                : qsTr("Remove the selected zone from the canvas")
-                            Accessible.description: lightingPage.selectedSplit
-                                ? qsTr("Its LEDs then take the colours of the whole wallpaper. Edit strips adds it back.") : ""
-                            onClicked: lightingPage.removeSelected()
-                        }
-                    }
-
-                    Controls.Label {
-                        id: identifyNote
-                        Layout.fillWidth: true
-                        visible: identifyTimer.running
-                        wrapMode: Text.Wrap
-                        text: qsTr("Flashing the LEDs…")
-                        Accessible.role: Accessible.AlertMessage
-                        Timer {
-                            id: identifyTimer
-                            interval: 2500
-                        }
-                        Connections {
-                            target: ledSync
-                            function onIdentifySent() { identifyTimer.restart(); }
-                        }
-                    }
-                }
             }
 
             RowLayout {
