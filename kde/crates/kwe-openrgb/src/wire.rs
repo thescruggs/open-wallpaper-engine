@@ -23,6 +23,7 @@ pub mod packet_id {
     pub const REQUEST_PROTOCOL_VERSION: u32 = 40;
     pub const SET_CLIENT_NAME: u32 = 50;
     pub const DEVICE_LIST_UPDATED: u32 = 100;
+    pub const RESIZE_ZONE: u32 = 1000;
     pub const UPDATE_LEDS: u32 = 1050;
     pub const UPDATE_ZONE_LEDS: u32 = 1051;
     pub const SET_CUSTOM_MODE: u32 = 1100;

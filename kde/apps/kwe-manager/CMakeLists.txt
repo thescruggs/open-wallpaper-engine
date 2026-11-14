@@ -75,6 +75,8 @@ qt_add_qml_module(kwe-manager
         qml/PlaylistPanel.qml
         qml/SettingsPage.qml
         qml/LedSyncSection.qml
+        qml/LightingPage.qml
+        qml/PlacementItem.qml
         qml/SteamSignInCard.qml
         qml/RemoteItemCard.qml
         qml/WorkshopBrowsePage.qml

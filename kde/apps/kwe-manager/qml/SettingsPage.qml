@@ -132,69 +132,81 @@ Kirigami.ScrollablePage {
             opacity: 0.8
         }
 
-        Repeater {
-            model: settingsPage.rendererKinds
+        // The "settings loaded" gate sits on this wrapper, outside the
+        // Repeater delegate. Inside the delegate (Qt 6.12), the combo boxes'
+        // `enabled: settingsClient.loaded` was evaluated during the delegate's
+        // incubation with only the delegate's own ids in scope: root context
+        // properties (and JS globals) read as undefined, every start logged
+        // "Cannot read property 'loaded' of undefined", and the gate never
+        // applied. Ids and functions in the delegate are unaffected.
+        // Children inherit `enabled`.
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.largeSpacing
+            enabled: settingsClient.loaded
 
-            delegate: Controls.GroupBox {
-                id: kindBox
+            Repeater {
+                model: settingsPage.rendererKinds
 
-                required property var modelData
+                delegate: Controls.GroupBox {
+                    id: kindBox
 
-                Layout.fillWidth: true
-                title: kindBox.modelData.label
+                    required property var modelData
 
-                contentItem: Kirigami.FormLayout {
-                    Controls.ComboBox {
-                        id: scalingBox
+                    Layout.fillWidth: true
+                    title: kindBox.modelData.label
 
-                        Kirigami.FormData.label: qsTr("Scaling:")
-                        textRole: "text"
-                        valueRole: "value"
-                        enabled: settingsClient.loaded
-                        model: [
-                            { text: qsTr("Aspect (fit, letterbox)"), value: "aspect" },
-                            { text: qsTr("Fill (crop to cover)"), value: "fill" },
-                            { text: qsTr("Stretch (ignore aspect)"), value: "stretch" }
-                        ]
-                        Accessible.name: qsTr("Default scaling mode for %1 wallpapers").arg(kindBox.modelData.kind)
-                        // The daemon record arrives after construction and can
-                        // change underneath (another client, migration), so the
-                        // selection is re-synced on every change.
-                        function sync() {
-                            currentIndex = indexOfValue(rendererDefaults.scaling(kindBox.modelData.kind));
+                    contentItem: Kirigami.FormLayout {
+                        Controls.ComboBox {
+                            id: scalingBox
+
+                            Kirigami.FormData.label: qsTr("Scaling:")
+                            textRole: "text"
+                            valueRole: "value"
+                            model: [
+                                { text: qsTr("Aspect (fit, letterbox)"), value: "aspect" },
+                                { text: qsTr("Fill (crop to cover)"), value: "fill" },
+                                { text: qsTr("Stretch (ignore aspect)"), value: "stretch" }
+                            ]
+                            Accessible.name: qsTr("Default scaling mode for %1 wallpapers").arg(kindBox.modelData.kind)
+                            // The daemon record arrives after construction and can
+                            // change underneath (another client, migration), so the
+                            // selection is re-synced on every change.
+                            function sync() {
+                                currentIndex = indexOfValue(rendererDefaults.scaling(kindBox.modelData.kind));
+                            }
+                            Component.onCompleted: sync()
+                            Connections {
+                                target: rendererDefaults
+                                function onChanged() { scalingBox.sync(); }
+                            }
+                            onActivated: rendererDefaults.setScaling(kindBox.modelData.kind, currentValue)
                         }
-                        Component.onCompleted: sync()
-                        Connections {
-                            target: rendererDefaults
-                            function onChanged() { scalingBox.sync(); }
-                        }
-                        onActivated: rendererDefaults.setScaling(kindBox.modelData.kind, currentValue)
-                    }
-                    Controls.ComboBox {
-                        id: fpsBox
+                        Controls.ComboBox {
+                            id: fpsBox
 
-                        Kirigami.FormData.label: qsTr("Frame rate limit:")
-                        textRole: "text"
-                        valueRole: "value"
-                        enabled: settingsClient.loaded
-                        model: [
-                            { text: qsTr("15 fps"), value: 15 },
-                            { text: qsTr("24 fps"), value: 24 },
-                            { text: qsTr("30 fps"), value: 30 },
-                            { text: qsTr("60 fps"), value: 60 }
-                        ]
-                        Accessible.name: qsTr("Default frame rate limit for %1 wallpapers").arg(kindBox.modelData.kind)
-                        Accessible.description: qsTr("Lower values use less CPU and GPU")
-                        function sync() {
-                            const index = indexOfValue(rendererDefaults.fps(kindBox.modelData.kind));
-                            currentIndex = index >= 0 ? index : indexOfValue(30);
+                            Kirigami.FormData.label: qsTr("Frame rate limit:")
+                            textRole: "text"
+                            valueRole: "value"
+                            model: [
+                                { text: qsTr("15 fps"), value: 15 },
+                                { text: qsTr("24 fps"), value: 24 },
+                                { text: qsTr("30 fps"), value: 30 },
+                                { text: qsTr("60 fps"), value: 60 }
+                            ]
+                            Accessible.name: qsTr("Default frame rate limit for %1 wallpapers").arg(kindBox.modelData.kind)
+                            Accessible.description: qsTr("Lower values use less CPU and GPU")
+                            function sync() {
+                                const index = indexOfValue(rendererDefaults.fps(kindBox.modelData.kind));
+                                currentIndex = index >= 0 ? index : indexOfValue(30);
+                            }
+                            Component.onCompleted: sync()
+                            Connections {
+                                target: rendererDefaults
+                                function onChanged() { fpsBox.sync(); }
+                            }
+                            onActivated: rendererDefaults.setFps(kindBox.modelData.kind, currentValue)
                         }
-                        Component.onCompleted: sync()
-                        Connections {
-                            target: rendererDefaults
-                            function onChanged() { fpsBox.sync(); }
-                        }
-                        onActivated: rendererDefaults.setFps(kindBox.modelData.kind, currentValue)
                     }
                 }
             }

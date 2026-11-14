@@ -353,6 +353,7 @@ version = "0.1.0-alpha.1"
 name = "kwe-openrgb"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "libc",
  "serde_json",
  "thiserror",
 ]

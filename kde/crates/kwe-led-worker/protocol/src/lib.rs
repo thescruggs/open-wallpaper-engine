@@ -4,7 +4,10 @@
 //! * stdin (daemon → worker): NDJSON lines of at most [`MAX_LINE_BYTES`].
 //!   The renderer `audio_bands` line from `kwe-input-protocol` is accepted
 //!   unchanged; the LED-only control lines (`led_config`, `led_frame`,
-//!   `led_status_request`, `led_reprobe`, `led_stop`) are defined here.
+//!   `led_status_request`, `led_reprobe`, `led_stop`, `led_canvas`,
+//!   `led_identify`) are defined here.
+//! * canvas file (daemon writes, worker reads; path sent in `led_canvas`):
+//!   see [`canvas`].
 //! * stdout (worker → daemon): `led_status` lines of at most
 //!   [`MAX_STATUS_LINE_BYTES`].
 //!
@@ -14,12 +17,20 @@
 //!
 //! The wire format and implementation are original to this project.
 
+pub mod canvas;
+
 use std::path::{Component, Path, PathBuf};
 
 use kwe_input_protocol::AudioFrame;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+
+pub use canvas::{
+    CANVAS_VERSION, Canvas, CanvasError, Layout, MAX_CANVAS_FILE_BYTES, MAX_LABEL_CHARS,
+    MAX_PART_COUNT, MAX_PART_FIRST, MAX_PLACEMENTS, MAX_ZONE_INDEX, MIN_PLACEMENT_SIZE,
+    PLACEMENT_EPSILON, PartRange, Placement, ROTATIONS, decode_canvas_file, encode_canvas_file,
+};
 
 pub const VERSION: u32 = 1;
 /// stdin line cap, newline included; the same cap as renderer input.
@@ -39,6 +50,9 @@ pub const MAX_STATUS_DEVICES: usize = 32;
 pub const MAX_STATUS_ZONES: usize = 16;
 /// Display strings (names, vendor, ...) are cut to this many characters.
 pub const MAX_STATUS_TEXT: usize = 80;
+/// `led_identify.ms` bounds (milliseconds).
+pub const IDENTIFY_MIN_MS: u32 = 100;
+pub const IDENTIFY_MAX_MS: u32 = 5000;
 /// Length of a [`device_id`]: 16 lowercase hex digits.
 pub const DEVICE_ID_LEN: usize = 16;
 
@@ -204,6 +218,18 @@ pub enum Control {
     StatusRequest,
     Reprobe,
     Stop,
+    /// `led_canvas`: the canvas file to (re)load; `None` = no canvas (every
+    /// zone samples the whole frame).
+    Canvas(Option<PathBuf>),
+    /// `led_identify`: flash one zone — or the LED sub-range `range` of it
+    /// ([`PartRange::WHOLE`] when `first`/`count` are absent) — for `ms`
+    /// (`IDENTIFY_MIN_MS..=IDENTIFY_MAX_MS`), then resume.
+    Identify {
+        device: String,
+        zone: u32,
+        range: PartRange,
+        ms: u32,
+    },
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -257,6 +283,47 @@ struct FrameLine {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct IdentifyLine {
+    version: u32,
+    #[serde(rename = "type")]
+    _type: String,
+    device: String,
+    zone: u32,
+    #[serde(default)]
+    first: u32,
+    #[serde(default)]
+    count: u32,
+    ms: u32,
+}
+
+fn validate_identify(
+    device: &str,
+    zone: u32,
+    range: PartRange,
+    ms: u32,
+) -> Result<(), ControlError> {
+    if !is_device_id(device) {
+        return Err(ControlError::Invalid(
+            "identify device must be 16 lowercase hex digits",
+        ));
+    }
+    if zone >= MAX_ZONE_INDEX {
+        return Err(ControlError::Invalid("identify zone must be below 64"));
+    }
+    if range.first > MAX_PART_FIRST {
+        return Err(ControlError::Invalid("identify first must be at most 8191"));
+    }
+    if range.count > MAX_PART_COUNT {
+        return Err(ControlError::Invalid("identify count must be at most 8192"));
+    }
+    if !(IDENTIFY_MIN_MS..=IDENTIFY_MAX_MS).contains(&ms) {
+        return Err(ControlError::Invalid("identify ms must be 100..=5000"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BareLine {
     version: u32,
     #[serde(rename = "type")]
@@ -280,26 +347,56 @@ fn json_err(e: serde_json::Error) -> ControlError {
     ControlError::Json(text)
 }
 
-/// Validates a frame path: absolute, UTF-8, at most [`MAX_PATH_BYTES`], no
-/// NUL, no `.`/`..` components. Whether it exists is checked per read.
-pub fn validate_frame_path(text: &str) -> Result<PathBuf, ControlError> {
+/// Error texts of [`check_path`] for one kind of path.
+struct PathErrors {
+    length: &'static str,
+    relative: &'static str,
+    dots: &'static str,
+}
+
+fn check_path(text: &str, errors: &PathErrors) -> Result<PathBuf, ControlError> {
     if text.is_empty() || text.len() > MAX_PATH_BYTES || text.contains('\0') {
-        return Err(ControlError::Invalid("frame path length or NUL"));
+        return Err(ControlError::Invalid(errors.length));
     }
     let path = Path::new(text);
     if !path.is_absolute() {
-        return Err(ControlError::Invalid("frame path must be absolute"));
+        return Err(ControlError::Invalid(errors.relative));
     }
     if text.split('/').any(|part| part == "." || part == "..") {
-        return Err(ControlError::Invalid("frame path must not contain . or .."));
+        return Err(ControlError::Invalid(errors.dots));
     }
     if path
         .components()
         .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
-        return Err(ControlError::Invalid("frame path must not contain . or .."));
+        return Err(ControlError::Invalid(errors.dots));
     }
     Ok(path.to_path_buf())
+}
+
+/// Validates a frame path: absolute, UTF-8, at most [`MAX_PATH_BYTES`], no
+/// NUL, no `.`/`..` components. Whether it exists is checked per read.
+pub fn validate_frame_path(text: &str) -> Result<PathBuf, ControlError> {
+    check_path(
+        text,
+        &PathErrors {
+            length: "frame path length or NUL",
+            relative: "frame path must be absolute",
+            dots: "frame path must not contain . or ..",
+        },
+    )
+}
+
+/// Validates a canvas file path: the same rules as [`validate_frame_path`].
+pub fn validate_canvas_path(text: &str) -> Result<PathBuf, ControlError> {
+    check_path(
+        text,
+        &PathErrors {
+            length: "canvas path length or NUL",
+            relative: "canvas path must be absolute",
+            dots: "canvas path must not contain . or ..",
+        },
+    )
 }
 
 /// Decodes one stdin line (with or without its trailing newline).
@@ -348,6 +445,26 @@ pub fn decode_control(bytes: &[u8]) -> Result<Control, ControlError> {
                 Some(p) => Ok(Control::Frame(Some(validate_frame_path(&p)?))),
             }
         }
+        "led_canvas" => {
+            let line: FrameLine = serde_json::from_value(value).map_err(json_err)?;
+            check_version(line.version)?;
+            match line.path {
+                None => Ok(Control::Canvas(None)),
+                Some(p) => Ok(Control::Canvas(Some(validate_canvas_path(&p)?))),
+            }
+        }
+        "led_identify" => {
+            let line: IdentifyLine = serde_json::from_value(value).map_err(json_err)?;
+            check_version(line.version)?;
+            let range = PartRange::new(line.first, line.count);
+            validate_identify(&line.device, line.zone, range, line.ms)?;
+            Ok(Control::Identify {
+                device: line.device,
+                zone: line.zone,
+                range,
+                ms: line.ms,
+            })
+        }
         "led_status_request" | "led_reprobe" | "led_stop" => {
             let line: BareLine = serde_json::from_value(value).map_err(json_err)?;
             check_version(line.version)?;
@@ -388,6 +505,13 @@ pub fn encode_config(patch: &ConfigPatch) -> Result<Vec<u8>, ControlError> {
     Ok(bytes)
 }
 
+fn bounded(bytes: Vec<u8>) -> Result<Vec<u8>, ControlError> {
+    if bytes.len() > MAX_LINE_BYTES {
+        return Err(ControlError::TooLarge);
+    }
+    Ok(bytes)
+}
+
 /// Encodes a `led_frame` line; `None` clears the frame source.
 pub fn encode_frame(path: Option<&Path>) -> Result<Vec<u8>, ControlError> {
     let path = match path {
@@ -400,11 +524,45 @@ pub fn encode_frame(path: Option<&Path>) -> Result<Vec<u8>, ControlError> {
             Value::String(text.to_string())
         }
     };
-    let bytes = line(serde_json::json!({"version": VERSION, "type": "led_frame", "path": path}));
-    if bytes.len() > MAX_LINE_BYTES {
-        return Err(ControlError::TooLarge);
+    bounded(line(
+        serde_json::json!({"version": VERSION, "type": "led_frame", "path": path}),
+    ))
+}
+
+/// Encodes a `led_canvas` line; `None` = no canvas.
+pub fn encode_canvas(path: Option<&Path>) -> Result<Vec<u8>, ControlError> {
+    let path = match path {
+        None => Value::Null,
+        Some(p) => {
+            let text = p
+                .to_str()
+                .ok_or(ControlError::Invalid("canvas path must be UTF-8"))?;
+            validate_canvas_path(text)?;
+            Value::String(text.to_string())
+        }
+    };
+    bounded(line(
+        serde_json::json!({"version": VERSION, "type": "led_canvas", "path": path}),
+    ))
+}
+
+/// Encodes a `led_identify` line (validated). `first`/`count` are written
+/// only for a sub-range; [`PartRange::WHOLE`] gives the whole-zone line.
+pub fn encode_identify(
+    device: &str,
+    zone: u32,
+    range: PartRange,
+    ms: u32,
+) -> Result<Vec<u8>, ControlError> {
+    validate_identify(device, zone, range, ms)?;
+    let mut value = serde_json::json!({
+        "version": VERSION, "type": "led_identify", "device": device, "zone": zone, "ms": ms,
+    });
+    if !range.is_whole() {
+        value["first"] = range.first.into();
+        value["count"] = range.count.into();
     }
-    Ok(bytes)
+    bounded(line(value))
 }
 
 pub fn encode_status_request() -> Vec<u8> {
@@ -471,10 +629,22 @@ pub enum ZoneKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZoneInfo {
+    /// Cut to [`MAX_STATUS_TEXT`] chars; `Placement::zone_name` is compared
+    /// against this cut value.
     pub name: String,
     #[serde(rename = "type")]
     pub kind: ZoneKind,
     pub leds: u32,
+    /// The zone's resize range as reported by OpenRGB (`leds_min ==
+    /// leds_max` = fixed size). Additive (canvas C1): 0 from an older worker.
+    #[serde(default)]
+    pub leds_min: u32,
+    #[serde(default)]
+    pub leds_max: u32,
+    /// Segments the server reports for this zone (protocol 4+; 0 before).
+    /// Additive (canvas C1): 0 from an older worker.
+    #[serde(default)]
+    pub segments: u32,
     /// `[height, width]` for matrix zones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matrix: Option<[u32; 2]>,
@@ -536,6 +706,20 @@ pub struct AudioInfo {
     pub silent: bool,
 }
 
+/// Status `canvas` object: the canvas the worker is mapping with.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CanvasStatus {
+    /// A canvas file is loaded and in use (may have 0 placements).
+    pub loaded: bool,
+    /// Placements in the loaded canvas.
+    pub placements: u32,
+    /// Placements whose device/zone/zone_name match no live zone (ignored).
+    pub stale: u32,
+    /// Last load failure (cut to [`MAX_STATUS_TEXT`] chars); the previous
+    /// canvas, if any, stays in use. `null` after a successful load.
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Counters {
     pub ticks: u64,
@@ -586,6 +770,9 @@ pub struct StatusLine {
     pub driven_count: u32,
     pub devices: Vec<DeviceInfo>,
     pub devices_truncated: bool,
+    /// Additive (canvas C1): decodes as "not loaded" from an older worker.
+    #[serde(default)]
+    pub canvas: CanvasStatus,
     pub counters: Counters,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<RestoreSummary>,
@@ -596,13 +783,17 @@ pub fn cut(text: &str) -> String {
 }
 
 /// Serializes a status line within [`MAX_STATUS_LINE_BYTES`]: if it does
-/// not fit, zone lists are dropped first (`zones_truncated`), then devices
-/// from the end (`devices_truncated`). Always returns a line that fits.
+/// not fit, zone lists are dropped first, one device at a time from the end
+/// (`zones_truncated`), so the first devices keep theirs; then devices from
+/// the end (`devices_truncated`). Always returns a line that fits.
 pub fn encode_status(status: &StatusLine) -> Vec<u8> {
     let mut status = status.clone();
     if status.devices.len() > MAX_STATUS_DEVICES {
         status.devices.truncate(MAX_STATUS_DEVICES);
         status.devices_truncated = true;
+    }
+    if let Some(error) = &mut status.canvas.error {
+        *error = cut(error);
     }
     let fits = |s: &StatusLine| -> Option<Vec<u8>> {
         let mut bytes = serde_json::to_vec(s).ok()?;
@@ -612,15 +803,39 @@ pub fn encode_status(status: &StatusLine) -> Vec<u8> {
     if let Some(b) = fits(&status) {
         return b;
     }
-    for d in &mut status.devices {
-        if !d.zones.is_empty() {
-            d.zones.clear();
-            d.zones_truncated = true;
+    // Serialized size of each zone list, to drop the fewest lists without
+    // re-encoding the whole line per device (at most 32 + 1 encodes).
+    let total = serde_json::to_vec(&status).map_or(usize::MAX, |b| b.len() + 1);
+    let mut excess = total.saturating_sub(MAX_STATUS_LINE_BYTES);
+    for d in status.devices.iter_mut().rev() {
+        if excess == 0 {
+            break;
         }
+        if d.zones.is_empty() {
+            continue;
+        }
+        // `[..]` → `[]`, and `false` → `true` is one byte shorter.
+        let size = serde_json::to_vec(&d.zones).map_or(0, |b| b.len());
+        let flag = usize::from(!d.zones_truncated);
+        d.zones.clear();
+        d.zones_truncated = true;
+        excess = excess.saturating_sub(size.saturating_sub(2) + flag);
     }
     loop {
         if let Some(b) = fits(&status) {
             return b;
+        }
+        // Remaining zone lists go before any device does (the estimate
+        // above is exact; this keeps the order if it ever is not).
+        if let Some(d) = status
+            .devices
+            .iter_mut()
+            .rev()
+            .find(|d| !d.zones.is_empty())
+        {
+            d.zones.clear();
+            d.zones_truncated = true;
+            continue;
         }
         if status.devices.pop().is_none() {
             break;
@@ -793,6 +1008,9 @@ mod tests {
                     name: "z".repeat(MAX_STATUS_TEXT),
                     kind: ZoneKind::Matrix,
                     leds: 100,
+                    leds_min: 100,
+                    leds_max: 100,
+                    segments: 0,
                     matrix: Some([6, 22]),
                 })
                 .collect(),
@@ -832,9 +1050,212 @@ mod tests {
             driven_count: 0,
             devices,
             devices_truncated: false,
+            canvas: CanvasStatus::default(),
             counters: Counters::default(),
             restore: None,
         }
+    }
+
+    #[test]
+    fn canvas_lines_validate_paths() {
+        let line =
+            encode_canvas(Some(Path::new("/home/u/.config/kwe/led-canvas-v1.json"))).unwrap();
+        assert_eq!(
+            decode_control(&line).unwrap(),
+            Control::Canvas(Some(PathBuf::from(
+                "/home/u/.config/kwe/led-canvas-v1.json"
+            )))
+        );
+        assert_eq!(
+            decode_control(&encode_canvas(None).unwrap()).unwrap(),
+            Control::Canvas(None)
+        );
+        assert_eq!(
+            decode_control(br#"{"version":1,"type":"led_canvas","path":null}"#).unwrap(),
+            Control::Canvas(None)
+        );
+        for bad in ["relative/c.json", "/a/../b", "/a/./b", ""] {
+            let l = format!(r#"{{"version":1,"type":"led_canvas","path":"{bad}"}}"#);
+            assert!(decode_control(l.as_bytes()).is_err(), "{bad}");
+            assert!(encode_canvas(Some(Path::new(bad))).is_err(), "{bad}");
+        }
+        for bad in [
+            &br#"{"version":1,"type":"led_canvas","path":"/a b"}"#[..],
+            br#"{"version":1,"type":"led_canvas","path":"/a","extra":1}"#,
+            br#"{"version":2,"type":"led_canvas","path":null}"#,
+        ] {
+            assert!(
+                decode_control(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let long = format!("/{}", "a".repeat(MAX_LINE_BYTES));
+        assert!(encode_canvas(Some(Path::new(&long))).is_err());
+    }
+
+    #[test]
+    fn identify_lines_round_trip_and_validate() {
+        let id = "0123456789abcdef";
+        let line = encode_identify(id, 3, PartRange::WHOLE, 1500).unwrap();
+        assert!(!String::from_utf8_lossy(&line).contains("first"));
+        assert_eq!(
+            decode_control(&line).unwrap(),
+            Control::Identify {
+                device: id.into(),
+                zone: 3,
+                range: PartRange::WHOLE,
+                ms: 1500
+            }
+        );
+        for (zone, ms) in [(0, IDENTIFY_MIN_MS), (MAX_ZONE_INDEX - 1, IDENTIFY_MAX_MS)] {
+            assert!(
+                decode_control(&encode_identify(id, zone, PartRange::WHOLE, ms).unwrap()).is_ok()
+            );
+        }
+        // A sub-range round-trips; either field alone decodes too.
+        for range in [
+            PartRange::new(7, 12),
+            PartRange::new(7, 0),
+            PartRange::new(0, 7),
+            PartRange::new(MAX_PART_FIRST, MAX_PART_COUNT),
+        ] {
+            let line = encode_identify(id, 1, range, 800).unwrap();
+            assert_eq!(
+                decode_control(&line).unwrap(),
+                Control::Identify {
+                    device: id.into(),
+                    zone: 1,
+                    range,
+                    ms: 800
+                }
+            );
+        }
+        assert_eq!(
+            decode_control(
+                br#"{"version":1,"type":"led_identify","device":"0123456789abcdef","zone":0,"first":3,"ms":500}"#
+            )
+            .unwrap(),
+            Control::Identify {
+                device: id.into(),
+                zone: 0,
+                range: PartRange::new(3, 0),
+                ms: 500
+            }
+        );
+        for (first, count) in [(MAX_PART_FIRST + 1, 0), (0, MAX_PART_COUNT + 1)] {
+            assert!(encode_identify(id, 0, PartRange::new(first, count), 500).is_err());
+            let l = format!(
+                r#"{{"version":1,"type":"led_identify","device":"{id}","zone":0,"first":{first},"count":{count},"ms":500}}"#
+            );
+            assert!(decode_control(l.as_bytes()).is_err(), "{l}");
+        }
+        for (dev, zone, ms) in [
+            ("0123456789ABCDEF", 0, 1000),
+            ("abc", 0, 1000),
+            (id, MAX_ZONE_INDEX, 1000),
+            (id, 0, IDENTIFY_MIN_MS - 1),
+            (id, 0, IDENTIFY_MAX_MS + 1),
+        ] {
+            assert!(
+                encode_identify(dev, zone, PartRange::WHOLE, ms).is_err(),
+                "{dev} {zone} {ms}"
+            );
+            let l = format!(
+                r#"{{"version":1,"type":"led_identify","device":"{dev}","zone":{zone},"ms":{ms}}}"#
+            );
+            assert!(decode_control(l.as_bytes()).is_err(), "{l}");
+        }
+        for bad in [
+            &br#"{"version":1,"type":"led_identify","device":"0123456789abcdef","zone":0}"#[..],
+            br#"{"version":1,"type":"led_identify","device":"0123456789abcdef","zone":-1,"ms":500}"#,
+            br#"{"version":1,"type":"led_identify","device":"0123456789abcdef","zone":0,"ms":500,"x":1}"#,
+            br#"{"version":2,"type":"led_identify","device":"0123456789abcdef","zone":0,"ms":500}"#,
+        ] {
+            assert!(decode_control(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn status_from_an_older_worker_without_canvas_fields_decodes() {
+        let mut value = serde_json::to_value(sample_status(vec![device(0, 1)])).unwrap();
+        value.as_object_mut().unwrap().remove("canvas");
+        let zone = &mut value["devices"][0]["zones"][0];
+        for key in ["leds_min", "leds_max", "segments"] {
+            zone.as_object_mut().unwrap().remove(key);
+        }
+        let back = decode_status(value.to_string().as_bytes()).unwrap();
+        assert_eq!(back.canvas, CanvasStatus::default());
+        assert!(!back.canvas.loaded);
+        let z = &back.devices[0].zones[0];
+        assert_eq!((z.leds_min, z.leds_max, z.segments), (0, 0, 0));
+    }
+
+    #[test]
+    fn status_canvas_object_round_trips_and_error_is_cut() {
+        let mut status = sample_status(vec![]);
+        status.canvas = CanvasStatus {
+            loaded: true,
+            placements: 3,
+            stale: 1,
+            error: Some("e".repeat(500)),
+        };
+        let bytes = encode_status(&status);
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.contains(r#""canvas":{"loaded":true,"placements":3,"stale":1,"error":"#));
+        let back = decode_status(&bytes).unwrap();
+        assert_eq!(back.canvas.error.unwrap().chars().count(), MAX_STATUS_TEXT);
+    }
+
+    #[test]
+    fn full_inventory_keeps_zones_of_the_first_devices() {
+        // 32 devices x 16 zones, every text field at its cap: zone lists
+        // are dropped from the end until the line fits; devices stay.
+        let mut status = sample_status(
+            (0..MAX_STATUS_DEVICES)
+                .map(|i| device(i, MAX_STATUS_ZONES))
+                .collect(),
+        );
+        status.canvas.error = Some("e".repeat(MAX_STATUS_TEXT));
+        let bytes = encode_status(&status);
+        assert!(bytes.len() <= MAX_STATUS_LINE_BYTES);
+        let back = decode_status(&bytes).unwrap();
+        assert!(!back.devices_truncated);
+        assert_eq!(back.devices.len(), MAX_STATUS_DEVICES);
+        let kept = back
+            .devices
+            .iter()
+            .take_while(|d| !d.zones.is_empty())
+            .count();
+        assert!(kept >= 1, "no device kept its zones");
+        for d in &back.devices[..kept] {
+            assert_eq!(d.zones.len(), MAX_STATUS_ZONES);
+            assert!(!d.zones_truncated);
+        }
+        for d in &back.devices[kept..] {
+            assert!(d.zones.is_empty() && d.zones_truncated);
+        }
+        // Dropping one fewer list would not have fit: the fewest were dropped.
+        let mut one_more = back.clone();
+        one_more.devices[kept] = status.devices[kept].clone();
+        assert!(serde_json::to_vec(&one_more).unwrap().len() + 1 > MAX_STATUS_LINE_BYTES);
+
+        // Realistic names (≤ 24 chars) for 32 x 16 zones: the first 12+
+        // devices keep all 16 zones (typical setups have far fewer zones).
+        let mut realistic = status.clone();
+        for d in &mut realistic.devices {
+            d.name = "ASUS ROG STRIX B650E-F".into();
+            d.vendor = "ASUS".into();
+            d.serial = String::new();
+            d.location = "HID: /dev/hidraw12".into();
+            for z in &mut d.zones {
+                z.name = "Addressable Header 2".into();
+            }
+        }
+        let back = decode_status(&encode_status(&realistic)).unwrap();
+        assert_eq!(back.devices.len(), MAX_STATUS_DEVICES);
+        let kept = back.devices.iter().filter(|d| !d.zones.is_empty()).count();
+        assert!(kept >= 12, "kept {kept}");
     }
 
     #[test]

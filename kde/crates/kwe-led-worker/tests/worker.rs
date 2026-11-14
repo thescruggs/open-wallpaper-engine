@@ -17,8 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use kwe_frame_protocol::{FrameSpec, SharedFrameWriter};
 use kwe_input_protocol::{AudioFrame, encode_audio_frame};
 use kwe_led_protocol::{
-    ConfigPatch, FrameState, Mode, State, StatusLine, decode_status, device_id, encode_config,
-    encode_frame, encode_status_request, encode_stop,
+    Canvas, ConfigPatch, FrameState, Layout, Mode, PartRange, Placement, State, StatusLine,
+    decode_status, device_id, encode_canvas, encode_canvas_file, encode_config, encode_frame,
+    encode_identify, encode_status_request, encode_stop,
 };
 use kwe_openrgb::stub::{
     Fault, StubConfig, StubServer, sample_controller, sample_matrix_controller,
@@ -1515,5 +1516,213 @@ fn restore_saved_pass_restores_leftovers_and_is_quiet_otherwise() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "needs --saved-modes");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Canvas C2: `led_canvas` and `led_identify` end to end.
+// ---------------------------------------------------------------------------
+
+fn canvas_file(path: &Path, placements: Vec<Placement>) {
+    let bytes = encode_canvas_file(&Canvas {
+        version: 1,
+        placements,
+    })
+    .unwrap();
+    // Atomic replace, as the daemon writes it.
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+fn rect(device: &str, zone: u32, name: &str, x: f32, w: f32) -> Placement {
+    Placement {
+        device: device.into(),
+        zone,
+        zone_name: name.into(),
+        label: String::new(),
+        first: 0,
+        count: 0,
+        x,
+        y: 0.0,
+        w,
+        h: 1.0,
+        rotation: 0,
+        reverse: false,
+        layout: Layout::Auto,
+    }
+}
+
+/// A loaded canvas makes a placed zone follow its rect; a bad file keeps
+/// it and reports `canvas.error`; a reload of the same path picks up the
+/// rewrite; `led_canvas null` returns to the whole-frame mapping.
+#[test]
+fn canvas_file_places_zones_and_bad_files_keep_the_previous_canvas() {
+    let stub = StubServer::start(StubConfig {
+        controllers: vec![sample_controller("Strip", &[("A", 4)])],
+        ..StubConfig::default()
+    })
+    .unwrap();
+    let dir = temp_dir("canvas");
+    let frame = dir.join("frame.bin");
+    let _writer = write_frame(&frame, |x| if x < 32 { [255, 0, 0] } else { [0, 0, 255] });
+    let canvas = dir.join("led-canvas-v1.json");
+    let strip = id_of(&stub.controllers()[0]);
+    canvas_file(&canvas, vec![rect(&strip, 0, "A", 0.5, 0.5)]);
+    let mut w = Worker::spawn(stub.port(), &["--frame", frame.to_str().unwrap()]);
+    w.send(&encode_canvas(Some(&canvas)).unwrap());
+    // Right half only: the whole strip blue.
+    assert!(
+        wait_until(WAIT, || all_near(&colors(&stub, 0), BLUE, 8)),
+        "{:?}",
+        colors(&stub, 0)
+    );
+    let st = w.wait_status("canvas loaded", |s| {
+        s.canvas.loaded && s.canvas.placements == 1 && s.state == State::Active
+    });
+    assert_eq!((st.canvas.stale, st.canvas.error.clone()), (0, None));
+
+    // Invalid rewrite: previous canvas kept, error reported.
+    std::fs::write(&canvas, br#"{"version":1,"placements":[{"device":"x"}]}"#).unwrap();
+    w.send(&encode_canvas(Some(&canvas)).unwrap());
+    let st = w.wait_new_status("canvas error", |s| s.canvas.error.is_some());
+    assert!(
+        st.canvas.loaded && st.canvas.placements == 1,
+        "{:?}",
+        st.canvas
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert!(all_near(&colors(&stub, 0), BLUE, 8), "kept");
+
+    // Same path, rewritten with a stale name and a left-half placement.
+    canvas_file(
+        &canvas,
+        vec![
+            rect(&strip, 0, "", 0.0, 0.5),
+            rect(&strip, 1, "missing zone", 0.0, 1.0),
+        ],
+    );
+    w.send(&encode_canvas(Some(&canvas)).unwrap());
+    assert!(wait_until(WAIT, || all_near(&colors(&stub, 0), RED, 8)));
+    let st = w.wait_new_status("reloaded", |s| s.canvas.placements == 2);
+    assert_eq!((st.canvas.stale, st.canvas.error.clone()), (1, None));
+
+    // Cleared: whole frame again (left red, right blue).
+    w.send(&encode_canvas(None).unwrap());
+    assert!(wait_until(WAIT, || {
+        let c = colors(&stub, 0);
+        all_near(&c[..2], RED, 8) && all_near(&c[2..], BLUE, 8)
+    }));
+    let st = w.wait_new_status("cleared", |s| !s.canvas.loaded);
+    assert_eq!((st.canvas.placements, st.canvas.stale), (0, 0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `led_identify` with no source: only the target device is taken, its
+/// zone shows white, then it is given back to its own mode; the other
+/// device is never touched. Unknown zones are ignored.
+#[test]
+fn identify_lights_only_the_target_zone_then_gives_it_back() {
+    let stub = StubServer::start(StubConfig::default()).unwrap();
+    let mut w = Worker::spawn(stub.port(), &["--mode", "spectrum"]);
+    w.wait_status("waiting", |s| {
+        s.reason.as_deref() == Some("waiting_for_source") && s.devices.len() == 2
+    });
+    let strip = id_of(&stub.controllers()[1]);
+    w.send(&encode_identify(&strip, 9, PartRange::WHOLE, 1000).unwrap());
+    w.send(&encode_status_request());
+    w.wait_new_status("after ignored identify", |_| true);
+    thread::sleep(Duration::from_millis(200));
+    assert!(untouched(&stub), "unknown zone ignored");
+
+    w.send(&encode_identify(&strip, 1, PartRange::WHOLE, 800).unwrap());
+    assert!(wait_until(WAIT, || {
+        let c = colors(&stub, 1);
+        all_near(&c[4..], Rgb::new(255, 255, 255), 0) && all_near(&c[..4], BLACK, 0)
+    }));
+    let st = w.wait_status("identify driving", |s| s.driven_count == 1);
+    assert!(st.reason.is_none());
+    assert_eq!(stub.controllers()[0].active_mode, 2);
+    // Over: given back, waiting again.
+    assert!(wait_until(WAIT, || stub
+        .controllers()
+        .iter()
+        .all(|c| c.active_mode == 2)));
+    w.wait_new_status("released", |s| {
+        s.reason.as_deref() == Some("waiting_for_source") && s.driven_count == 0
+    });
+    assert_eq!(count(&stub, 0, packet_id::SET_CUSTOM_MODE), 0);
+    assert_eq!(count(&stub, 0, packet_id::UPDATE_LEDS), 0);
+}
+
+/// Canvas parts end to end: two parts of one 6-LED zone on opposite halves
+/// of a split frame, the LEDs between them unplaced; `led_identify` with a
+/// range flashes only that part.
+#[test]
+fn canvas_parts_split_one_zone_and_identify_flashes_one_part() {
+    let stub = StubServer::start(StubConfig {
+        controllers: vec![sample_controller("Hub", &[("Channel A1", 8)])],
+        ..StubConfig::default()
+    })
+    .unwrap();
+    let dir = temp_dir("canvas-parts");
+    let frame = dir.join("frame.bin");
+    let _writer = write_frame(&frame, |x| if x < 32 { [255, 0, 0] } else { [0, 0, 255] });
+    let canvas = dir.join("led-canvas-v1.json");
+    let hub = id_of(&stub.controllers()[0]);
+    // LEDs 0–2 "Front Panel" on the right (blue) half, LEDs 6–7 on the left
+    // (red) half; LEDs 3–5 unplaced (whole-frame slices 3, 4, 5 of 8:
+    // red, blue, blue).
+    canvas_file(
+        &canvas,
+        vec![
+            Placement {
+                label: "Front Panel".into(),
+                first: 0,
+                count: 3,
+                ..rect(&hub, 0, "Channel A1", 0.5, 0.5)
+            },
+            Placement {
+                label: "GPU".into(),
+                first: 6,
+                count: 0,
+                ..rect(&hub, 0, "Channel A1", 0.0, 0.5)
+            },
+        ],
+    );
+    let mut w = Worker::spawn(stub.port(), &["--frame", frame.to_str().unwrap()]);
+    w.send(&encode_canvas(Some(&canvas)).unwrap());
+    let want = |c: &[Rgb]| {
+        all_near(&c[..3], BLUE, 8)
+            && all_near(&c[3..4], RED, 8)
+            && all_near(&c[4..6], BLUE, 8)
+            && all_near(&c[6..], RED, 8)
+    };
+    assert!(
+        wait_until(WAIT, || want(&colors(&stub, 0))),
+        "{:?}",
+        colors(&stub, 0)
+    );
+    let st = w.wait_status("parts loaded", |s| {
+        s.canvas.loaded && s.canvas.placements == 2 && s.state == State::Active
+    });
+    assert_eq!((st.canvas.stale, st.canvas.error.clone()), (0, None));
+
+    w.send(&encode_identify(&hub, 0, PartRange::new(6, 0), 800).unwrap());
+    let white = Rgb::new(255, 255, 255);
+    assert!(
+        wait_until(WAIT, || {
+            let c = colors(&stub, 0);
+            all_near(&c[6..], white, 0) && c[..6].iter().all(|k| k.r < 40 && k.b < 40)
+        }),
+        "{:?}",
+        colors(&stub, 0)
+    );
+    // Over: the parts' colours again.
+    assert!(
+        wait_until(WAIT, || want(&colors(&stub, 0))),
+        "{:?}",
+        colors(&stub, 0)
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

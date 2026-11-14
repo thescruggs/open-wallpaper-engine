@@ -85,14 +85,19 @@ daemon's own doing.
 
 NDJSON, one JSON object per line, ≤ **4096 bytes** including the newline
 (`kwe_led_protocol::MAX_LINE_BYTES`, the renderer input cap). Encoders:
-`encode_config`, `encode_frame`, `encode_status_request`, `encode_reprobe`,
-`encode_stop`; the worker decodes with `decode_control`.
+`encode_config`, `encode_frame`, `encode_canvas`, `encode_identify`,
+`encode_status_request`, `encode_reprobe`, `encode_stop`; the worker decodes
+with `decode_control`.
 
 ```json
 {"version":1,"type":"audio_bands","sequence":4,"left":[...16|32|64 floats 0..1],"right":[...]}
 {"version":1,"type":"led_config","mode":"ambient+pulse","brightness":60,"rate_hz":15,"disabled_devices":["0123456789abcdef"]}
 {"version":1,"type":"led_frame","path":"/run/user/1000/kwe/frames/worker-7.bin"}
 {"version":1,"type":"led_frame","path":null}
+{"version":1,"type":"led_canvas","path":"/home/u/.config/kwe/led-canvas-v1.json"}
+{"version":1,"type":"led_canvas","path":null}
+{"version":1,"type":"led_identify","device":"0123456789abcdef","zone":2,"ms":1500}
+{"version":1,"type":"led_identify","device":"0123456789abcdef","zone":2,"first":7,"count":12,"ms":1500}
 {"version":1,"type":"led_status_request"}
 {"version":1,"type":"led_reprobe"}
 {"version":1,"type":"led_stop"}
@@ -103,6 +108,8 @@ NDJSON, one JSON object per line, ≤ **4096 bytes** including the newline
 | `audio_bands` | The renderer line from `kwe-input-protocol`, unchanged and validated by its own decoder. Latest wins; `sequence` is ignored. Fresh for 500 ms, then treated as "no audio". A frame whose **window level** — the sum of its mono raw bands `mean(l, r)` — is below **6.4e-4** (≈ −56 dBFS) is **silence** (review fixes D, M1; see §Audio levels) unless sound has started (≥ 6.4e-4 present for the 1 s takeover dwell) — it then continues down to **3.2e-4** (≈ −62 dBFS; review fixes E, R2): fresh but not a source. |
 | `led_config` | Every field optional; a present field replaces the current value, absent keeps it. `mode` ∈ `off`, `ambient`, `spectrum`, `ambient+pulse`; `brightness` 0..=100; `rate_hz` 1..=20; `disabled_devices` (≤128 ids) **replaces the whole set** (`[]` enables all). Unknown fields or out-of-range values reject the whole line (nothing applied). |
 | `led_frame` | The active renderer's frame file; `null` = no renderer live. Absolute UTF-8 path ≤4096 bytes, no NUL, no `.`/`..` components. Existence is not required (checked per tick). |
+| `led_canvas` | *Canvas C1.* The canvas file to (re)load (§Canvas file) — a path, because a canvas does not fit the 4096-byte line; `null` = no canvas (every zone samples the whole frame). Same path rules as `led_frame` (`validate_canvas_path`). Sending the same path again means "reload": the daemon sends it after every atomic rewrite. *Worker (C2):* read once per line (§Canvas file), never per tick; a status line follows as soon as the rate limit allows. |
+| `led_identify` | *Canvas C1.* Flash zone `zone` (< 64) of device `device` (a device id) white for `ms` (100..=5000) ms, everything else dim, then resume. `device`, `zone`, `ms` required. *Parts:* optional `first` (≤ 8191) and `count` (≤ 8192) pick an LED sub-range of the zone, same meaning as in §Canvas file (`count` 0 = to the end; both absent or 0 = the whole zone). `encode_identify(device, zone, range, ms)` writes them only for a sub-range (`PartRange::WHOLE` gives the line above unchanged). Semantics: §Identify (C2). |
 | `led_status_request` | Emit a status line as soon as the rate limit allows (≤250 ms). |
 | `led_reprobe` | While not connected: probe now and reset the backoff (e.g. the UI's "Retry"). No-op while connected. |
 | `led_stop` | Restore devices and exit 0 (same path as SIGTERM). |
@@ -160,8 +167,10 @@ heartbeat older than ~15 s while the process lives means it is wedged.
  "device_count":2,
  "devices":[{"id":"9d0c2b7e5a1f3c44","name":"Keyboard","vendor":"...","serial":"...","location":"...",
              "type":5,"leds":104,"enabled":true,"controlled":true,
-             "zones":[{"name":"Keys","type":"matrix","leds":104,"matrix":[6,22]}],"zones_truncated":false}],
+             "zones":[{"name":"Keys","type":"matrix","leds":104,"leds_min":104,"leds_max":104,"segments":0,
+                       "matrix":[6,22]}],"zones_truncated":false}],
  "devices_truncated":false,
+ "canvas":{"loaded":true,"placements":3,"stale":0,"error":null},
  "counters":{"ticks":130,"updates_sent":256,"update_errors":0,"frames_read":130,"connects":1,
              "disconnects":0,"stdin_lines":3,"stdin_rejected":0,"stdin_ignored":0,"audio_frames":394}}
 ```
@@ -182,9 +191,18 @@ heartbeat older than ~15 s while the process lives means it is wedged.
 | `audio.silent` | fresh frames arrive but carry no sound for the last 500 ms (the §Audio levels rule: sound starts at window level 6.4e-4 ≈ −56 dBFS and, once present for the 1 s dwell, continues down to 3.2e-4 ≈ −62 dBFS — review fixes E; review fixes D — was "every `sqrt(band)` < 0.05", which called −20 dBFS music silent). With `waiting_for_source` in `spectrum`: `fresh:true, silent:true` = nothing is playing; `fresh:false` = no audio frames at all. *Additive (review fixes C1)*: decodes as `false` from an older worker |
 | `device_count` | controllers the server reported |
 | `devices[]` | ≤32 listed; `devices_truncated` when more exist or the line had to shrink. `id` is the key for `disabled_devices`; display strings are cut to 80 chars; ≤16 zones per device (`zones_truncated`). Zone `type` ∈ `single`, `linear`, `matrix`, `unknown`; `matrix` = `[height, width]` |
+| `devices[].zones[]` | `name` (cut to 80 chars — the value a canvas `zone_name` is compared with), `type`, `leds` (current count), `leds_min` / `leds_max` (OpenRGB resize range; equal = fixed size), `segments` (segment count, protocol 4+, else 0), `matrix`. Zone index = position in the list. *Additive (canvas C1)*: `leds_min`, `leds_max`, `segments` decode as 0 from an older worker |
+| `canvas` | *Canvas C1.* `{loaded, placements, stale, error}`: a canvas file is in use; its placement count; placements whose `device`/`zone`/`zone_name` match no live zone (ignored, the zone samples the whole frame); last load failure (≤80 chars, previous canvas kept) or `null`. *Additive*: decodes as `{"loaded":false,"placements":0,"stale":0,"error":null}` from an older worker. *Worker (C2):* `stale` is evaluated against the live inventory and is 0 while not connected |
 | `enabled` | not in `disabled_devices` |
 | `controlled` | the worker switched it to its per-LED mode (and will restore it) |
 | `restore` | final line only: `{attempted, restored, failed, timed_out}` |
+
+Size cap: if a line does not fit, zone lists are dropped first, **one
+device at a time from the end of the list** (`zones_truncated: true`, the
+first devices keep theirs), then devices from the end
+(`devices_truncated`). With 80-char strings everywhere and 32 devices × 16
+zones about 5 devices keep their zones; with realistic names (≈20 chars)
+the first ≈13 devices keep all 16. Typical setups fit whole.
 
 ### States
 
@@ -223,6 +241,95 @@ serial** (review fixes A). Persist these in settings (`led.disabled_devices`).
   separately (full key + occurrence in list order).
 - Changed from the L2 derivation for devices with a serial; nothing had
   shipped, but a stored id for such a device no longer matches.
+
+## Canvas file
+
+*Canvas C1 (contract; daemon persistence C1b, worker mapping C2).* Places
+OpenRGB zones on the sampled wallpaper frame. Written by the daemon
+(atomically), read by the worker from the path in `led_canvas`. Types and
+codec: `kwe_led_protocol::canvas` (`Canvas`, `Placement`, `Layout`,
+`decode_canvas_file`, `encode_canvas_file`, `CanvasError`).
+
+```json
+{"version":1,"placements":[
+ {"device":"0123456789abcdef","zone":0,"zone_name":"Channel A1",
+  "x":0.0,"y":0.0,"w":1.0,"h":0.1,"rotation":0,"reverse":false,"layout":"auto"},
+ {"device":"0123456789abcdef","zone":1,"zone_name":"Channel B7",
+  "label":"Back Edge MB","count":14,"x":0.0,"y":0.4,"w":0.05,"h":0.3,
+  "rotation":90,"reverse":false,"layout":"line"},
+ {"device":"0123456789abcdef","zone":1,"zone_name":"Channel B7",
+  "label":"Top Edge MB","first":14,"x":0.1,"y":0.0,"w":0.6,"h":0.05}]}
+```
+
+*Parts* (KWE-side sub-ranges of a zone): one hub channel (OpenRGB zone)
+often feeds several chained strips, so a placement may cover only LEDs
+`first .. first+count` of its zone and carry a display `label`. A
+placement without these fields is the whole zone, exactly as before.
+
+- One JSON object (UTF-8) ≤ **64 KiB** (`MAX_CANVAS_FILE_BYTES`), on
+  decode and encode; unknown fields are rejected (object and placements).
+  The encoder writes compact JSON plus a newline, in struct field order,
+  and **omits `label`, `first` and `count` while they hold their defaults**
+  (`""`, 0, 0), so a canvas of whole-zone placements is byte-identical to
+  one written before parts existed. (The serde shape of `Placement` — what
+  `led.canvas.get`/`set` answer — always carries all three.) A full canvas
+  of 256 whole-zone placements with 80-char ASCII names fits (≈ 60 KiB);
+  256 parts with 80-char names, 80-char labels and 4-digit ranges do not
+  (≈ 89 KiB; ≈ 69 KiB even with empty labels, so a shorter label cap would
+  not help) and are refused (`TooLarge`), as are very long non-ASCII names;
+  128 such parts fit (≈ 44 KiB).
+- `version` = 1 (`CANVAS_VERSION`). `placements` may be absent or empty:
+  no placement = every zone samples the whole frame (behaviour without a
+  canvas).
+- Coordinates are normalised to the frame: `0..=1` on both axes, origin
+  top-left. A zone with no (or a stale) placement samples the whole frame.
+
+| Field | Rule |
+|---|---|
+| `device` | a device id (16 lowercase hex, §Device ids) |
+| `zone` | zone index < 64 (`MAX_ZONE_INDEX`) |
+| `zone_name` | ≤ 80 chars; staleness check: must equal the live zone's `name` as cut in `led_status`, otherwise the placement is stale (counted in `canvas.stale`, ignored). Empty = wildcard: matches the zone by `device` + `zone` alone, never stale on its name (the manager sends `""` when it does not know the name) |
+| `x`, `y`, `w`, `h` | finite; `x`, `y` in `0..=1`; `w`, `h` ≥ 0.01 (`MIN_PLACEMENT_SIZE`); `x+w ≤ 1`, `y+h ≤ 1`. Values up to 0.001 (`PLACEMENT_EPSILON`) outside are accepted and clamped in by shifting the rect (its size is kept) |
+| `rotation` | degrees clockwise, `0`, `90`, `180` or `270`; default 0 |
+| `reverse` | reverse the LED order; default `false` |
+| `layout` | `auto` (the zone type's shape), `line` (along the long axis after rotation), `ring` (ellipse inscribed in the rect, fans); default `auto` |
+| `label` | *parts:* display only, ≤ 80 chars (Unicode scalar values, `MAX_LABEL_CHARS`); default `""` |
+| `first` | *parts:* zero-based index of the part's first LED within the zone, ≤ 8191 (`MAX_PART_FIRST`); default 0 |
+| `count` | *parts:* LEDs in the part, ≤ 8192 (`MAX_PART_COUNT`); **0 = from `first` to the end of the zone**; default 0. `first: 0, count: 0` = the whole zone |
+
+- ≤ 256 placements (`MAX_PLACEMENTS`), parts included. Several placements
+  per `(device, zone)` are allowed; within one `(device, zone)` the LED
+  ranges `[first, first+count)` must not overlap (`count: 0` extends to
+  infinity, so a whole-zone placement excludes any other part of that
+  zone) and `(device, zone, first)` is unique. Errors (`CanvasError`):
+  `placement <i>: duplicate device/zone/first`, `placement <i>: LED range
+  overlaps placement <j> on the same device/zone` (`<j>` < `<i>`, the
+  earlier one), `placement <i>: label longer than 80 chars`, `placement
+  <i>: first must be at most 8191`, `placement <i>: count must be at most
+  8192`.
+- Any violation rejects the whole file (`Canvas::validate`, error names the
+  placement index). The worker then keeps its previous canvas and reports
+  the error in `canvas.error` (C2).
+- Worker read (C2, `src/canvas.rs`): one `open(O_RDONLY|O_NOFOLLOW|
+  O_NONBLOCK|O_CLOEXEC)` per `led_canvas` line, regular files only, at most
+  64 KiB + 1 bytes read, closed at once; no directory restriction beyond
+  the path rules (same as `led_frame`). Failures (`canvas file: not
+  found` / `symlink` / `not a regular file` / `open failed` / `read
+  failed`, size, or the decoder's `CanvasError` text) keep the previous
+  canvas (or none) and set `canvas.error`; a successful load clears it;
+  `null` clears canvas and error.
+- Resolution (C2): a placement applies to **every** listed controller whose
+  settings id is `device` (identical units share an id), at zone index
+  `zone`, when the name matches (above). Placements that apply to no zone
+  are `stale`; such zones — and every unplaced zone — keep the whole-frame
+  mapping. *Parts:* the range is resolved against the live zone (`leds` =
+  L, `PartRange::resolve`): `first ≥ L` → that part is stale (counted,
+  ignored; exception: `first` 0 always resolves, to nothing on an empty
+  zone, as a whole-zone placement did); `first + count > L` → clamped to
+  the end (not stale); `count` 0 → `L − first`. The `zone_name` rule is
+  unchanged. Re-resolved on connect, on every re-enumeration and on every
+  `led_canvas`, not per tick. A disabled device's placements are not
+  stale (the device is listed); they just are not driven.
 
 ## `--probe`
 
@@ -528,6 +635,70 @@ each (was 9.66 s before review fixes A), < 0.5 s idle with no server
   at 20 Hz; measured 0.009–0.011 after −10 dBFS music). Was: a pause
   pulled them to the 50 % floor, then after 3 s they jumped to 100 %
   with the 30 ms attack.
+### Canvas mapping (C2, `plan_zone` / `ambient_placed` / `spectrum_placed`)
+
+A placed zone samples only its rect (per-LED boxes precomputed per
+inventory/canvas change, mapped to grid cells per tick: inside the grid,
+never empty). Rotation is clockwise and gives the direction of the first
+LED:
+
+| Zone / layout | Placement |
+|---|---|
+| single type, or any zone of 1 LED (any layout) | chroma-weighted average of the whole rect |
+| linear + `auto`, any zone + `line` | LED *i* = slice *i* of the rect along the direction: 0° first LED at the left (left→right), 90° at the top (top→bottom), 180° at the right, 270° at the bottom; `reverse` flips the LED order. A matrix zone with `line` ignores its map and uses LED index order |
+| any zone + `ring` | LED *i* at `start + i/n·360°` on the ellipse inscribed in the rect, clockwise (`reverse`: counter-clockwise); start 0° = top, 90° right, 180° bottom, 270° left. Each samples a box of ¼ × the rect's width × height around its point, clamped to the canvas. A matrix zone with `ring` uses LED index order |
+| matrix + `auto` | the matrix map laid over the rect, mirrored left↔right first when `reverse`, then turned clockwise by `rotation`; each cell = mean of its box; LEDs absent from the map take the rect's chroma-weighted average |
+
+- *Parts* (`ZoneParts`, `ambient_parts` / `spectrum_parts`): each part
+  applies its rect, rotation, `reverse` and layout to its own LEDs only,
+  with *n* = the part's LED count — line slices, ring positions (the
+  part's first LED at the top for rotation 0, clockwise; `reverse`
+  counter-clockwise), spectrum by x — exactly as a whole zone above, over
+  the sub-range. A part that is not the whole zone of a matrix zone uses
+  LED index order (as `line`/`ring` on a matrix zone); single-type zones
+  and 1-LED parts take the whole rect. LEDs of the zone no part covers
+  keep the unplaced mapping computed for the **whole** zone (LED *i* of
+  *n* samples its whole-frame slice / band): their output equals an
+  unplaced zone's for those LEDs. A whole-zone part is the placed zone,
+  byte-identical.
+- `spectrum`, placed zones: one spectrum across the canvas. An LED shows
+  the mean of the bands under its box's x-extent (x = 0 bass → 1 treble)
+  with the hue of its x-centre (blue → red), so several devices form one
+  spectrum; matrix cells draw bars lit from the bottom of the rect (canvas
+  orientation, whatever the map rotation) upwards, top cell partial; LEDs
+  absent from the map stay dark. Unplaced zones keep the per-zone spectrum
+  above unchanged.
+- `ambient+pulse`: the pulse applies on top of the canvas-mapped ambient.
+- No canvas, an empty one, or a zone without a (valid) placement: output
+  byte-identical to the mapping without a canvas.
+
+### Identify (C2)
+
+- `led_identify` is ignored (one log line) while not connected, in mode
+  `off`, for a disabled device, or when no listed controller with that id
+  has that zone index (the daemon refuses the first three before sending:
+  `led.identify` reasons `not_connected`, `paused`/`off`,
+  `device_disabled` in `SUPERVISOR_API_V1.md`); a new one replaces a running one; mode `off` ends
+  it. Counted from receipt; the tick rate is `rate_hz` (and a tick lands at
+  the end) while it runs.
+- For `ms`: the zone's LEDs (on every unit with that id) — or, with
+  `first`/`count`, only that LED range of the zone (resolved like a canvas
+  part: clamped to the zone's end; a `first` past the end on every unit =
+  ignored like an unknown zone) — are white at the current brightness; every other LED the worker sends to is shown at
+  **10 %** of its normal colour. Smoothing keeps running underneath, so
+  normal output resumes seamlessly.
+- While driving: all enabled devices stay driven as usual (dimmed). A
+  release the source would trigger meanwhile waits until the identify ends.
+- Without a source (waiting, or the source went away during it): only the
+  target device(s) are taken over — through the normal take-over path
+  (remembered mode persisted first, restored on stop) — and the rest of the
+  target device is dark. Takeover dwell and minimum retake do not apply.
+  When it ends, the devices are released exactly as the waiting state does
+  (even if a source is present but still inside the dwell/retake waits),
+  which counts as a release for the minimum retake.
+- While it runs, status `reason` is `null` and `driven_count` counts the
+  devices being sent colours.
+
 ### Audio levels (review fixes D, M1)
 
 `kwe_core::audio::analyze_stereo` (renderer path, unchanged) divides each
@@ -594,6 +765,8 @@ open items.) The worker therefore:
 | status line | 32 KiB; ≤ 4/s; heartbeat 5 s |
 | devices listed / zones per device / text | 32 / 16 / 80 chars |
 | disabled ids | 128 |
+| canvas file | 64 KiB; ≤ 256 placements (parts included); zone index < 64; rect ≥ 0.01, epsilon 0.001; label ≤ 80 chars; `first` ≤ 8191, `count` ≤ 8192 |
+| identify | 100..=5000 ms; others dimmed to 10 % |
 | rate | 1..=20 Hz; ≤ 1 UpdateLEDs per device per tick |
 | frame grid | 64×36 samples, ≤ 36 row reads, 4 seqlock attempts |
 | OpenRGB I/O | connect 250 ms, request 500 ms, enumerate 1.5 s; client caps in `OPENRGB_CLIENT.md` |
@@ -615,7 +788,9 @@ open items.) The worker therefore:
 transitions), `led.update_error`, `led.stdin_rejected`, `led.restore` (only
 when a restore failed or timed out), `led.saved_modes` (file ignored /
 adopted / forgotten whole with `reason=earlier_boot|unknown_boot|stale` /
-write failed / stale entry forgotten), `led.fatal`. A remembered device
+write failed / stale entry forgotten), `led.canvas` (`detail=loaded
+placements=N` / `rejected kept=<bool> reason=...` / `cleared`),
+`led.identify` (`detail=ignored`), `led.fatal`. A remembered device
 missing from the list is logged once (`op=restore reason=device_error
 kept=true`) until it is restored or listed again. Device names
 are logged with `{:?}` quoting.
@@ -663,3 +838,28 @@ around −48 dBFS is ≤ 1 takeover and 0 releases over 3 simulated minutes;
 level at the pause start (tolerance 0.02) nor steps more than 0.1 per
 tick; −58 dBFS hiss never takes over. Daemon: the shutdown restore pass
 budget is measured from `begin_shutdown`.
+Canvas C1 added protocol tests (`kwe-led-protocol`): canvas file example
+and defaults, empty canvas, round trip, every placement bound (device,
+zone, name length in chars, non-finite, range, minimum size, overflow,
+rotation), duplicates, 256-placement cap, epsilon clamp, file size cap and
+unknown fields, a full ASCII canvas fits 64 KiB; `led_canvas` path rules
+and `led_identify` bounds (decode and encode); status from an older worker
+without `canvas` / zone `leds_min`/`leds_max`/`segments`; `canvas.error`
+cut; 32 devices × 16 zones fits by dropping the fewest zone lists from the
+end.
+Canvas C2 added worker tests: mapping (`src/mapping.rs`) — rect-only
+sampling, line in each rotation and reversed, ring positions per rotation
+and direction, matrix rotation/mirror and holes, `line` on a matrix,
+clamped never-empty boxes (tiny rects, edges, more LEDs than cells),
+spectrum by canvas x and matrix bars, zone ranges; `src/canvas.rs` file
+reads (missing, symlink, directory, oversized, bad version); engine tests
+on the virtual clock — rect vs stale (renamed zone, unlisted device) vs
+wildcard name and status counts, an empty or cleared canvas byte-identical
+to none tick for tick, a bad file keeps the previous canvas with
+`canvas.error`, identify while driving (white at brightness 50, others at
+10 %, replaced, resumes, never released), identify without a source (only
+the target taken, given back, the other device untouched; ignored for
+unknown zone/device, disabled device, mode `off`, not connected), an
+identify ending inside the retake wait still releases; integration tests
+with the real binary — canvas load / invalid rewrite kept / reload with a
+stale placement / `null`, and identify without a source end to end.

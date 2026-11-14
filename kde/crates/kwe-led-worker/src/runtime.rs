@@ -11,8 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kwe_led_protocol::{
-    ConfigPatch, Control, ControlError, MAX_LINE_BYTES, RestoreSummary, State, StatusLine,
-    decode_control, encode_status,
+    ConfigPatch, Control, ControlError, MAX_LINE_BYTES, PartRange, RestoreSummary, State,
+    StatusLine, decode_control, encode_status,
 };
 
 use crate::engine::Engine;
@@ -42,6 +42,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Inbox {
     pub config: Option<ConfigPatch>,
     pub frame: Option<Option<PathBuf>>,
+    /// Latest `led_canvas` (a repeated path means "reload").
+    pub canvas: Option<Option<PathBuf>>,
+    /// Latest `led_identify`: device, zone, LED range, ms (a new one
+    /// replaces it).
+    pub identify: Option<(String, u32, PartRange, u32)>,
     pub audio: Option<(Instant, Vec<f32>, Vec<f32>)>,
     pub status_request: bool,
     pub reprobe: bool,
@@ -99,6 +104,19 @@ impl Shared {
             }
             Ok(Control::Stop) => {
                 inbox.stop = true;
+                true
+            }
+            Ok(Control::Canvas(p)) => {
+                inbox.canvas = Some(p);
+                true
+            }
+            Ok(Control::Identify {
+                device,
+                zone,
+                range,
+                ms,
+            }) => {
+                inbox.identify = Some((device, zone, range, ms));
                 true
             }
             Err(ControlError::Ignored) => {
@@ -368,11 +386,18 @@ pub fn run(
     let stop_reason: &'static str = loop {
         let now = Instant::now();
         // Drain the inbox.
-        let (config, frame, audio, status_request, reprobe, stop, eof, signal, note, counts) = {
+        let (config, frame, canvas, identify) = {
             let mut inbox = lock(&shared.inbox);
             (
                 inbox.config.take(),
                 inbox.frame.take(),
+                inbox.canvas.take(),
+                inbox.identify.take(),
+            )
+        };
+        let (audio, status_request, reprobe, stop, eof, signal, note, counts) = {
+            let mut inbox = lock(&shared.inbox);
+            (
                 inbox.audio.take(),
                 std::mem::take(&mut inbox.status_request),
                 std::mem::take(&mut inbox.reprobe),
@@ -412,6 +437,19 @@ pub fn run(
         if let Some(path) = frame {
             engine.set_frame_path(path);
             next_tick = next_tick.min(now);
+        }
+        if let Some(path) = canvas {
+            // One bounded read (≤ 64 KiB), only when the line arrives.
+            engine.set_canvas(now, path);
+            next_tick = next_tick.min(now);
+            force_emit = true;
+        }
+        if let Some((device, zone, range, ms)) = identify {
+            // After config: a mode/device change in the same batch applies
+            // first.
+            if engine.identify(now, &device, zone, range, ms) {
+                next_tick = next_tick.min(now);
+            }
         }
         if let Some((t, l, r)) = audio {
             engine.set_audio(t, &l, &r);
@@ -478,6 +516,8 @@ pub fn run(
             let inbox = lock(&shared.inbox);
             let idle = inbox.config.is_none()
                 && inbox.frame.is_none()
+                && inbox.canvas.is_none()
+                && inbox.identify.is_none()
                 && !inbox.status_request
                 && !inbox.reprobe
                 && !inbox.stop
@@ -577,6 +617,30 @@ mod tests {
             Some(Some(PathBuf::from("/a/b"))),
             "unterminated last line"
         );
+    }
+
+    #[test]
+    fn canvas_and_identify_lines_reach_the_inbox_latest_wins() {
+        let mut input = Vec::new();
+        input.extend_from_slice(br#"{"version":1,"type":"led_canvas","path":"/a/c.json"}"#);
+        input.push(b'\n');
+        input.extend_from_slice(
+            br#"{"version":1,"type":"led_identify","device":"0123456789abcdef","zone":1,"ms":500}"#,
+        );
+        input.push(b'\n');
+        input.extend_from_slice(
+            br#"{"version":1,"type":"led_identify","device":"0123456789abcdef","zone":2,"first":3,"count":4,"ms":900}"#,
+        );
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"version":1,"type":"led_canvas","path":null}"#);
+        input.push(b'\n');
+        let inbox = feed(&input);
+        assert_eq!(inbox.canvas, Some(None));
+        assert_eq!(
+            inbox.identify,
+            Some(("0123456789abcdef".into(), 2, PartRange::new(3, 4), 900))
+        );
+        assert_eq!((inbox.rejected, inbox.ignored), (0, 0));
     }
 
     #[test]

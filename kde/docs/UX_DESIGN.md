@@ -156,6 +156,112 @@ unknown and is re-checked while the page is open. A rejected write shows a
 warning with the daemon's reason and the controls return to the daemon's
 values.
 
+### Lighting tab (OpenRGB canvas, slice C3)
+
+A footer tab "Lighting" (`LightingPage.qml`) is shown only while LED sync is
+enabled; turning sync off while the tab is open falls back to Settings.
+`--start-page lighting` opens it for smokes and screenshots.
+
+- **Canvas**: the wallpaper frame at its aspect ratio (the most recently
+  applied assignment's frame size, 16:9 otherwise), with that wallpaper's
+  catalog preview as the background, or a neutral grid when there is none.
+  Each placed zone is a rectangle drawn as its LEDs: a row of dots (line), a
+  ring (fan), a key grid (matrix) or a block (single-type or 1-LED zone,
+  whatever its layout — the worker lights the whole rect). A line follows
+  the worker's mapping exactly: the rotation picks the axis (0°/180°
+  horizontal, 90°/270° vertical, whatever the rectangle's aspect) and the
+  first LED's end (left/top/right/bottom); reverse flips the order. A ring
+  starts at the top/right/bottom/left for 0/90/180/270° and runs clockwise
+  (reverse: counter-clockwise). The first LED is drawn larger in the
+  positive colour, the second tinted, and a ring carries a short arrow from
+  the first LED in its running direction, so "starts at the top, goes
+  clockwise" is verifiable at a glance. A strip (part) draws only its own
+  LEDs. Labels sit inside roomy rectangles, in the middle of a ring, and
+  outside thin strips so they never hide the first LED; other strips of the
+  selected zone are outlined. Drag to move, drag the corner handle to
+  resize; both clamp to the frame (minimum 1 %). Changes are saved on
+  release through a debounced whole-canvas `led.canvas.set`; a save answer
+  arriving mid-drag is held until release, and pending edits are sent
+  (bounded, 1.5 s) when the manager quits.
+- **Side list** (bottom on narrow windows): devices → zones → strips. A
+  zone shows its name (or its whole-zone label, with the zone name below),
+  type, LED count and "Placed"/"Not placed" in text; "Place" adds a default
+  rectangle for the zone's shape. A split zone shows "N strips" and lists
+  its strips indented, each with its label (fallback: zone name plus the
+  range), its 1-based LED range ("LEDs 8–19") and "Placed" / "Placed,
+  shortened to the zone" / "Ignored by LED sync"; LEDs in no strip are
+  named under them ("LEDs 20–28: in no strip (whole wallpaper)").
+  Selection is shared with the canvas.
+  Devices excluded in Settings say so; per-device enable stays in Settings,
+  linked from the tab.
+- **Strips (parts)**: one OpenRGB zone (an ARGB hub channel) can feed
+  several chained strips. "Split into strips…" (linear zones with more
+  than one LED) opens a dialog of rows: name, first LED, last LED — 1-based
+  and inclusive, as people count LEDs ("1–7", "8–19") — with add/remove
+  row, live per-row validation (overlap with a named row, ends after the
+  zone's last LED, last before first; Apply disabled until valid) and a
+  "Rest of the zone" hint for LEDs in no row. Apply replaces the zone's
+  strips: a strip whose first LED is unchanged keeps its rectangle,
+  rotation, order and shape; a new one gets a default rectangle below the
+  previous strip, never exactly on top of another placement. A row that
+  ran "to the end" and still reaches the last LED keeps count 0; one row
+  covering every LED is the whole zone again. "Merge into one zone" (on
+  the split zone itself) returns to one whole-zone placement with the
+  lowest strip's rectangle. A strip is identified by (device, zone, first
+  LED); the client refuses overlaps, out-of-bound ranges, more than 256
+  placements and cuts names to 80 code points before anything is sent,
+  with a readable reason instead of a failed save. A whole-zone placement
+  without a name is sent without `label`/`first`/`count`, so a daemon from
+  before parts keeps accepting such layouts.
+- **Selected strip or zone**: name (the label; empty = zone name — this is
+  also the quick rename of a whole-zone placement), LEDs (read-only, e.g.
+  "LEDs 8–19 of 19", with "Split into strips…"/"Edit strips…"), rotation
+  (0/90/180/270°), shape (Auto / Line / Ring; replaced by "One block" text
+  for single-type zones and 1-LED zones or strips), reverse LED order, a
+  Direction line in words ("First LED at the top, then clockwise."),
+  Identify (`led.identify`, flashes the zone — or only the strip's range —
+  ~2 s; only while connected and not paused, and disabled with an
+  explanation for a device excluded in Settings), Remove (a strip's LEDs
+  then take the whole wallpaper; "Edit strips…" adds it back). Selecting a
+  split zone itself lists its strips and the LEDs in none, with "Edit
+  strips…", "Merge into one zone" and Identify for the whole zone. A line whose rectangle runs the other way
+  than its rotation's axis shows a small hint ("The LEDs run across the
+  short side — rotate to run them along it") with a one-click Rotate
+  (0↔90°, 180↔270°); rotation is never changed silently. "Reset all…" asks
+  for confirmation first.
+- **Stale placements**: the worker's `canvas.error` (layout file not
+  loaded, previous kept) and `canvas.stale` (beyond the placements of
+  devices that are not connected) are shown as warnings above the canvas.
+  A placement whose stored zone name differs from the listed zone at that
+  index (names compared cut to 80 code points, like the worker), or whose
+  index is beyond the device's complete zone list, gets a warning border and
+  icon, says so in its accessible name, and the selected-zone panel offers
+  "Re-link to this zone" (rewrites `zone_name` of every strip of the zone).
+  A strip that starts at or beyond the zone's current LED count is stale
+  too ("starts at LED 11, but the zone has only 10 LEDs now"); one that
+  only reaches past the end gets a mild information icon and hint ("LED
+  sync drives the 5 that exist"), not the warning.
+- **Keyboard**: the canvas takes focus; arrows move the selected zone or
+  strip by 1 % of the frame, Shift+arrows resize it, Delete removes it.
+  Every control has an accessible name (strips include their label and
+  range); placed zones and strips read out their position, size and
+  direction.
+- **States**: loading, older daemon (no `led.*`, or no `led.canvas.*` —
+  "every device takes the colours of the whole wallpaper"), unreachable,
+  canvas read failure (Try again), SDK server absent (Check again), looking
+  for OpenRGB, paused, connected with no devices, degraded. Paused with
+  devices listed keeps the canvas editable under an information message.
+  Canvas and Identify failures show a warning with the daemon's reason; a
+  rejected write returns the canvas to the daemon's copy.
+- Placements of devices that are not connected are kept (and counted in a
+  note); only Remove or Reset all drops them. Edits are refused until the
+  canvas has been read once, so the manager never overwrites a canvas it has
+  not seen. `led.status` is polled every 3 s only while the tab is visible;
+  an unchanged answer notifies nothing (the device list keeps its scroll and
+  focus). The tab's visibility follows `led.enabled`, read once at startup
+  and again when the daemon socket appears or the catalog reconnects after
+  an unreachable start (no extra poll).
+
 ## Compatibility language
 
 Use consistent states everywhere:

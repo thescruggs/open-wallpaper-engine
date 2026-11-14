@@ -24,6 +24,10 @@
 //! `led_frame null` and holds-then-fades by its own contract. A missing
 //! worker binary is a quiet `worker_unavailable` state; an unreachable SDK
 //! server is the worker's quiet `server_absent` state; neither is an error.
+//!
+//! Canvas C1b: the persisted canvas (`led_canvas.rs`) reaches the worker as
+//! a `led_canvas` path line after every spawn and every change; `identify`
+//! queues one `led_identify` for a running, connected worker.
 
 use std::{
     collections::VecDeque,
@@ -213,6 +217,11 @@ struct Running {
     /// One pending line per stream (latest wins; config patches merge).
     pending_config: Option<ConfigPatch>,
     pending_frame: Option<Vec<u8>>,
+    /// Canvas C1b: `led_canvas` (latest wins; re-sent after every rewrite
+    /// so the worker reloads the file).
+    pending_canvas: Option<Vec<u8>>,
+    /// Canvas C1b: one `led_identify` (a newer request replaces it).
+    pending_identify: Option<Vec<u8>>,
     pending_reprobe: bool,
     pending_status_request: bool,
     pending_audio: Option<Vec<u8>>,
@@ -301,6 +310,43 @@ pub struct LedStatusReport {
     pub tee: LedTeeCounters,
 }
 
+/// Why `led.identify` was not sent (`docs/SUPERVISOR_API_V1.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentifyRefusal {
+    /// `led.enabled` is off.
+    Disabled,
+    /// `--no-led-worker`.
+    NotConfigured,
+    /// No worker process right now (unavailable, restarting, stopping).
+    WorkerNotRunning,
+    /// The worker runs but is not connected to an OpenRGB server.
+    NotConnected,
+    /// The device is in `led.disabled_devices` (the worker leaves it alone).
+    DeviceDisabled,
+    /// The F3/F4 pause verdict holds the worker in mode `off`.
+    Paused,
+    /// The worker runs mode `off`: the configured mode is `off`, or a
+    /// resume has not reached the worker yet.
+    Off,
+    /// Arguments outside the protocol bounds.
+    Invalid(proto::ControlError),
+}
+
+impl IdentifyRefusal {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            IdentifyRefusal::Disabled => "disabled",
+            IdentifyRefusal::NotConfigured => "not_configured",
+            IdentifyRefusal::WorkerNotRunning => "worker_not_running",
+            IdentifyRefusal::NotConnected => "not_connected",
+            IdentifyRefusal::DeviceDisabled => "device_disabled",
+            IdentifyRefusal::Paused => "paused",
+            IdentifyRefusal::Off => "off",
+            IdentifyRefusal::Invalid(_) => "invalid",
+        }
+    }
+}
+
 /// `led.reprobe` outcome.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ReprobeOutcome {
@@ -320,6 +366,9 @@ pub struct LedManager {
     settings: LedSettings,
     paused: bool,
     frame: Option<PathBuf>,
+    /// Canvas C1b: the canvas file the worker should map with (`None` = no
+    /// canvas); sent after every spawn and on every change.
+    canvas: Option<PathBuf>,
     running: Option<Running>,
     stopping: Option<Stopping>,
     restart_history: VecDeque<Instant>,
@@ -388,6 +437,7 @@ impl LedManager {
             settings,
             paused: false,
             frame: None,
+            canvas: None,
             running: None,
             stopping: None,
             restart_history: VecDeque::new(),
@@ -584,6 +634,75 @@ impl LedManager {
         }
     }
 
+    /// Canvas C1b: the persisted canvas file (`None` = empty canvas). Every
+    /// call queues one `led_canvas` line for a running worker — the same
+    /// path again means "reload" (the file was rewritten) — and the path is
+    /// remembered for every later (re)spawn.
+    pub fn set_canvas(&mut self, canvas: Option<&Path>) {
+        self.canvas = canvas.map(Path::to_path_buf);
+        if let Some(running) = self.running.as_mut() {
+            running.pending_canvas = Some(encode_canvas_line(self.canvas.as_deref()));
+            flush(running, &mut self.tee);
+        }
+    }
+
+    /// Canvas C1b: `led.identify` — flash one zone, or the LED sub-range
+    /// `range` of it (a canvas part). Sent only to a running
+    /// worker that is connected to an OpenRGB server (fresh status line,
+    /// `server.reachable`) and driving (state `active`: the worker ignores
+    /// identify in mode `off`), for a device not in `disabled_devices`;
+    /// otherwise refused with a reason. Arguments must already be
+    /// validated (`kwe_led_protocol::encode_identify` rules).
+    pub fn identify(
+        &mut self,
+        device: &str,
+        zone: u32,
+        range: proto::PartRange,
+        ms: u32,
+    ) -> std::result::Result<(), IdentifyRefusal> {
+        if !self.settings.enabled {
+            return Err(IdentifyRefusal::Disabled);
+        }
+        if self.config.is_none() {
+            return Err(IdentifyRefusal::NotConfigured);
+        }
+        let line =
+            proto::encode_identify(device, zone, range, ms).map_err(IdentifyRefusal::Invalid)?;
+        if self.settings.disabled_devices.iter().any(|id| id == device) {
+            return Err(IdentifyRefusal::DeviceDisabled);
+        }
+        if self
+            .running
+            .as_ref()
+            .is_none_or(|running| running.stdin_broken)
+        {
+            return Err(IdentifyRefusal::WorkerNotRunning);
+        }
+        if !self.worker_connected(Instant::now()) {
+            return Err(IdentifyRefusal::NotConnected);
+        }
+        // The worker ignores identify in mode `off` (LED_PROTOCOL_V1.md
+        // §Identify), so say why instead of answering `sent`.
+        if self.paused {
+            return Err(IdentifyRefusal::Paused);
+        }
+        let Some(running) = self.running.as_mut() else {
+            return Err(IdentifyRefusal::WorkerNotRunning);
+        };
+        if self.settings.mode == Mode::Off
+            || running
+                .reader
+                .latest
+                .as_ref()
+                .is_some_and(|latest| latest.state == State::Off)
+        {
+            return Err(IdentifyRefusal::Off);
+        }
+        running.pending_identify = Some(line);
+        flush(running, &mut self.tee);
+        Ok(())
+    }
+
     /// Tees one encoded `audio_bands` line (the renderer's exact bytes) to
     /// the worker. Never blocks: a full pipe keeps only this newest line.
     pub fn offer_audio(&mut self, line: &[u8]) {
@@ -598,6 +717,8 @@ impl LedManager {
         }
         let others_pending = running.pending_config.is_some()
             || running.pending_frame.is_some()
+            || running.pending_canvas.is_some()
+            || running.pending_identify.is_some()
             || running.pending_reprobe
             || running.pending_status_request;
         if others_pending {
@@ -1277,6 +1398,14 @@ impl LedManager {
             pending_config: None,
             // The current frame source right after every (re)spawn.
             pending_frame: Some(encode_frame_line(self.frame.as_deref())),
+            // The canvas after every (re)spawn. A fresh worker starts with
+            // no canvas, so the empty canvas sends nothing (no extra line
+            // for installs that never placed a zone).
+            pending_canvas: self
+                .canvas
+                .as_deref()
+                .map(|path| encode_canvas_line(Some(path))),
+            pending_identify: None,
             pending_reprobe: false,
             pending_status_request: false,
             pending_audio: None,
@@ -1340,6 +1469,19 @@ fn encode_frame_line(frame: Option<&Path>) -> Vec<u8> {
     }
 }
 
+/// `led_canvas` for the persisted canvas file; a path the wire cannot carry
+/// (non-UTF-8, `..`) degrades to `null` (whole-frame sampling) with a log
+/// line instead of naming the wrong file.
+fn encode_canvas_line(canvas: Option<&Path>) -> Vec<u8> {
+    match proto::encode_canvas(canvas) {
+        Ok(line) => line,
+        Err(error) => {
+            eprintln!("event=led.canvas_unencodable detail={error}");
+            proto::encode_canvas(None).unwrap_or_default()
+        }
+    }
+}
+
 /// One atomic nonblocking line write. `Err(())` = hard failure (already
 /// counted and logged; the stream is marked broken).
 fn write_line(
@@ -1357,6 +1499,8 @@ fn write_line(
             running.stdin_broken = true;
             running.pending_config = None;
             running.pending_frame = None;
+            running.pending_canvas = None;
+            running.pending_identify = None;
             running.pending_reprobe = false;
             running.pending_status_request = false;
             running.pending_audio = None;
@@ -1365,8 +1509,8 @@ fn write_line(
     }
 }
 
-/// Writes pending lines in priority order (config, frame, reprobe, status
-/// request, audio); stops at the first full-pipe answer so nothing is
+/// Writes pending lines in priority order (config, frame, canvas, identify,
+/// reprobe, status request, audio); stops at the first full-pipe answer so nothing is
 /// reordered behind a line that did not fit.
 fn flush(running: &mut Running, tee: &mut LedTeeCounters) {
     if running.stdin_broken {
@@ -1390,6 +1534,26 @@ fn flush(running: &mut Running, tee: &mut LedTeeCounters) {
             Ok(PipeWrite::Written) => {}
             Ok(PipeWrite::WouldBlock) => {
                 running.pending_frame = Some(line);
+                return;
+            }
+            Err(()) => return,
+        }
+    }
+    if let Some(line) = running.pending_canvas.take() {
+        match write_line(running, &line, tee) {
+            Ok(PipeWrite::Written) => {}
+            Ok(PipeWrite::WouldBlock) => {
+                running.pending_canvas = Some(line);
+                return;
+            }
+            Err(()) => return,
+        }
+    }
+    if let Some(line) = running.pending_identify.take() {
+        match write_line(running, &line, tee) {
+            Ok(PipeWrite::Written) => {}
+            Ok(PipeWrite::WouldBlock) => {
+                running.pending_identify = Some(line);
                 return;
             }
             Err(()) => return,

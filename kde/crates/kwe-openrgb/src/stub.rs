@@ -470,6 +470,29 @@ fn handle_connection(
                     send(dev_id, packet_id::ACK, &ack(id))?;
                 }
             }
+            packet_id::RESIZE_ZONE => {
+                let zone = word(&payload, 0).unwrap_or(u32::MAX) as usize;
+                let size = word(&payload, 4).unwrap_or(u32::MAX);
+                let mut s = lock(shared);
+                if let Some(c) = s.controllers.get_mut(dev_id as usize)
+                    && let Some(offset) = c.zone_led_offset(zone)
+                    && let Some(z) = c.zones.get_mut(zone)
+                    && (z.leds_min..=z.leds_max).contains(&size)
+                {
+                    let old = z.leds_count as usize;
+                    z.leds_count = size;
+                    if offset + old <= c.colors.len() {
+                        c.colors
+                            .splice(offset..offset + old, vec![Rgb::default(); size as usize]);
+                    }
+                    c.leds = (0..c.colors.len() as u32)
+                        .map(|i| Led {
+                            name: format!("LED {i}"),
+                            value: i,
+                        })
+                        .collect();
+                }
+            }
             packet_id::SET_CUSTOM_MODE => {
                 after_custom_mode = Some(dev_id);
                 let mut s = lock(shared);

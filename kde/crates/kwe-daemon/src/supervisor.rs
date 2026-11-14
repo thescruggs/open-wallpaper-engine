@@ -26,7 +26,8 @@ use std::{
 };
 
 use crate::grants::{Grant, GrantPatch, GrantStore};
-use crate::led::{LedManager, LedStatusReport, LedWorkerConfig, ReprobeOutcome};
+use crate::led::{IdentifyRefusal, LedManager, LedStatusReport, LedWorkerConfig, ReprobeOutcome};
+use crate::led_canvas::CanvasStore;
 use crate::occlusion::{OcclusionDetector, OcclusionDetectorStatus};
 #[cfg(test)]
 use crate::persist::unix_nanos;
@@ -42,6 +43,7 @@ use kwe_input_protocol::{
     PointerMessage, PointerPhase, RenderPause, decode_ack_line, encode_audio_frame,
     encode_media_state, encode_pointer_line, encode_render_pause,
 };
+use kwe_led_protocol::Canvas;
 use serde::{Deserialize, Serialize};
 
 const COMMAND_CAPACITY: usize = 16;
@@ -809,6 +811,16 @@ enum ControlCommand {
     LedSettingsSet(LedPatch, mpsc::Sender<Result<LedSettings>>),
     LedStatus(mpsc::Sender<Result<LedStatusReport>>),
     LedReprobe(mpsc::Sender<Result<LedReprobeReply>>),
+    /// Canvas C1b: the persisted lighting canvas and zone identify.
+    LedCanvasGet(mpsc::Sender<Result<Canvas>>),
+    LedCanvasSet(Canvas, mpsc::Sender<Result<Canvas>>),
+    LedIdentify {
+        device: String,
+        zone: u32,
+        range: kwe_led_protocol::PartRange,
+        ms: u32,
+        reply: mpsc::Sender<Result<std::result::Result<(), IdentifyRefusal>>>,
+    },
     QuarantinedIds(mpsc::Sender<BTreeSet<String>>),
     Shutdown,
 }
@@ -963,6 +975,36 @@ impl SupervisorHandle {
 
     pub fn led_reprobe(&self) -> Result<LedReprobeReply> {
         self.request_value(ControlCommand::LedReprobe)
+    }
+
+    /// Canvas C1b: the persisted, normalised canvas (empty when none).
+    pub fn led_canvas_get(&self) -> Result<Canvas> {
+        self.request_value(ControlCommand::LedCanvasGet)
+    }
+
+    /// Canvas C1b: validates, persists atomically and forwards the canvas
+    /// to the worker (`led_canvas`); answers the effective canvas.
+    pub fn led_canvas_set(&self, canvas: Canvas) -> Result<Canvas> {
+        self.request_value(|reply| ControlCommand::LedCanvasSet(canvas, reply))
+    }
+
+    /// Canvas C1b: `led_identify` to the running, connected worker (the
+    /// zone's LEDs in `range`, `PartRange::WHOLE` = the whole zone); the
+    /// inner `Err` says why it was not sent.
+    pub fn led_identify(
+        &self,
+        device: String,
+        zone: u32,
+        range: kwe_led_protocol::PartRange,
+        ms: u32,
+    ) -> Result<std::result::Result<(), IdentifyRefusal>> {
+        self.request_value(|reply| ControlCommand::LedIdentify {
+            device,
+            zone,
+            range,
+            ms,
+            reply,
+        })
     }
 
     pub fn permissions_list(&self) -> Result<BTreeMap<String, Grant>> {
@@ -1142,6 +1184,9 @@ struct SupervisorRuntime {
     /// OpenRGB L3: `kwe-led-worker` lifecycle, fed the active frame file,
     /// the pause verdict, and a tee of every accepted audio frame.
     led: LedManager,
+    /// Canvas C1b: `led-canvas-v1.json` in the state directory; its path
+    /// reaches the worker through `led_canvas`.
+    led_canvas: CanvasStore,
 }
 
 impl SupervisorRuntime {
@@ -1180,6 +1225,8 @@ impl SupervisorRuntime {
         display_power.set_enabled(settings_store.pause_when_display_off());
         let mut led = LedManager::new(config.led_worker.clone(), settings_store.led().clone());
         led.set_state_dir(&config.state_dir);
+        let led_canvas = CanvasStore::open(&config.state_dir);
+        led.set_canvas(led_canvas.worker_path());
         Self {
             config,
             store,
@@ -1202,6 +1249,7 @@ impl SupervisorRuntime {
             display_power,
             displays_asleep: false,
             led,
+            led_canvas,
         }
     }
 
@@ -1332,6 +1380,22 @@ impl SupervisorRuntime {
                         status: self.led.status(),
                     }));
                 }
+                Ok(ControlCommand::LedCanvasGet(reply)) => {
+                    let _ = reply.send(Ok(self.led_canvas.canvas().clone()));
+                }
+                Ok(ControlCommand::LedCanvasSet(canvas, reply)) => {
+                    let result = self.set_led_canvas(&canvas);
+                    let _ = reply.send(result);
+                }
+                Ok(ControlCommand::LedIdentify {
+                    device,
+                    zone,
+                    range,
+                    ms,
+                    reply,
+                }) => {
+                    let _ = reply.send(Ok(self.led.identify(&device, zone, range, ms)));
+                }
                 Ok(ControlCommand::QuarantinedIds(reply)) => {
                     let ids = self
                         .persisted
@@ -1396,6 +1460,16 @@ impl SupervisorRuntime {
             self.led.set_settings(next.clone());
         }
         Ok(next)
+    }
+
+    /// Canvas C1b: persist first (the canvas only changes once the atomic
+    /// write succeeded), then tell the worker to (re)load the file — or
+    /// `led_canvas null` for the empty canvas.
+    fn set_led_canvas(&mut self, canvas: &Canvas) -> Result<Canvas> {
+        let effective = self.led_canvas.set(canvas)?;
+        eprintln!("event=led.canvas placements={}", effective.placements.len());
+        self.led.set_canvas(self.led_canvas.worker_path());
+        Ok(effective)
     }
 
     /// OpenRGB L3: level-triggered sync of the LED worker with the
@@ -4831,6 +4905,156 @@ mod tests {
         runtime.led.finish_shutdown();
         // SAFETY: signal 0 only probes existence.
         assert_ne!(unsafe { libc::kill(led_pid as i32, 0) }, 0);
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// Canvas C1b: `led.canvas.set` persists `led-canvas-v1.json` in the
+    /// state directory (exact codec output, 0600), forwards `led_canvas
+    /// <path>` to the running worker, and an invalid canvas changes
+    /// nothing; a restarted daemon (same state dir) loads it and sends the
+    /// path to its new worker right after the frame line; a corrupt file at
+    /// start is quarantined and the daemon runs with the empty canvas.
+    #[test]
+    fn led_canvas_persists_forwards_reloads_and_survives_a_corrupt_file() {
+        use kwe_led_protocol::{Canvas, Control, Layout, Placement};
+        use std::os::unix::fs::PermissionsExt;
+        let root = temporary_directory("led-canvas");
+        let file = root.join("state").join(crate::led_canvas::CANVAS_FILE);
+        let canvas = Canvas {
+            version: 1,
+            placements: vec![Placement {
+                device: "0123456789abcdef".into(),
+                zone: 0,
+                zone_name: "Channel A1".into(),
+                label: "Front Panel".into(),
+                first: 3,
+                count: 7,
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 0.1,
+                rotation: 90,
+                reverse: true,
+                layout: Layout::Line,
+            }],
+        };
+        {
+            let (mut runtime, led_worker) = led_runtime(
+                &root,
+                "exec cat > /dev/null",
+                crate::led::tests::RECORDING_BODY,
+            );
+            assert!(runtime.led_canvas.canvas().is_empty(), "empty state");
+            for _ in 0..50 {
+                runtime.sync_led();
+                if runtime.led.running_pid().is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(runtime.led.running_pid().is_some());
+            assert_eq!(led_stdin(&led_worker, 1)[0], Control::Frame(None));
+
+            let effective = runtime.set_led_canvas(&canvas).unwrap();
+            assert_eq!(effective, canvas);
+            assert_eq!(
+                fs::read(&file).unwrap(),
+                kwe_led_protocol::encode_canvas_file(&canvas).unwrap()
+            );
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                led_stdin(&led_worker, 2)[1],
+                Control::Canvas(Some(file.clone()))
+            );
+            // Invalid: rejected, file and worker untouched.
+            let mut bad = canvas.clone();
+            bad.placements[0].w = 0.0;
+            assert!(runtime.set_led_canvas(&bad).is_err());
+            assert_eq!(runtime.led_canvas.canvas(), &canvas);
+            assert_eq!(
+                fs::read(&file).unwrap(),
+                kwe_led_protocol::encode_canvas_file(&canvas).unwrap()
+            );
+            runtime.sync_led();
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                led_stdin(&led_worker, 2).len(),
+                2,
+                "no line for a rejected set"
+            );
+            runtime.led.finish_shutdown();
+        }
+        // "Daemon restart": a new runtime on the same state directory.
+        let mirrored = root.join("led-worker.stdin");
+        fs::remove_file(&mirrored).ok();
+        {
+            let (mut runtime, led_worker) = led_runtime(
+                &root,
+                "exec cat > /dev/null",
+                crate::led::tests::RECORDING_BODY,
+            );
+            assert_eq!(runtime.led_canvas.canvas(), &canvas, "reloaded");
+            for _ in 0..50 {
+                runtime.sync_led();
+                if runtime.led.running_pid().is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let lines = led_stdin(&led_worker, 2);
+            assert_eq!(lines[0], Control::Frame(None));
+            assert_eq!(lines[1], Control::Canvas(Some(file.clone())));
+            // Emptying it tells the worker `null`.
+            assert!(
+                runtime
+                    .set_led_canvas(&Canvas::default())
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(led_stdin(&led_worker, 3)[2], Control::Canvas(None));
+            runtime.led.finish_shutdown();
+        }
+        // Corrupt file at start: quarantined, empty canvas, daemon runs.
+        fs::write(&file, b"{not json").unwrap();
+        fs::remove_file(&mirrored).ok();
+        {
+            let (mut runtime, led_worker) = led_runtime(
+                &root,
+                "exec cat > /dev/null",
+                crate::led::tests::RECORDING_BODY,
+            );
+            assert!(runtime.led_canvas.canvas().is_empty());
+            assert!(!file.exists(), "moved aside");
+            let quarantined = fs::read_dir(root.join("state"))
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("led-canvas-v1.json.invalid-")
+                })
+                .count();
+            assert_eq!(quarantined, 1);
+            for _ in 0..50 {
+                runtime.sync_led();
+                if runtime.led.running_pid().is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(led_stdin(&led_worker, 1)[0], Control::Frame(None));
+            // The next set writes a fresh file.
+            runtime.set_led_canvas(&canvas).unwrap();
+            assert_eq!(
+                led_stdin(&led_worker, 2)[1],
+                Control::Canvas(Some(file.clone()))
+            );
+            runtime.led.finish_shutdown();
+        }
         fs::remove_dir_all(root).ok();
     }
 

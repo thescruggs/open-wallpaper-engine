@@ -368,7 +368,14 @@ impl Client {
         Some((key, occurrence))
     }
 
-    fn find_slot(&self, key: &DeviceKey, occurrence: u32) -> Option<ControllerId> {
+    /// The controller currently holding `key` at `occurrence` (the inverse
+    /// of [`Client::slot`]): how a caller finds its device again after a
+    /// re-enumeration changed the indexes.
+    pub fn find(&self, key: &DeviceKey, occurrence: u32) -> Option<ControllerId> {
+        self.find_slot(key, occurrence)
+    }
+
+    pub(crate) fn find_slot(&self, key: &DeviceKey, occurrence: u32) -> Option<ControllerId> {
         self.controllers
             .iter()
             .filter(|c| c.key() == *key)
@@ -504,6 +511,71 @@ impl Client {
             c.write(&mut w);
         }
         self.send(id.index(), packet_id::UPDATE_ZONE_LEDS, &w.finish_sized())
+    }
+
+    /// Sets the LED count of a resizable zone (`leds_min..=leds_max`), then
+    /// re-reads the controller and checks the server applied it. Returns
+    /// the controller's id afterwards: a server that rebuilds its device
+    /// list on a resize is answered with one re-enumeration, and the device
+    /// is found again by [`DeviceKey`] + occurrence. A no-op when the zone
+    /// already has that size.
+    pub fn resize_zone(
+        &mut self,
+        id: ControllerId,
+        zone: usize,
+        leds: u32,
+    ) -> Result<ControllerId> {
+        self.sync()?;
+        let (key, occurrence) = self.slot(id).ok_or(Error::UnknownController(id.index()))?;
+        let controller = self
+            .controller(id)
+            .ok_or(Error::UnknownController(id.index()))?;
+        let z = controller
+            .zones
+            .get(zone)
+            .ok_or(Error::InvalidArgument("zone index out of range"))?;
+        if leds < z.leds_min || leds > z.leds_max {
+            return Err(Error::InvalidArgument(
+                "zone size must be within the zone's leds_min..=leds_max",
+            ));
+        }
+        if z.leds_count == leds {
+            return Ok(id);
+        }
+        let total = (controller.leds.len() as u64).saturating_sub(u64::from(z.leds_count))
+            + u64::from(leds);
+        if total > u64::from(limits::MAX_LEDS) {
+            return Err(Error::LimitExceeded {
+                what: "controller LEDs after resize",
+                value: total,
+                max: u64::from(limits::MAX_LEDS),
+            });
+        }
+        let mut w = Writer::default();
+        w.i32(zone as i32);
+        w.i32(leds as i32);
+        self.send(id.index(), packet_id::RESIZE_ZONE, &w.buf)?;
+        let deadline = Instant::now() + self.config.io_timeout;
+        let updated = self.fetch_controller(id, deadline)?;
+        let id = if self.list_dirty || updated.key() != key {
+            self.refresh()?;
+            self.find_slot(&key, occurrence).ok_or(Error::DeviceGone)?
+        } else {
+            self.controllers[id.index() as usize] = updated;
+            id
+        };
+        let actual = self
+            .controller(id)
+            .and_then(|c| c.zones.get(zone))
+            .map(|z| z.leds_count)
+            .ok_or(Error::InvalidArgument("zone index out of range"))?;
+        if actual != leds {
+            return Err(Error::ResizeNotApplied {
+                requested: leds,
+                actual,
+            });
+        }
+        Ok(id)
     }
 
     /// Applies `mode` at `mode_index` on the device (fire-and-forget).

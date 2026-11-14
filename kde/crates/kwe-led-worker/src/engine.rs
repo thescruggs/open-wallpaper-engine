@@ -9,18 +9,21 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use kwe_led_protocol::{
-    AudioInfo, ConfigPatch, Counters, DeviceInfo, FrameInfo, FrameState, Mode, ServerInfo, State,
-    StatusLine, VERSION, ZoneInfo, ZoneKind, cut, device_id, device_key_hash,
+    AudioInfo, Canvas, CanvasStatus, ConfigPatch, Counters, DeviceInfo, FrameInfo, FrameState,
+    IDENTIFY_MAX_MS, IDENTIFY_MIN_MS, Mode, PartRange, Placement, ServerInfo, State, StatusLine,
+    VERSION, ZoneInfo, ZoneKind, cut, device_id, device_key_hash,
 };
 use kwe_openrgb::{
     Client, ClientConfig, Controller, ControllerId, DeviceKey, Error, Rgb, SavedMode, zone_type,
 };
 
-use crate::color::{Rgbf, Smoother, Taus, apply_brightness, smooth_scalar};
+use crate::canvas::read_canvas_file;
+use crate::color::{BLACK, Rgbf, Smoother, Taus, apply_brightness, smooth_scalar};
 use crate::frame::{FrameSampler, Sample};
 use crate::log::LogLimiter;
 use crate::mapping::{
-    AutoGain, ambient_zone, bass_energy, controller_colors, mono_raw, spectrum_zone, window_level,
+    AutoGain, ZoneParts, ambient_parts, ambient_zone, bass_energy, controller_colors_by_zone,
+    mono_raw, spectrum_parts, spectrum_zone, window_level, zone_range, zone_shape,
 };
 use crate::saved::{Store, judge};
 
@@ -125,6 +128,10 @@ pub const PULSE_FLOOR: f32 = 0.5;
 /// (≤ 0.091 at 20 Hz). Was: silent frames pulled it to the floor, then it
 /// snapped to 1 with the 30 ms attack after 3 s.
 pub const PULSE_RESTING_TAUS: Taus = Taus::symmetric(0.25);
+
+/// `led_identify`: every driven LED outside the identified zone is shown
+/// at this fraction of its normal colour.
+pub const IDENTIFY_DIM: f32 = 0.1;
 
 /// Default probe backoff: 1 s doubling to 60 s.
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -275,6 +282,65 @@ fn device_slots(client: &Client) -> Vec<(ControllerId, String, String, usize)> {
             (c.id, controller_id(c), slot, c.leds.len())
         })
         .collect()
+}
+
+/// Placed parts per slot (index = zone index; `None` = unplaced).
+type Plans = HashMap<String, Vec<Option<ZoneParts>>>;
+
+/// Resolves the canvas against the live inventory: a placement applies to
+/// every controller whose settings id is `placement.device` (identical
+/// units share an id, so all of them), at zone index `placement.zone`, when
+/// that zone's name — cut as in `led_status` — equals `zone_name`; an empty
+/// `zone_name` matches any name; and when its LED range resolves against
+/// the zone (`PartRange::resolve`: `first` past the end is stale, a `count`
+/// past the end is clamped). Placements that apply to no zone are stale.
+/// Returns the plans and the stale count.
+fn resolve_canvas(canvas: Option<&Canvas>, client: &Client) -> (Plans, u32) {
+    let Some(canvas) = canvas.filter(|c| !c.is_empty()) else {
+        return (HashMap::new(), 0);
+    };
+    let mut by_key: HashMap<(&str, u32), Vec<(usize, &Placement)>> = HashMap::new();
+    for (i, p) in canvas.placements.iter().enumerate() {
+        by_key
+            .entry((p.device.as_str(), p.zone))
+            .or_default()
+            .push((i, p));
+    }
+    let mut used = vec![false; canvas.placements.len()];
+    let mut plans = Plans::new();
+    for (c, (_, id, slot, _)) in client.controllers().iter().zip(device_slots(client)) {
+        let mut zones: Vec<Option<ZoneParts>> = Vec::new();
+        for (index, zone) in c.zones.iter().enumerate() {
+            let Ok(z) = u32::try_from(index) else { break };
+            let leds = zone.leds_count as usize;
+            let parts: Vec<(&Placement, (usize, usize))> = by_key
+                .get(&(id.as_str(), z))
+                .into_iter()
+                .flatten()
+                .filter(|(_, p)| p.zone_name.is_empty() || cut(&zone.name) == p.zone_name)
+                .filter_map(|(i, p)| {
+                    let span = p.range().resolve(leds)?;
+                    used[*i] = true;
+                    Some((*p, span))
+                })
+                .collect();
+            zones.push((!parts.is_empty()).then(|| ZoneParts::new(leds, &zone_shape(zone), parts)));
+        }
+        if zones.iter().any(Option::is_some) {
+            plans.insert(slot, zones);
+        }
+    }
+    let stale = used.iter().filter(|u| !**u).count() as u32;
+    (plans, stale)
+}
+
+/// A running `led_identify`.
+#[derive(Debug, Clone)]
+struct Identify {
+    device: String,
+    zone: usize,
+    range: PartRange,
+    until: Instant,
 }
 
 fn merge_saved(into: &mut Vec<SavedMode>, more: Vec<SavedMode>) {
@@ -553,6 +619,16 @@ pub struct Engine {
     /// Slots whose remembered device was reported missing (logged once).
     gone_noted: HashSet<String>,
     pulse: f32,
+    /// The canvas in use (`led_canvas`), its last load error, the plans
+    /// resolved against the current inventory and the stale count.
+    canvas: Option<Canvas>,
+    canvas_error: Option<String>,
+    plans: Plans,
+    canvas_stale: u32,
+    identify: Option<Identify>,
+    /// An identify took devices over while not driving: they are released
+    /// when it ends unless driving starts right then.
+    identify_took: bool,
     smoothers: HashMap<String, Smoother>,
     last_sent: HashMap<String, (Instant, Vec<Rgb>)>,
     state: State,
@@ -605,6 +681,12 @@ impl Engine {
             persisted: None,
             gone_noted: HashSet::new(),
             pulse: 1.0,
+            canvas: None,
+            canvas_error: None,
+            plans: Plans::new(),
+            canvas_stale: 0,
+            identify: None,
+            identify_took: false,
             smoothers: HashMap::new(),
             last_sent: HashMap::new(),
             state: State::Connecting,
@@ -734,6 +816,95 @@ impl Engine {
         if switched || enabled_one {
             self.retake_bypass = true;
         }
+        if mode == Mode::Off {
+            // Off gives every device back at the next tick; no identify.
+            self.identify = None;
+        }
+    }
+
+    /// `led_canvas`: `None` clears the canvas; a path is (re)loaded. A file
+    /// that cannot be read or decoded keeps the previous canvas and is
+    /// reported in status `canvas.error`. One bounded read (≤ 64 KiB, no
+    /// symlinks, regular files only), never per tick.
+    pub fn set_canvas(&mut self, now: Instant, path: Option<PathBuf>) {
+        match path {
+            None => {
+                self.canvas = None;
+                self.canvas_error = None;
+                self.log.log(now, "canvas", "detail=cleared");
+            }
+            Some(p) => match read_canvas_file(&p) {
+                Ok(c) => {
+                    let detail = format!("detail=loaded placements={}", c.placements.len());
+                    self.canvas = Some(c);
+                    self.canvas_error = None;
+                    self.log.log(now, "canvas", &detail);
+                }
+                Err(why) => {
+                    let detail = format!(
+                        "detail=rejected kept={} reason={why:?}",
+                        self.canvas.is_some()
+                    );
+                    self.canvas_error = Some(cut(&why));
+                    self.log.log(now, "canvas", &detail);
+                }
+            },
+        }
+        let resolved = match &self.conn {
+            Conn::Up(c) => resolve_canvas(self.canvas.as_ref(), c),
+            Conn::Down { .. } => (Plans::new(), 0),
+        };
+        (self.plans, self.canvas_stale) = resolved;
+    }
+
+    /// `led_identify`: for `ms` the zone's LEDs in `range` (the whole zone
+    /// for [`PartRange::WHOLE`]) show white at the current brightness and
+    /// every other driven LED is dimmed to [`IDENTIFY_DIM`]. Ignored
+    /// (returns false) while not connected, in mode `off`, for a disabled
+    /// device, or when no listed controller with that id has that zone with
+    /// that range (`PartRange::resolve`: `first` past the zone's end).
+    /// Replaces a running identify.
+    pub fn identify(
+        &mut self,
+        now: Instant,
+        device: &str,
+        zone: u32,
+        range: PartRange,
+        ms: u32,
+    ) -> bool {
+        let Conn::Up(client) = &self.conn else {
+            return false;
+        };
+        let zone = zone as usize;
+        let known = client.controllers().iter().any(|c| {
+            controller_id(c) == device
+                && c.zones
+                    .get(zone)
+                    .is_some_and(|z| range.resolve(z.leds_count as usize).is_some())
+        });
+        if self.settings.mode == Mode::Off || self.settings.disabled.contains(device) || !known {
+            self.log.log(
+                now,
+                "identify",
+                &format!(
+                    "detail=ignored device={device} zone={zone} first={} count={}",
+                    range.first, range.count
+                ),
+            );
+            return false;
+        }
+        let ms = ms.clamp(IDENTIFY_MIN_MS, IDENTIFY_MAX_MS);
+        self.identify = Some(Identify {
+            device: device.to_string(),
+            zone,
+            range,
+            until: now + Duration::from_millis(u64::from(ms)),
+        });
+        true
+    }
+
+    fn identifying(&self, now: Instant) -> bool {
+        self.identify.as_ref().is_some_and(|i| now < i.until)
     }
 
     pub fn set_frame_path(&mut self, path: Option<PathBuf>) {
@@ -814,6 +985,10 @@ impl Engine {
         match &self.conn {
             Conn::Down { next_probe, .. } => *next_probe,
             Conn::Up(_) if self.settings.mode == Mode::Off => tick_start + OFF_TICK,
+            Conn::Up(_) if self.identifying(tick_start) => {
+                let until = self.identify.as_ref().map_or(tick_start, |i| i.until);
+                (tick_start + self.settings.tick_interval()).min(until)
+            }
             Conn::Up(_) if self.driving => tick_start + self.settings.tick_interval(),
             Conn::Up(_) => tick_start + IDLE_TICK,
         }
@@ -910,7 +1085,7 @@ impl Engine {
     fn connected_state(&mut self, now: Instant) {
         if self.settings.mode == Mode::Off {
             self.set_state(now, State::Off, None);
-        } else if self.driving {
+        } else if self.driving || self.identifying(now) {
             self.set_state(now, State::Active, None);
         } else {
             self.set_state(now, State::Active, Some(WAITING_FOR_SOURCE));
@@ -981,6 +1156,7 @@ impl Engine {
                 client.adopt_saved_modes(std::mem::take(&mut self.carried));
                 self.saved_epoch += 1;
                 self.forget_stale(now, &mut client);
+                (self.plans, self.canvas_stale) = resolve_canvas(self.canvas.as_ref(), &client);
                 self.counters.connects = self.counters.connects.saturating_add(1);
                 self.conn = Conn::Up(Box::new(client));
                 self.driving = false;
@@ -1033,6 +1209,10 @@ impl Engine {
         self.last_sent.clear();
         self.smoothers.clear();
         self.driving = false;
+        self.identify = None;
+        self.identify_took = false;
+        self.plans.clear();
+        self.canvas_stale = 0;
         self.counters.disconnects = self.counters.disconnects.saturating_add(1);
         // First re-probe soon (a restarting server comes back quickly),
         // then the normal doubling backoff.
@@ -1142,6 +1322,7 @@ impl Engine {
         stop: &dyn Fn() -> bool,
     ) -> Result<(), Error> {
         let was_driving = std::mem::replace(&mut self.driving, false);
+        self.identify_took = false;
         self.last_sent.clear();
         self.smoothers.clear();
         let mut gave_back = false;
@@ -1203,6 +1384,11 @@ impl Engine {
             // Indexes changed: drop per-device caches keyed by stale data.
             self.last_sent.clear();
             self.after_refresh(now, client);
+            (self.plans, self.canvas_stale) = resolve_canvas(self.canvas.as_ref(), client);
+        }
+        let identifying = self.identifying(now);
+        if !identifying {
+            self.identify = None;
         }
         let present = self.source_now(now);
         if !present {
@@ -1210,21 +1396,42 @@ impl Engine {
         } else if self.live_since.is_none() {
             self.live_since = Some(now);
         }
-        if self.driving {
-            if !self.source_live(now) {
-                return self.release(client, now, stop);
+        if identifying {
+            // An identify holds control for its duration, source or not; a
+            // release the source would trigger waits until it ends.
+            if self.driving && !self.source_live(now) {
+                self.driving = false;
             }
-        } else if !present {
-            // Nothing to show: give back anything still remembered.
-            return self.release(client, now, stop);
-        } else if !self.may_take(now) {
-            // A source, but inside the takeover dwell or the minimum
-            // retake interval: leave every device exactly as it is.
-            return Ok(());
+            if !self.driving {
+                self.identify_took = true;
+            }
         } else {
-            self.retake_bypass = false;
+            if self.driving {
+                if !self.source_live(now) {
+                    return self.release(client, now, stop);
+                }
+            } else if !present {
+                // Nothing to show: give back anything still remembered.
+                return self.release(client, now, stop);
+            } else if !self.may_take(now) {
+                // A source, but inside the takeover dwell or the minimum
+                // retake interval: leave every device exactly as it is —
+                // unless an identify that just ended took some over.
+                if self.identify_took {
+                    return self.release(client, now, stop);
+                }
+                return Ok(());
+            } else {
+                self.retake_bypass = false;
+            }
+            self.driving = true;
+            self.identify_took = false;
         }
-        self.driving = true;
+        let ident = if identifying {
+            self.identify.clone()
+        } else {
+            None
+        };
 
         let devices = device_slots(client);
         let bands: Option<Vec<f32>> = self.fresh_bands(now).map(<[f32]>::to_vec);
@@ -1268,6 +1475,15 @@ impl Engine {
                 continue;
             }
             if leds == 0 {
+                continue;
+            }
+            let target = ident.as_ref().filter(|x| x.device == *id);
+            if ident.is_some()
+                && !self.driving
+                && target.is_none()
+                && !self.controlled.contains(slot)
+            {
+                // Identify without a source takes only the target device.
                 continue;
             }
             if !self.controlled.contains(slot) {
@@ -1329,34 +1545,81 @@ impl Engine {
             let Some(controller) = client.controller(cid) else {
                 continue;
             };
-            let (targets, taus) = match (mode, grid) {
-                (Mode::Spectrum, _) => {
-                    let b = bands.as_deref().unwrap_or(&[]);
-                    (
-                        controller_colors(controller, |shape, n| spectrum_zone(b, shape, n)),
-                        SPECTRUM_TAUS,
-                    )
-                }
-                (_, Some(g)) => (
-                    controller_colors(controller, |shape, n| ambient_zone(g, shape, n)),
-                    AMBIENT_TAUS,
-                ),
-                // source_live() guarantees a grid for the ambient modes.
-                (_, None) => continue,
+            // Placed zones sample their rect; unplaced zones (no canvas,
+            // stale placement) keep the whole-frame mapping exactly.
+            let plans = self.plans.get(slot);
+            let plan_for = |zone: Option<usize>, n: usize| -> Option<&ZoneParts> {
+                plans?
+                    .get(zone?)?
+                    .as_ref()
+                    .filter(|p: &&ZoneParts| p.leds() == n)
             };
-            let smoothed = self
-                .smoothers
-                .entry(slot.clone())
-                .or_default()
-                .step(&targets, dt, taus);
+            let normal = if !self.driving {
+                None
+            } else {
+                match (mode, grid) {
+                    (Mode::Spectrum, _) => {
+                        let b = bands.as_deref().unwrap_or(&[]);
+                        Some((
+                            controller_colors_by_zone(controller, |z, shape, n| {
+                                match plan_for(z, n) {
+                                    Some(p) => spectrum_parts(b, shape, p),
+                                    None => spectrum_zone(b, shape, n),
+                                }
+                            }),
+                            SPECTRUM_TAUS,
+                        ))
+                    }
+                    (_, Some(g)) => Some((
+                        controller_colors_by_zone(controller, |z, shape, n| match plan_for(z, n) {
+                            Some(p) => ambient_parts(g, shape, p),
+                            None => ambient_zone(g, shape, n),
+                        }),
+                        AMBIENT_TAUS,
+                    )),
+                    // source_live() guarantees a grid for the ambient modes.
+                    (_, None) => None,
+                }
+            };
+            let smoothed: Vec<Rgbf> = match normal {
+                Some((targets, taus)) => self
+                    .smoothers
+                    .entry(slot.clone())
+                    .or_default()
+                    .step(&targets, dt, taus)
+                    .to_vec(),
+                // Identify without a live source: the held colours (black
+                // once released) as the dimmed background.
+                None if ident.is_some() => self
+                    .smoothers
+                    .get(slot)
+                    .map(Smoother::current)
+                    .filter(|c| c.len() == leds)
+                    .map_or_else(|| vec![BLACK; leds], <[Rgbf]>::to_vec),
+                None => continue,
+            };
             let pulse = if mode == Mode::AmbientPulse {
                 self.pulse
             } else {
                 1.0
             };
+            let lit = target.and_then(|x| {
+                let (a, b) = zone_range(controller, x.zone)?;
+                let (s, e) = x.range.resolve(b - a)?;
+                Some((a + s, a + e))
+            });
+            let dim = if ident.is_some() { IDENTIFY_DIM } else { 1.0 };
+            let white = Rgbf::new(1.0, 1.0, 1.0);
             let out: Vec<Rgb> = smoothed
                 .iter()
-                .map(|c: &Rgbf| apply_brightness(c.scale(pulse), self.settings.brightness).to_rgb())
+                .enumerate()
+                .map(|(led, c): (usize, &Rgbf)| {
+                    let c = match lit {
+                        Some((a, b)) if (a..b).contains(&led) => white,
+                        _ => c.scale(pulse * dim),
+                    };
+                    apply_brightness(c, self.settings.brightness).to_rgb()
+                })
                 .collect();
             if let Some((t, prev)) = self.last_sent.get(slot)
                 && *prev == out
@@ -1428,11 +1691,14 @@ impl Engine {
             None => (None, None),
         };
         let driven_count = match &self.conn {
-            Conn::Up(c) if self.driving && self.settings.mode != Mode::Off => device_slots(c)
-                .iter()
-                .filter(|(_, _, slot, _)| self.controlled.contains(slot))
-                .count()
-                as u32,
+            Conn::Up(c)
+                if (self.driving || self.identifying(now)) && self.settings.mode != Mode::Off =>
+            {
+                device_slots(c)
+                    .iter()
+                    .filter(|(_, _, slot, _)| self.controlled.contains(slot))
+                    .count() as u32
+            }
             _ => 0,
         };
         StatusLine {
@@ -1466,6 +1732,20 @@ impl Engine {
             driven_count,
             devices,
             devices_truncated: false,
+            canvas: CanvasStatus {
+                loaded: self.canvas.is_some(),
+                placements: self
+                    .canvas
+                    .as_ref()
+                    .map_or(0, |c| c.placements.len() as u32),
+                // Evaluated against the live inventory: 0 while not connected.
+                stale: if self.is_connected() {
+                    self.canvas_stale
+                } else {
+                    0
+                },
+                error: self.canvas_error.clone(),
+            },
             counters: self.counters.clone(),
             restore: None,
         }
@@ -1487,6 +1767,9 @@ pub fn device_info(c: &Controller, enabled: bool, controlled: bool) -> DeviceInf
                 _ => ZoneKind::Unknown,
             },
             leds: z.leds_count,
+            leds_min: z.leds_min,
+            leds_max: z.leds_max,
+            segments: u32::try_from(z.segments.len()).unwrap_or(u32::MAX),
             matrix: z.matrix.as_ref().map(|m| [m.height, m.width]),
         })
         .collect();

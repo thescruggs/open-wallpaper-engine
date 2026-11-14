@@ -19,15 +19,39 @@ Kirigami.ApplicationWindow {
 
     pageStack.initialPage: installedPage
 
-    // --start-page: installed (default), workshop, settings, or led
-    // (Settings scrolled to LED sync). Used for screenshots and smokes.
+    // --start-page: installed (default), workshop, settings, led (Settings
+    // scrolled to LED sync) or lighting (the Lighting canvas). Used for
+    // screenshots and smokes.
     Component.onCompleted: {
-        if (startPage === "workshop" || startPage === "settings" || startPage === "led") {
+        // One led.status read so the Lighting tab's visibility (LED sync
+        // enabled) is right without opening Settings first.
+        ledSync.refresh()
+        if (startPage === "workshop" || startPage === "settings" || startPage === "led"
+                || startPage === "lighting") {
             while (pageStack.depth > 0)
                 pageStack.pop()
-            pageStack.push(startPage === "workshop" ? workshopPage : settingsPage)
+            pageStack.push(startPage === "workshop" ? workshopPage
+                         : startPage === "lighting" ? lightingPage : settingsPage)
             if (startPage === "led")
                 ledScrollTimer.start()
+        }
+    }
+
+    function showSettings() {
+        if (!settingsPage.visible) {
+            while (pageStack.depth > 0)
+                pageStack.pop()
+            pageStack.push(settingsPage)
+        }
+    }
+
+    // The Lighting tab exists only while LED sync is on; turning it off
+    // while the canvas is shown falls back to Settings.
+    Connections {
+        target: ledSync
+        function onSettingsChanged() {
+            if (!ledSync.enabled && lightingPage.visible)
+                root.showSettings()
         }
     }
 
@@ -101,6 +125,12 @@ Kirigami.ApplicationWindow {
         visible: false
     }
 
+    LightingPage {
+        id: lightingPage
+        visible: false
+        onOpenSettingsRequested: root.showSettings()
+    }
+
     footer: Kirigami.NavigationTabBar {
         actions: [
             Kirigami.Action {
@@ -137,16 +167,25 @@ Kirigami.ApplicationWindow {
                 }
             },
             Kirigami.Action {
+                // Lighting canvas: shown only while LED sync is enabled.
+                icon.name: "games-config-theme-symbolic"
+                text: qsTr("Lighting")
+                tooltip: qsTr("Place your OpenRGB devices on the wallpaper")
+                visible: ledSync.enabled
+                checked: lightingPage.visible
+                onTriggered: {
+                    if (!lightingPage.visible) {
+                        while (pageStack.depth > 0)
+                            pageStack.pop()
+                        pageStack.push(lightingPage)
+                    }
+                }
+            },
+            Kirigami.Action {
                 icon.name: "configure-symbolic"
                 text: qsTr("Settings")
                 checked: settingsPage.visible
-                onTriggered: {
-                    if (!settingsPage.visible) {
-                        while (pageStack.depth > 0)
-                            pageStack.pop()
-                        pageStack.push(settingsPage)
-                    }
-                }
+                onTriggered: root.showSettings()
             }
         ]
     }

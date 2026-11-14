@@ -1286,3 +1286,289 @@ fn start_stub_on(port: u16) -> StubServer {
         }
     }
 }
+
+// --------------------------------------------------------------------------
+// Canvas C1b: `led_canvas` / `led_identify` forwarding.
+// --------------------------------------------------------------------------
+
+/// The canvas path rides along after every spawn (also after a crash
+/// restart), every `set_canvas` re-sends it (reload), and the empty canvas
+/// is `led_canvas null` for a running worker but nothing at spawn.
+#[test]
+fn canvas_line_is_sent_at_spawn_on_change_and_after_a_restart() {
+    let root = temporary_directory("canvas");
+    let worker = fake_worker(&root, RECORDING_BODY);
+    let canvas = root.join("state").join("led-canvas-v1.json");
+    let mut led = manager(&worker, LedSettings::default());
+    led.set_timings_for_test(fast_timings());
+    led.set_canvas(Some(&canvas));
+    tick_until(&mut led, "spawn", |led| led.running_pid().is_some());
+    let pid = led.running_pid().unwrap();
+    let lines = stdin_lines(&worker, 2);
+    assert_eq!(decode(&lines[0]), proto::Control::Frame(None));
+    assert_eq!(
+        decode(&lines[1]),
+        proto::Control::Canvas(Some(canvas.clone()))
+    );
+    // Rewritten file → the same path again (reload); emptied → null.
+    led.set_canvas(Some(&canvas));
+    led.set_canvas(None);
+    let lines = stdin_lines(&worker, 4);
+    assert_eq!(
+        decode(&lines[2]),
+        proto::Control::Canvas(Some(canvas.clone()))
+    );
+    assert_eq!(decode(&lines[3]), proto::Control::Canvas(None));
+    led.set_canvas(Some(&canvas));
+    let _ = stdin_lines(&worker, 5);
+
+    // A crash: the successor gets the frame and the canvas again. The fake
+    // rewrites `$0.stdin` from scratch on its next start.
+    kill(pid);
+    tick_until(&mut led, "respawn", |led| {
+        led.running_pid().is_some_and(|p| p != pid)
+    });
+    let deadline = Instant::now() + WAIT;
+    let lines = loop {
+        let text = fs::read_to_string(format!("{}.stdin", worker.display())).unwrap_or_default();
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        if lines.len() == 2 && lines[0].contains("led_frame") {
+            break lines;
+        }
+        assert!(Instant::now() < deadline, "successor lines: {lines:?}");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(decode(&lines[1]), proto::Control::Canvas(Some(canvas)));
+    drop(led);
+
+    // No canvas: a fresh worker gets only its frame line.
+    let root2 = temporary_directory("canvas-none");
+    let worker = fake_worker(&root2, RECORDING_BODY);
+    let mut led = manager(&worker, LedSettings::default());
+    tick_until(&mut led, "spawn", |led| led.running_pid().is_some());
+    let _ = stdin_lines(&worker, 1);
+    for _ in 0..20 {
+        led.tick();
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(led);
+    let text = fs::read_to_string(format!("{}.stdin", worker.display())).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    fs::remove_dir_all(root).ok();
+    fs::remove_dir_all(root2).ok();
+}
+
+#[test]
+fn identify_is_sent_only_to_a_running_connected_worker() {
+    const ID: &str = "0123456789abcdef";
+    // Refusals without a worker process.
+    let mut none = LedManager::new(None, LedSettings::default());
+    assert_eq!(
+        none.identify(ID, 0, proto::PartRange::WHOLE, 2000),
+        Err(IdentifyRefusal::NotConfigured)
+    );
+    let mut off = LedManager::new(
+        None,
+        LedSettings {
+            enabled: false,
+            ..LedSettings::default()
+        },
+    );
+    assert_eq!(
+        off.identify(ID, 0, proto::PartRange::WHOLE, 2000),
+        Err(IdentifyRefusal::Disabled)
+    );
+    let root = temporary_directory("identify");
+    let mut missing = manager(&root.join("no-such-worker"), LedSettings::default());
+    missing.tick();
+    assert_eq!(
+        missing.identify(ID, 0, proto::PartRange::WHOLE, 2000),
+        Err(IdentifyRefusal::WorkerNotRunning)
+    );
+
+    // Running but `server_absent`: not connected.
+    let body = |status: String| format!("printf '%s\\n' '{status}'\nexec /bin/cat > \"$0.stdin\"");
+    let worker = fake_worker(&root, &body(status_json("server_absent", "ambient")));
+    let mut led = manager(&worker, LedSettings::default());
+    tick_until(&mut led, "server_absent", |led| {
+        led.status().state == "server_absent"
+    });
+    assert_eq!(
+        led.identify(ID, 1, proto::PartRange::WHOLE, 1500),
+        Err(IdentifyRefusal::NotConnected)
+    );
+    drop(led);
+
+    // Connected: forwarded as one `led_identify` line.
+    let root2 = temporary_directory("identify-connected");
+    let worker = fake_worker(
+        &root2,
+        &body(connected_status_json("active", "ambient", None)),
+    );
+    let mut led = manager(&worker, LedSettings::default());
+    tick_until(&mut led, "active", |led| led.status().state == "active");
+    assert!(matches!(
+        led.identify(ID, 64, proto::PartRange::WHOLE, 1500),
+        Err(IdentifyRefusal::Invalid(_))
+    ));
+    assert_eq!(led.identify(ID, 3, proto::PartRange::WHOLE, 1500), Ok(()));
+    let lines = stdin_lines(&worker, 2);
+    assert_eq!(
+        decode(&lines[1]),
+        proto::Control::Identify {
+            device: ID.into(),
+            zone: 3,
+            range: proto::PartRange::WHOLE,
+            ms: 1500
+        }
+    );
+    assert!(!lines[1].contains("first"), "whole-zone line unchanged");
+    // A part: its range is passed through.
+    assert_eq!(
+        led.identify(ID, 3, proto::PartRange::new(7, 12), 1500),
+        Ok(())
+    );
+    assert!(matches!(
+        led.identify(ID, 3, proto::PartRange::new(8192, 0), 1500),
+        Err(IdentifyRefusal::Invalid(_))
+    ));
+    let lines = stdin_lines(&worker, 3);
+    assert_eq!(
+        decode(&lines[2]),
+        proto::Control::Identify {
+            device: ID.into(),
+            zone: 3,
+            range: proto::PartRange::new(7, 12),
+            ms: 1500
+        }
+    );
+    drop(led);
+    fs::remove_dir_all(root).ok();
+    fs::remove_dir_all(root2).ok();
+}
+
+/// The worker ignores identify for a disabled device and in mode `off`, so
+/// the daemon refuses instead of answering `sent`: `device_disabled`,
+/// `paused` (pause verdict), `off` (configured mode off, or a worker still
+/// reporting `off`). Nothing reaches the worker's stdin for any of them.
+#[test]
+fn identify_is_refused_for_disabled_devices_paused_and_mode_off() {
+    const ID: &str = "0123456789abcdef";
+    const OTHER: &str = "fedcba9876543210";
+    let root = temporary_directory("identify-refusals");
+    let body = |status: String| format!("printf '%s\\n' '{status}'\nexec /bin/cat > \"$0.stdin\"");
+    let worker = fake_worker(
+        &root,
+        &body(connected_status_json("active", "ambient", None)),
+    );
+    let mut led = manager(
+        &worker,
+        LedSettings {
+            disabled_devices: vec![ID.to_string()],
+            ..LedSettings::default()
+        },
+    );
+    tick_until(&mut led, "active", |led| led.status().state == "active");
+    assert_eq!(
+        led.identify(ID, 0, proto::PartRange::WHOLE, 1500),
+        Err(IdentifyRefusal::DeviceDisabled)
+    );
+    assert_eq!(IdentifyRefusal::DeviceDisabled.reason(), "device_disabled");
+
+    led.set_paused(true);
+    assert_eq!(
+        led.identify(OTHER, 0, proto::PartRange::WHOLE, 1500),
+        Err(IdentifyRefusal::Paused)
+    );
+    assert_eq!(IdentifyRefusal::Paused.reason(), "paused");
+    led.set_paused(false);
+
+    led.set_settings(LedSettings {
+        mode: Mode::Off,
+        disabled_devices: vec![ID.to_string()],
+        ..LedSettings::default()
+    });
+    assert_eq!(
+        led.identify(OTHER, 0, proto::PartRange::WHOLE, 1500),
+        Err(IdentifyRefusal::Off)
+    );
+    assert_eq!(IdentifyRefusal::Off.reason(), "off");
+
+    // Only config lines (frame, pause on/off, mode) were written.
+    led.set_settings(LedSettings {
+        disabled_devices: vec![ID.to_string()],
+        ..LedSettings::default()
+    });
+    assert_eq!(
+        led.identify(OTHER, 0, proto::PartRange::WHOLE, 1500),
+        Ok(())
+    );
+    let lines = stdin_lines(&worker, 1);
+    let identifies = |lines: &[String]| {
+        lines
+            .iter()
+            .filter(|line| line.contains("led_identify"))
+            .count()
+    };
+    let deadline = Instant::now() + WAIT;
+    let mut lines = lines;
+    while identifies(&lines) == 0 {
+        assert!(Instant::now() < deadline, "no identify line: {lines:?}");
+        thread::sleep(Duration::from_millis(10));
+        lines = stdin_lines(&worker, 1);
+    }
+    assert_eq!(identifies(&lines), 1, "{lines:?}");
+    drop(led);
+
+    // A worker still reporting `off` (a resume not reached it yet) is
+    // refused too, whatever the configured mode says.
+    let root2 = temporary_directory("identify-worker-off");
+    let worker = fake_worker(&root2, &body(connected_status_json("off", "off", None)));
+    let mut led = manager(&worker, LedSettings::default());
+    tick_until(&mut led, "off", |led| led.status().state == "off");
+    assert_eq!(
+        led.identify(ID, 0, proto::PartRange::WHOLE, 1500),
+        Err(IdentifyRefusal::Off)
+    );
+    drop(led);
+    fs::remove_dir_all(root).ok();
+    fs::remove_dir_all(root2).ok();
+}
+
+/// `led.status` re-serialises the worker's line through the protocol
+/// crate's `StatusLine`: the canvas object and the richer zone fields
+/// survive the round trip unchanged.
+#[test]
+fn status_passes_the_canvas_object_and_zone_fields_through() {
+    let root = temporary_directory("canvas-status");
+    let device = concat!(
+        r#"{"id":"0123456789abcdef","name":"Hub","vendor":"V","serial":"","location":"L","type":1,"leds":40,"#,
+        r#""enabled":true,"controlled":false,"zones":[{"name":"Channel A1","type":"linear","leds":40,"#,
+        r#""leds_min":0,"leds_max":120,"segments":2}],"zones_truncated":false}"#
+    );
+    let status = connected_status_json("active", "ambient", Some("waiting_for_source"))
+        .replace(r#""device_count":0"#, r#""device_count":1"#)
+        .replace(r#""devices":[]"#, &format!(r#""devices":[{device}]"#))
+        .replace(
+            r#""devices_truncated":false,"#,
+            r#""devices_truncated":false,"canvas":{"loaded":true,"placements":3,"stale":1,"error":"bad"},"#,
+        );
+    let worker = fake_worker(
+        &root,
+        &format!("printf '%s\\n' '{status}'\nexec /bin/cat > /dev/null"),
+    );
+    let mut led = manager(&worker, LedSettings::default());
+    tick_until(&mut led, "active", |led| led.status().state == "active");
+    let report = serde_json::to_value(led.status()).unwrap();
+    let line = &report["worker_status"];
+    assert_eq!(
+        line["canvas"],
+        serde_json::json!({"loaded":true,"placements":3,"stale":1,"error":"bad"})
+    );
+    assert_eq!(
+        line["devices"][0]["zones"][0],
+        serde_json::json!({"name":"Channel A1","type":"linear","leds":40,"leds_min":0,"leds_max":120,"segments":2})
+    );
+    drop(led);
+    fs::remove_dir_all(root).ok();
+}

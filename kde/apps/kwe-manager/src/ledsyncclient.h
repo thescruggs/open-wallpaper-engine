@@ -2,13 +2,16 @@
 #pragma once
 
 #include <QByteArray>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
 #include <QLocalSocket>
 #include <QObject>
+#include <QSet>
 #include <QStringList>
 #include <QTimer>
 #include <QVariantList>
+#include <QVariantMap>
 
 // OpenRGB L4: the manager's view of daemon LED sync (docs/SUPERVISOR_API_V1.md
 // "LED sync"). Reads `led.status` (polled by the Settings page only while it
@@ -22,6 +25,22 @@
 //
 // Transport mirrors SettingsClient: one request per connection,
 // newline-delimited JSON, a bounded queue, a per-request timeout.
+//
+// Lighting canvas (docs/backlog/OPENRGB_CANVAS.md slice C3): the zone
+// placements on the wallpaper frame, read with `led.canvas.get` and written
+// as a whole with a debounced `led.canvas.set`. Edits are local and
+// optimistic until the daemon answers; the daemon's effective canvas then
+// replaces them. Placements of devices that are not listed right now (an
+// unplugged device) are kept and sent back unchanged. Edits are refused until
+// the canvas has been loaded once, so a write can never replace a canvas the
+// manager has not seen. `led.identify` flashes one zone (or one part of it).
+//
+// Parts: a placement covers a labelled LED sub-range of its zone
+// (`label`, `first`, `count`; count 0 = from first to the end of the zone,
+// first 0 + count 0 = the whole zone). A placement is identified by
+// (device, zone, first); parts of one zone never overlap. The three fields
+// are left off the wire for a whole-zone placement without a label, so a
+// daemon from before parts keeps accepting such canvases.
 class LedSyncClient final : public QObject {
     Q_OBJECT
     // "loading" (no answer yet), "ready", "unsupported" (older daemon without
@@ -48,8 +67,16 @@ class LedSyncClient final : public QObject {
     // worker does not report it (older worker).
     Q_PROPERTY(int drivenCount READ drivenCount NOTIFY statusChanged)
     Q_PROPERTY(bool devicesTruncated READ devicesTruncated NOTIFY statusChanged)
-    // [{id, name, vendor, leds, controlled}], at most what the daemon lists.
-    Q_PROPERTY(QVariantList devices READ devices NOTIFY statusChanged)
+    // [{id, name, vendor, leds, controlled, zones}], at most what the daemon
+    // lists. zones: [{index, name, hasName, kind ("single"|"linear"|"matrix"|
+    // "unknown"), leds, ledsMin, ledsMax, matrixHeight, matrixWidth}]; name
+    // falls back to "Zone N" (hasName false) for an older daemon.
+    // Notified only when the list really changed, so a view built on it
+    // (Lighting page device list) is not reset by every poll.
+    Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
+    // Bumped on every devicesChanged: a cheap binding dependency for
+    // per-item helpers (isPlacementStale) without copying the list.
+    Q_PROPERTY(int devicesRevision READ devicesRevision NOTIFY devicesChanged)
 
     // Effective settings (daemon answer, overlaid by not-yet-acknowledged
     // local edits).
@@ -73,11 +100,52 @@ class LedSyncClient final : public QObject {
     // limit (or our own matching cooldown) is running.
     Q_PROPERTY(bool canReprobe READ canReprobe NOTIFY reprobeChanged)
 
+    // Lighting canvas. canvasState: "idle" (not asked yet), "loading",
+    // "ready", "unsupported" (daemon without led.canvas.*), "failed" (no
+    // usable answer; loadCanvas() asks again).
+    Q_PROPERTY(QString canvasState READ canvasState NOTIFY canvasStateChanged)
+    // [{device, zone, zoneName, label, first, count, x, y, w, h, rotation,
+    // reverse, layout}], normalised 0..1, origin top-left; local edits
+    // included. first/count are zero-based LED indexes within the zone.
+    Q_PROPERTY(QVariantList placements READ placements NOTIFY canvasChanged)
+    // "device/zone/first" of every placement, in canvas order; notified only when
+    // the set or order of placements changes (not on a geometry edit), so
+    // a Repeater keyed on it keeps its delegates (and a drag in progress)
+    // across canvas refreshes.
+    Q_PROPERTY(QStringList placementKeys READ placementKeys NOTIFY placementKeysChanged)
+    // Bumped on every canvasChanged (cheap binding dependency).
+    Q_PROPERTY(int canvasRevision READ canvasRevision NOTIFY canvasChanged)
+    // The worker's own view of the canvas (`worker_status.canvas`): how many
+    // placements match no live zone (-1 = not reported), and the last
+    // canvas file load failure ("" = none).
+    Q_PROPERTY(int canvasStale READ canvasStale NOTIFY statusChanged)
+    Q_PROPERTY(QString canvasLoadError READ canvasLoadError NOTIFY statusChanged)
+    // A canvas edit is waiting for its debounce or the daemon's answer.
+    Q_PROPERTY(bool canvasBusy READ canvasBusy NOTIFY canvasBusyChanged)
+    // Last canvas / identify failure; cleared by the next accepted write.
+    Q_PROPERTY(QString canvasError READ canvasError NOTIFY canvasErrorChanged)
+    Q_PROPERTY(int maxPlacements READ maxPlacements CONSTANT)
+
 public:
     static constexpr int DebounceMilliseconds = 300;
     static constexpr int RequestTimeoutMilliseconds = 5000;
     static constexpr int ReprobeCooldownMilliseconds = 2000;
     static constexpr int MaxReprobeCooldownMilliseconds = 10000;
+    static constexpr int MaxPlacements = 256;
+    static constexpr double MinPlacementSize = 0.01;
+    // Protocol MAX_ZONE_INDEX: zone indexes 0..=63.
+    static constexpr int MaxZoneIndex = 63;
+    // Text fields are cut to this many Unicode code points, like the
+    // worker's `cut` (zone names are compared after it).
+    static constexpr int MaxTextLength = 80;
+    // Geometry closer than this counts as unchanged (the daemon answers
+    // f32 values; ours are doubles rounded to 4 decimals).
+    static constexpr double GeometryTolerance = 5e-5;
+    // Upper bound for flushPending() at quit.
+    static constexpr int QuitFlushMilliseconds = 1500;
+    // Part bounds of the daemon contract.
+    static constexpr int MaxPartFirst = 8191;
+    static constexpr int MaxPartCount = 8192;
 
     explicit LedSyncClient(QString socketPath, QObject *parent = nullptr);
 
@@ -98,12 +166,22 @@ public:
     int drivenCount() const { return m_drivenCount; }
     bool devicesTruncated() const { return m_devicesTruncated; }
     QVariantList devices() const { return m_devices; }
+    int devicesRevision() const { return m_devicesRevision; }
     bool enabled() const;
     QString mode() const;
     int brightness() const;
     int rateHz() const;
     QStringList disabledDevices() const;
     bool canReprobe() const { return !m_reprobeInFlight && !m_reprobeCooldown.isActive(); }
+    QString canvasState() const { return m_canvasState; }
+    QVariantList placements() const;
+    QStringList placementKeys() const { return m_placementKeys; }
+    int canvasRevision() const { return m_canvasRevision; }
+    int canvasStale() const { return m_canvasStale; }
+    QString canvasLoadError() const { return m_canvasLoadError; }
+    bool canvasBusy() const { return m_canvasBusy; }
+    QString canvasError() const { return m_canvasError; }
+    int maxPlacements() const { return MaxPlacements; }
 
     // Polls led.status; a no-op while a status request is already pending.
     Q_INVOKABLE void refresh();
@@ -114,20 +192,95 @@ public:
     Q_INVOKABLE void setRateHz(int hz);
     Q_INVOKABLE void setDeviceEnabled(const QString &id, bool enabled);
     Q_INVOKABLE bool isDeviceEnabled(const QString &id) const;
-    // Sends any debounced edit now (tests; the page also calls it on hide).
+    // Sends any debounced edit (settings and canvas) now (tests; the pages
+    // also call it on hide).
     Q_INVOKABLE void flush();
+    // flush(), then waits (nested event loop) until every settings and
+    // canvas write was answered or failed, at most timeoutMilliseconds.
+    // Returns false when writes were still pending at the deadline. For
+    // quit: edits inside the debounce window are not lost.
+    bool flushPending(int timeoutMilliseconds = QuitFlushMilliseconds);
+    // `text` cut to `max` Unicode code points (never splits a surrogate
+    // pair), matching the worker's `cut` (chars().take(80)).
+    static QString cutCodePoints(const QString &text, int max = MaxTextLength);
+
+    // Lighting canvas.
+    Q_INVOKABLE void loadCanvas();
+    // Sets the geometry of the part (device, zone, first), keeping its
+    // label and count; a part not placed yet is added with count 0 ("to
+    // the end of the zone") and no label, refused (canvasError) when it
+    // would overlap another part of the zone. The rect is clamped inside
+    // the frame (w, h >= 0.01), rotation snaps to 0/90/180/270 and an
+    // unknown layout becomes "auto". Ignored until the canvas is loaded.
+    Q_INVOKABLE void setPlacement(const QString &device, int zone, int first, double x, double y,
+                                  double w, double h, int rotation, bool reverse,
+                                  const QString &layout);
+    Q_INVOKABLE void removePlacement(const QString &device, int zone, int first);
+    Q_INVOKABLE void resetCanvas();
+    // The placement of (device, zone, first), or an empty map.
+    Q_INVOKABLE QVariantMap placement(const QString &device, int zone, int first) const;
+    Q_INVOKABLE bool isPlaced(const QString &device, int zone, int first) const;
+    // Every placement of (device, zone), sorted by first.
+    Q_INVOKABLE QVariantList zoneParts(const QString &device, int zone) const;
+    // The zone has a placement other than one whole-zone placement.
+    Q_INVOKABLE bool isZoneSplit(const QString &device, int zone) const;
+    // Sets the label of one part (cut to 80 code points, trimmed); "" for
+    // none. Also the "Rename" of a whole-zone placement (first 0).
+    Q_INVOKABLE void setPartLabel(const QString &device, int zone, int first, const QString &label);
+    // "" when `parts` ([{label, first, count}]) is a valid set of parts for
+    // the zone, otherwise a readable reason: overlapping or duplicate
+    // starts, out of the protocol bounds, beyond the listed zone's LED
+    // count, or more than maxPlacements placements in total.
+    Q_INVOKABLE QString validateParts(const QString &device, int zone, const QVariantList &parts) const;
+    // Replaces every part of the zone by `parts`. A part whose first is
+    // unchanged keeps its geometry, rotation, reverse and layout; a new part
+    // gets a default rectangle that is not exactly on top of another one.
+    // Returns "" on success or validateParts' reason (nothing changes).
+    Q_INVOKABLE QString splitZone(const QString &device, int zone, const QVariantList &parts);
+    // Back to one whole-zone placement (no label) with the geometry of the
+    // zone's lowest part. No-op for an unplaced or already whole zone.
+    Q_INVOKABLE void mergeZone(const QString &device, int zone);
+    // The LEDs the part drives (the worker's n): count, or zone leds -
+    // first for count 0, clamped to the zone; 0 when first is beyond the
+    // zone; -1 when the zone is not listed.
+    Q_INVOKABLE int partLedCount(const QString &device, int zone, int first) const;
+    // The part reaches past the end of the listed zone (the worker clamps
+    // it): a mild hint, not stale.
+    Q_INVOKABLE bool isPartClamped(const QString &device, int zone, int first) const;
+    // The placement's stored zone_name no longer matches the listed zone at
+    // that index (renamed / reordered), the index is beyond the device's
+    // (complete) zone list, or the part starts beyond the zone's current
+    // LED count: the worker ignores it (counted in canvas.stale). False for
+    // unlisted devices; the name check is skipped for an empty zone_name
+    // or a listed zone without a name.
+    Q_INVOKABLE bool isPlacementStale(const QString &device, int zone, int first) const;
+    // Rewrites the zone_name of every part of the zone to the listed
+    // zone's current name.
+    Q_INVOKABLE void relinkPlacement(const QString &device, int zone);
+    // Flashes the zone, or only LEDs [first, first + count) of it (count 0
+    // = to the end) when first > 0 or count > 0.
+    Q_INVOKABLE void identify(const QString &device, int zone, int first = 0, int count = 0);
+    Q_INVOKABLE void flushCanvas();
 
 signals:
     void supportChanged();
     void busyChanged();
     void errorMessageChanged();
     void statusChanged();
+    void devicesChanged();
+    void placementKeysChanged();
     void settingsChanged();
     void reprobeChanged();
     void audioHintChanged();
+    void canvasStateChanged();
+    void canvasChanged();
+    void canvasBusyChanged();
+    void canvasErrorChanged();
+    // led.identify was accepted ({"sent": true}).
+    void identifySent(const QString &device, int zone);
 
 private:
-    enum class Kind { Status, Reprobe, Set };
+    enum class Kind { Status, Reprobe, Set, CanvasGet, CanvasSet, Identify };
     struct Pending {
         Kind kind = Kind::Status;
         QJsonObject params;
@@ -149,6 +302,20 @@ private:
     void handleFailure(Kind kind, const QString &error, const QString &detail);
     void editPatch(const QString &key, const QJsonValue &value);
     bool hasQueued(Kind kind) const;
+    static bool isCanvasKind(Kind kind);
+    void handleCanvasFailure(Kind kind, const QString &error, const QString &detail);
+    void applyCanvasAnswer(Kind kind, const QJsonObject &result, const QJsonObject &params);
+    void settleCanvas();
+    void canvasEdited();
+    bool writesPending() const;
+    void editCanvas(QJsonArray placements);
+    int placementIndex(const QString &device, int zone, int first) const;
+    QString zoneNameFor(const QString &device, int zone) const;
+    // The listed zone's LED count, or -1 (device or zone not listed).
+    int zoneLeds(const QString &device, int zone) const;
+    void setCanvasState(const QString &state);
+    void setCanvasBusy(bool busy);
+    void setCanvasError(const QString &error);
 
     QString m_socketPath;
     QLocalSocket m_socket;
@@ -182,6 +349,12 @@ private:
     int m_drivenCount = -1;
     bool m_devicesTruncated = false;
     QVariantList m_devices;
+    // Per device id: the zone list was cut (zones_truncated or the
+    // manager's own MaxZonesPerDevice), so a high index cannot be judged.
+    QSet<QString> m_zonesIncomplete;
+    int m_devicesRevision = 0;
+    int m_canvasStale = -1;
+    QString m_canvasLoadError;
 
     // Daemon-confirmed settings.
     QJsonObject m_settings;
@@ -189,4 +362,16 @@ private:
     // both overlay m_settings so the controls stay where the user put them.
     QJsonObject m_patch;
     QJsonObject m_sentPatch;
+
+    // Lighting canvas: the daemon's effective placements and the local view
+    // (confirmed + edits not yet answered).
+    QString m_canvasState = QStringLiteral("idle");
+    QJsonArray m_canvasConfirmed;
+    QJsonArray m_canvasLocal;
+    QStringList m_placementKeys;
+    int m_canvasRevision = 0;
+    bool m_canvasDirty = false;
+    bool m_canvasBusy = false;
+    QString m_canvasError;
+    QTimer m_canvasDebounce;
 };

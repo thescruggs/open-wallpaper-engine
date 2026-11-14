@@ -38,6 +38,7 @@ dependencies, `#![forbid(unsafe_code)]`.
 | 0 | REQUEST_CONTROLLER_COUNT | req/reply | enumeration (`u32` count; extra bytes ignored) |
 | 1 | REQUEST_CONTROLLER_DATA | req/reply | name, vendor, description, version, serial, location, type, modes + active mode, zones (type, LED counts, matrix map, segments v4+, flags v5+), LEDs, colours, controller flags v5+ |
 | 100 | DEVICE_LIST_UPDATED | server push | marks ids stale |
+| 1000 | RESIZEZONE | client only | LED count of a resizable zone: `i32` zone index, `i32` new size (LED count tool only; the LED worker never sends it) |
 | 1100 | SETCUSTOMMODE | client only | switch to per-LED mode (server picks direct/custom) |
 | 1050 | UPDATELEDS | client only | whole-device colours |
 | 1051 | UPDATEZONELEDS | client only | one zone's colours |
@@ -140,9 +141,65 @@ No path panics on server input (mutation and truncation tests).
   `negotiated_protocol`, controller inventory; with `--set-color`, paints
   every device, holds (≤10 s), restores the previous modes, reports each.
   Exit 0 ok, 3 server absent, 1 error, 2 usage.
-- `cargo run -p kwe-openrgb --features stub --example stub_server -- [--port N]`
-  — prints `{"port":N}`, runs until stdin EOF, then prints the received
-  packet ids, client names, and final active modes (for smoke scripts).
+- `cargo run -p kwe-openrgb --features stub --example stub_server -- [--port N]
+  [--resizable MAX]` — prints `{"port":N}`, runs until stdin EOF, then
+  prints the received packet ids, client names, and final active modes (for
+  smoke scripts). `--resizable MAX` makes the strip's first zone resizable.
+
+## LED count tool (2026-11-14)
+
+An addressable header cannot report how many LEDs are plugged in, so the
+count is found by asking a person. For advanced users; nothing in the
+daemon, worker or manager uses it.
+
+- `Client::resize_zone(id, zone, leds)` — validates `leds_min..=leds_max`
+  and the per-controller LED cap, sends `RESIZEZONE`, re-reads the
+  controller, and fails with `Error::ResizeNotApplied` when the server
+  still reports another size. Returns the controller id (re-found by key +
+  occurrence when the server re-lists its devices).
+- `kwe_openrgb::count::count_zone` — grows the zone to its maximum (or
+  `Options::limit`), lights a short white window (default 3 LEDs at level
+  64) and narrows by binary search on "is any LED lit?". The first window
+  starts at LED 0, so an empty channel costs one answer. A non-zero count
+  is confirmed with a red first / green last LED. Afterwards — also on
+  error or abort — the pattern is blanked and the zone gets its old size
+  back, or the confirmed count with `Options::apply`.
+- `scripts/led-count.sh [--list] [--device N] [--zone N] [--apply]
+  [--limit N] [--level N] [--window N] [--port N] [--json]` builds and runs
+  `examples/count_leds.rs` with `--name airgoo` (only the Airgoo hub is
+  counted for now; the tool itself takes any `--name TEXT`). Before the
+  first question every LED on every OpenRGB device is switched off — each
+  device is taken over and painted black, and on the devices under test
+  each resizable zone is briefly grown to its maximum, painted black and
+  shrunk back, so LEDs beyond the current size go dark too. All devices
+  get their previous mode back at the end. It switches the running daemon's `led.enabled`
+  off for the run and back on afterwards, restores each device's previous
+  mode, and handles `q` / Ctrl-C by restoring first. `--list` is
+  read-only. Exit 0 done, 1 error, 2 usage, 3 server absent, 130 stopped.
+- `count_leds --name TEXT --set ZONE=LEDS [--set ...]` (the tool itself, not
+  the script) sets zone sizes on one device without counting or changing
+  any lighting. OpenRGB 1.1 writes sizes set over the SDK to its
+  `Configuration.json` (seen 2026-11-14), so they survive a restart.
+  OpenRGB sends no device-list update for a resize made by another client:
+  a running KWE LED worker keeps its old LED counts until LED sync is
+  switched off and on (`led.reprobe` does not re-enumerate while connected).
+- `scripts/led-check.sh [--name TEXT] [--device N] [--level N] [--port N]`
+  opens a window (`scripts/led_check_gui.py`, PySide6 or PyQt6) with one
+  row per zone of one device (default: name contains "airgoo"): a tick box
+  that lights the zone (white, first LED red, last LED green) and −10 / −
+  / + / +10 around its LED count, plus "one channel at a time", all on /
+  off, brightness and "revert counts". The window drives
+  `examples/led_bench.rs` over stdin/stdout JSON lines; that back end holds
+  the device in per-LED mode, sends whole-device frames, darkens LEDs past
+  the new end before a shrink, and on exit switches the strips off and
+  restores the previous mode (sizes stay as set). KWE's LED sync is off
+  while the window is open, as with `led-count.sh`.
+- Evidence: unit tests against the stub (every count from 0 to the
+  maximum, apply / unconfirmed / abort, fixed zones, limit) and a
+  read-only `--list` against OpenRGB 1.1 (negotiated protocol 5,
+  2026-11-14). The interactive count has not been confirmed on real LEDs
+  (a first run with per-zone updates lit nothing; whole-device updates
+  since).
 
 ## Changes in review fixes C1 (2026-11-06)
 

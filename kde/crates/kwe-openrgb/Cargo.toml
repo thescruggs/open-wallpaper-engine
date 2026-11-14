@@ -16,6 +16,8 @@ stub = []
 thiserror.workspace = true
 
 [dev-dependencies]
+# Examples only (`count_leds` handles Ctrl-C through libc::signal).
+libc.workspace = true
 serde_json.workspace = true
 
 [[example]]

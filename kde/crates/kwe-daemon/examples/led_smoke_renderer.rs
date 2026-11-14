@@ -4,7 +4,10 @@
 //! the smoke can assert the colour the LED worker drives. `kwe-test-renderer`
 //! only draws its animated test pattern. An ODD `--fps` selects a fast
 //! colour cycle instead (the LED worker skips unchanged colours, so the
-//! smoke's rate-bound case needs a changing picture). Accepts the supervisor's renderer
+//! smoke's rate-bound case needs a changing picture). `--fps 24` selects a
+//! static two-colour split instead: left half RGB(255,0,0), right half
+//! RGB(0,0,255) (the lighting-canvas case: placed zones follow their rect,
+//! unplaced ones see the whole frame). Accepts the supervisor's renderer
 //! argv (`--output/--width/--height/--fps`, everything else ignored); stdin
 //! is never read (the supervisor's writes are nonblocking); SIGTERM's
 //! default action ends it. Never shipped; test builds only.
@@ -15,6 +18,11 @@ use kwe_frame_protocol::{FrameSpec, SharedFrameWriter};
 
 /// BGRA of RGB(0, 160, 255).
 const PIXEL: [u8; 4] = [255, 160, 0, 255];
+/// `--fps` that selects the two-colour split.
+const SPLIT_FPS: u32 = 24;
+/// BGRA of RGB(255, 0, 0) (left half) and RGB(0, 0, 255) (right half).
+const SPLIT_LEFT: [u8; 4] = [0, 0, 255, 255];
+const SPLIT_RIGHT: [u8; 4] = [255, 0, 0, 255];
 
 fn main() {
     let mut output: Option<PathBuf> = None;
@@ -35,9 +43,17 @@ fn main() {
     let mut writer = SharedFrameWriter::create(&output, spec).expect("frame mapping");
     let stride = spec.stride as usize;
     let mut pixels = vec![0_u8; stride * height as usize];
+    let split = fps == SPLIT_FPS;
     for row in pixels.chunks_mut(stride) {
-        for px in row.chunks_mut(4).take(width as usize) {
-            px.copy_from_slice(&PIXEL);
+        for (x, px) in row.chunks_mut(4).take(width as usize).enumerate() {
+            let pixel = if !split {
+                &PIXEL
+            } else if (x as u32) < width / 2 {
+                &SPLIT_LEFT
+            } else {
+                &SPLIT_RIGHT
+            };
+            px.copy_from_slice(pixel);
         }
     }
     let animated = fps % 2 == 1;

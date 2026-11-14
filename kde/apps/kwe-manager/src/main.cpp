@@ -79,7 +79,7 @@ int main(int argc, char *argv[]) {
     parser.addOption(daemonActivationOption);
     QCommandLineOption startPageOption(
         QStringLiteral("start-page"),
-        QStringLiteral("Page shown first: installed, workshop, settings, or led (Settings scrolled to LED sync; development and screenshots)"),
+        QStringLiteral("Page shown first: installed, workshop, settings, led (Settings scrolled to LED sync) or lighting (Lighting canvas; development and screenshots)"),
         QStringLiteral("page"));
     parser.addOption(startPageOption);
     parser.process(application);
@@ -130,7 +130,8 @@ int main(int argc, char *argv[]) {
     // backed by the daemon record so playlists and applies honour them too.
     RendererDefaults rendererDefaults(&settingsClient);
     // OpenRGB L4: LED sync state (led.status, polled only while the Settings
-    // page is visible), "Check again" (led.reprobe) and the led settings.
+    // or Lighting page is visible), "Check again" (led.reprobe), the led
+    // settings and the Lighting canvas (led.canvas.get/set, led.identify).
     LedSyncClient ledSync(socketPath);
     // F4: "Report rendering issue" — a local diagnostic bundle the
     // maintainer records by hand, written under ~/.local/share/kwe/reports/.
@@ -171,6 +172,16 @@ int main(int argc, char *argv[]) {
     // Once the activated daemon socket appears, refresh the catalog right
     // away instead of waiting for the client's exponential retry backoff.
     QObject::connect(&daemonActivator, &DaemonActivator::activated, &client, &CatalogClient::refresh);
+    // The Lighting tab's visibility follows ledSync.enabled, learnt from one
+    // led.status at startup. If the daemon was not reachable then, ask
+    // again once it is (socket appeared, or the catalog reconnected) —
+    // event-driven, no extra poll.
+    QObject::connect(&daemonActivator, &DaemonActivator::activated, &ledSync, &LedSyncClient::refresh);
+    QObject::connect(&client, &CatalogClient::stateChanged, &ledSync, [&client, &ledSync] {
+        if (client.state() == CatalogClient::Ready
+            && ledSync.support() == QStringLiteral("unreachable"))
+            ledSync.refresh();
+    });
     engine.rootContext()->setContextProperty(QStringLiteral("daemonActivator"), &daemonActivator);
     engine.rootContext()->setContextProperty(QStringLiteral("catalogClient"), &client);
     engine.rootContext()->setContextProperty(QStringLiteral("wallpaperModel"), &filtered);
@@ -222,5 +233,11 @@ int main(int argc, char *argv[]) {
             }
         });
     }
-    return application.exec();
+    const int exitCode = application.exec();
+    // LED settings / Lighting canvas edits still inside their debounce or
+    // queued behind another request: send them before the client goes
+    // away. Bounded (QuitFlushMilliseconds) so quitting never hangs on an
+    // unresponsive daemon.
+    ledSync.flushPending();
+    return exitCode;
 }

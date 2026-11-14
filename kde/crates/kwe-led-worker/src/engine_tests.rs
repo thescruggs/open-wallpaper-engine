@@ -932,3 +932,517 @@ fn restore_pass_is_a_quiet_no_op_without_a_file_or_a_server_and_obeys_trust() {
     }
     fs::remove_dir_all(dir).ok();
 }
+
+// ---------------------------------------------------------------------------
+// Canvas C2: placements and identify.
+// ---------------------------------------------------------------------------
+
+use kwe_led_protocol::{Canvas, Layout, PartRange, Placement, encode_canvas_file};
+
+/// Left half red, right half blue.
+fn split_frame(path: &std::path::Path) -> SharedFrameWriter {
+    let (w, h) = (32, 18);
+    let mut writer = SharedFrameWriter::create(path, FrameSpec::new(w, h).unwrap()).unwrap();
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for _ in 0..h {
+        for x in 0..w {
+            let [r, g, b] = if x < w / 2 { [255, 0, 0] } else { [0, 0, 255] };
+            px.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    writer.publish(&px).unwrap();
+    writer
+}
+
+fn stub_id(stub: &StubServer, index: usize) -> String {
+    let c = &stub.controllers()[index];
+    device_id(&c.name, &c.vendor, &c.serial, &c.location)
+}
+
+fn placement(device: &str, zone: u32, name: &str, x: f32, w: f32) -> Placement {
+    Placement {
+        device: device.into(),
+        zone,
+        zone_name: name.into(),
+        label: String::new(),
+        first: 0,
+        count: 0,
+        x,
+        y: 0.0,
+        w,
+        h: 1.0,
+        rotation: 0,
+        reverse: false,
+        layout: Layout::Auto,
+    }
+}
+
+fn write_canvas(path: &std::path::Path, placements: Vec<Placement>) {
+    let bytes = encode_canvas_file(&Canvas {
+        version: 1,
+        placements,
+    })
+    .unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+fn near(c: Rgb, want: Rgb, tol: u8) -> bool {
+    c.r.abs_diff(want.r) <= tol && c.g.abs_diff(want.g) <= tol && c.b.abs_diff(want.b) <= tol
+}
+
+const RED: Rgb = Rgb::new(255, 0, 0);
+const BLUE: Rgb = Rgb::new(0, 0, 255);
+const WHITE: Rgb = Rgb::new(255, 255, 255);
+
+/// A placed zone samples only its rect; a stale placement (renamed zone)
+/// and unplaced zones keep the whole-frame mapping; an empty `zone_name`
+/// matches by device + index; status `canvas` counts truthfully.
+#[test]
+fn placed_zones_follow_their_rect_and_stale_ones_fall_back() {
+    let dir = temp_dir("canvas-rect");
+    let frame = dir.join("f.bin");
+    let _w = split_frame(&frame);
+    let canvas = dir.join("c.json");
+    let mut r = Rig::new(Mode::Ambient, Some(frame));
+    let (kb, strip) = (stub_id(&r.stub, 0), stub_id(&r.stub, 1));
+    write_canvas(
+        &canvas,
+        vec![
+            // Keyboard "Keys" on the right half: every key blue.
+            placement(&kb, 0, "Keys", 0.5, 0.5),
+            // Strip zone 0 under a stale name: whole frame (red → blue).
+            placement(&strip, 0, "Old name", 0.0, 0.5),
+            // Strip zone 1 "Strip B" by wildcard name, left half: red.
+            placement(&strip, 1, "", 0.0, 0.5),
+            // A device that is not listed: stale.
+            placement("0000000000000000", 0, "x", 0.0, 1.0),
+        ],
+    );
+    r.e.set_canvas(r.now, Some(canvas.clone()));
+    let st = r.e.status(r.now, 1);
+    assert_eq!(
+        (st.canvas.loaded, st.canvas.placements, st.canvas.stale),
+        (true, 4, 0),
+        "not connected yet: stale not evaluated"
+    );
+    r.run_until(3.0, |_, _, _| {});
+    assert!(r.wait_modes(&[0, 0]));
+    thread::sleep(Duration::from_millis(100));
+    let st = r.e.status(r.now, 2);
+    assert_eq!(
+        (st.canvas.loaded, st.canvas.placements, st.canvas.stale),
+        (true, 4, 2)
+    );
+    assert_eq!(st.canvas.error, None);
+    let c = r.stub.controllers();
+    assert!(
+        c[0].colors.iter().all(|k| near(*k, BLUE, 8)),
+        "{:?}",
+        c[0].colors
+    );
+    // Strip A (4 LEDs, whole frame): left two red, right two blue.
+    let a = &c[1].colors[..4];
+    assert!(near(a[0], RED, 8) && near(a[1], RED, 8), "{a:?}");
+    assert!(near(a[2], BLUE, 8) && near(a[3], BLUE, 8), "{a:?}");
+    // Strip B (3 LEDs) placed on the left half: all red.
+    assert!(
+        c[1].colors[4..].iter().all(|k| near(*k, RED, 8)),
+        "{:?}",
+        c[1].colors
+    );
+    fs::remove_dir_all(dir).ok();
+}
+
+/// An empty canvas, and a cleared one, produce byte-identical output to
+/// no canvas at all, tick for tick.
+#[test]
+fn empty_or_cleared_canvas_is_byte_identical_to_none() {
+    let dir = temp_dir("canvas-empty");
+    let frame = dir.join("f.bin");
+    let _w = split_frame(&frame);
+    let empty = dir.join("empty.json");
+    write_canvas(&empty, Vec::new());
+    let run = |canvas: Option<&std::path::Path>, clear: bool| {
+        let mut r = Rig::new(Mode::Ambient, Some(frame.clone()));
+        if let Some(p) = canvas {
+            r.e.set_canvas(r.now, Some(p.to_path_buf()));
+            if clear {
+                r.e.set_canvas(r.now, None);
+            }
+        }
+        let mut seen = Vec::new();
+        for k in 1..=40 {
+            r.run_until(k as f32 * 0.1, |_, _, _| {});
+            // Every colour array sent, by slot (sorted: HashMap order).
+            let sent: std::collections::BTreeMap<_, _> =
+                r.e.last_sent
+                    .iter()
+                    .map(|(slot, (_, v))| (slot.clone(), v.clone()))
+                    .collect();
+            seen.push(sent);
+        }
+        let st = r.e.status(r.now, 1).canvas;
+        (seen, st)
+    };
+    let (none, st_none) = run(None, false);
+    let (with_empty, st_empty) = run(Some(&empty), false);
+    let (cleared, st_cleared) = run(Some(&empty), true);
+    assert_eq!(none, with_empty);
+    assert_eq!(none, cleared);
+    assert!(!st_none.loaded && st_empty.loaded && !st_cleared.loaded);
+    assert_eq!((st_empty.placements, st_empty.stale), (0, 0));
+    fs::remove_dir_all(dir).ok();
+}
+
+/// A bad file keeps the previous canvas and reports the error; a good
+/// reload clears the error; `None` returns to the whole-frame behaviour.
+#[test]
+fn bad_canvas_file_keeps_the_previous_one() {
+    let dir = temp_dir("canvas-bad");
+    let frame = dir.join("f.bin");
+    let _w = split_frame(&frame);
+    let canvas = dir.join("c.json");
+    let mut r = Rig::new(Mode::Ambient, Some(frame));
+    let kb = stub_id(&r.stub, 0);
+    write_canvas(&canvas, vec![placement(&kb, 0, "Keys", 0.0, 0.5)]);
+    r.e.set_canvas(r.now, Some(canvas.clone()));
+    r.run_until(3.0, |_, _, _| {});
+    assert!(r.wait_modes(&[0, 0]));
+    let all_red = |r: &Rig| {
+        r.stub.controllers()[0]
+            .colors
+            .iter()
+            .all(|k| near(*k, RED, 8))
+    };
+    thread::sleep(Duration::from_millis(100));
+    assert!(all_red(&r));
+    // Garbage on disk, then a missing file: kept, error reported.
+    fs::write(&canvas, b"{not json").unwrap();
+    r.e.set_canvas(r.now, Some(canvas.clone()));
+    let st = r.e.status(r.now, 1).canvas;
+    assert!(st.loaded && st.placements == 1, "{st:?}");
+    assert!(
+        st.error.as_deref().unwrap().starts_with("canvas JSON"),
+        "{st:?}"
+    );
+    r.e.set_canvas(r.now, Some(dir.join("missing.json")));
+    let st = r.e.status(r.now, 2).canvas;
+    assert_eq!(st.error.as_deref(), Some("canvas file: not found"));
+    r.run_until(4.0, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    assert!(all_red(&r), "previous canvas still in use");
+    // Cleared: back to whole frame (left keys red, right keys blue).
+    r.e.set_canvas(r.now, None);
+    assert_eq!(r.e.status(r.now, 3).canvas, CanvasStatus::default());
+    r.run_until(6.0, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    let k = r.stub.controllers()[0].colors.clone();
+    assert!(near(k[0], RED, 8) && near(k[5], BLUE, 8), "{k:?}");
+    fs::remove_dir_all(dir).ok();
+}
+
+/// While driving: the identified zone is white at the current brightness,
+/// every other driven LED at 10 %; then normal output resumes. A second
+/// identify replaces the first.
+#[test]
+fn identify_while_driving_lights_only_the_zone_then_resumes() {
+    let dir = temp_dir("identify-drive");
+    let frame = dir.join("f.bin");
+    let _w = solid_frame(&frame, [255, 0, 0]);
+    let mut r = Rig::new(Mode::Ambient, Some(frame));
+    r.e.apply_config(ConfigPatch {
+        brightness: Some(50),
+        ..ConfigPatch::default()
+    });
+    r.run_until(3.0, |_, _, _| {});
+    assert!(r.wait_modes(&[0, 0]));
+    let strip = stub_id(&r.stub, 1);
+    assert!(r.e.identify(r.now, &strip, 1, PartRange::WHOLE, 1000));
+    r.run_until(3.5, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    let half_white = Rgb::new(128, 128, 128);
+    let c = r.stub.controllers();
+    assert!(
+        c[1].colors[4..].iter().all(|k| *k == half_white),
+        "{:?}",
+        c[1].colors
+    );
+    // Others: red at 50 % brightness × 10 %.
+    let dim = Rgb::new(13, 0, 0);
+    assert!(
+        c[1].colors[..4].iter().all(|k| near(*k, dim, 1)),
+        "{:?}",
+        c[1].colors
+    );
+    assert!(
+        c[0].colors.iter().all(|k| near(*k, dim, 1)),
+        "{:?}",
+        c[0].colors
+    );
+    assert_eq!(r.e.status(r.now, 1).driven_count, 2);
+    // Replaced: zone 0 of the strip now.
+    assert!(r.e.identify(r.now, &strip, 0, PartRange::WHOLE, 500));
+    r.run_until(3.8, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    let c = r.stub.controllers();
+    assert!(
+        c[1].colors[..4].iter().all(|k| *k == half_white),
+        "{:?}",
+        c[1].colors
+    );
+    assert!(c[1].colors[4..].iter().all(|k| near(*k, dim, 1)));
+    // Over: normal red at 50 % everywhere, never released meanwhile.
+    r.run_until(4.5, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    let half_red = Rgb::new(128, 0, 0);
+    for c in r.stub.controllers() {
+        assert!(
+            c.colors.iter().all(|k| near(*k, half_red, 2)),
+            "{:?}",
+            c.colors
+        );
+    }
+    assert_eq!(r.count(1, packet_id::UPDATE_MODE), 0);
+    fs::remove_dir_all(dir).ok();
+}
+
+/// Without a source the worker holds no device; an identify takes only
+/// the target device for its duration and gives it back exactly as the
+/// waiting state does (its own mode restored); the other device is never
+/// touched. Ignored: unknown zone/device, disabled device, mode off, not
+/// connected.
+#[test]
+fn identify_without_a_source_takes_only_the_target_and_gives_it_back() {
+    let mut r = Rig::new(Mode::Spectrum, None);
+    let strip = stub_id(&r.stub, 1);
+    assert!(
+        !r.e.identify(r.now, &strip, 0, PartRange::WHOLE, 1000),
+        "not connected"
+    );
+    r.run_until(1.0, |_, _, _| {});
+    assert_eq!(
+        r.e.status(r.now, 1).reason.as_deref(),
+        Some(WAITING_FOR_SOURCE)
+    );
+    assert!(
+        !r.e.identify(r.now, &strip, 2, PartRange::WHOLE, 1000),
+        "unknown zone"
+    );
+    assert!(
+        !r.e.identify(r.now, "0123456789abcdef", 0, PartRange::WHOLE, 1000),
+        "unknown device"
+    );
+    assert!(r.e.identify(r.now, &strip, 1, PartRange::WHOLE, 1000));
+    r.run_until(1.5, |_, _, _| {});
+    assert!(r.wait_modes(&[2, 0]), "{:?}", r.modes());
+    thread::sleep(Duration::from_millis(100));
+    let c = r.stub.controllers();
+    assert!(
+        c[1].colors[4..].iter().all(|k| *k == WHITE),
+        "{:?}",
+        c[1].colors
+    );
+    assert!(c[1].colors[..4].iter().all(|k| *k == Rgb::new(0, 0, 0)));
+    let st = r.e.status(r.now, 2);
+    assert_eq!((st.reason.clone(), st.driven_count), (None, 1));
+    assert_eq!(r.count(0, packet_id::SET_CUSTOM_MODE), 0);
+    // Over: the strip is given back to its own mode, keyboard untouched.
+    r.run_until(2.5, |_, _, _| {});
+    assert!(r.wait_modes(&[2, 2]), "{:?}", r.modes());
+    let st = r.e.status(r.now, 3);
+    assert_eq!(st.reason.as_deref(), Some(WAITING_FOR_SOURCE));
+    assert_eq!(st.driven_count, 0);
+    assert!(st.devices.iter().all(|d| !d.controlled));
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        r.stub.received().iter().all(|p| p.dev_id != 0
+            || ![packet_id::SET_CUSTOM_MODE, packet_id::UPDATE_LEDS].contains(&p.id)),
+        "keyboard touched"
+    );
+    // Disabled device and mode off: ignored; mode off ends a running one.
+    r.e.apply_config(ConfigPatch {
+        disabled_devices: Some(vec![strip.clone()]),
+        ..ConfigPatch::default()
+    });
+    assert!(!r.e.identify(r.now, &strip, 0, PartRange::WHOLE, 1000));
+    r.e.apply_config(ConfigPatch {
+        disabled_devices: Some(Vec::new()),
+        ..ConfigPatch::default()
+    });
+    assert!(r.e.identify(r.now, &strip, 0, PartRange::WHOLE, 5000));
+    r.e.apply_config(ConfigPatch {
+        mode: Some(Mode::Off),
+        ..ConfigPatch::default()
+    });
+    assert!(!r.e.identify(r.now, &strip, 0, PartRange::WHOLE, 1000));
+    let takes = r.count(1, packet_id::SET_CUSTOM_MODE);
+    r.run_until(3.5, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        r.count(1, packet_id::SET_CUSTOM_MODE),
+        takes,
+        "off: no identify"
+    );
+    assert_eq!(r.modes(), vec![2, 2]);
+}
+
+/// An identify that ends while a source is present but inside the retake
+/// interval still gives the device back (never left taken over).
+#[test]
+fn identify_ending_inside_the_retake_interval_releases() {
+    let dir = temp_dir("identify-retake");
+    let frame = dir.join("f.bin");
+    let mut r = Rig::new(Mode::Ambient, Some(frame.clone()));
+    r.run_until(1.0, |_, _, _| {});
+    let strip = stub_id(&r.stub, 1);
+    assert!(r.e.identify(r.now, &strip, 0, PartRange::WHOLE, 300));
+    r.run_until(1.2, |_, _, _| {});
+    assert!(r.wait_modes(&[2, 0]));
+    // A frame appears during the identify: present, dwell not yet met.
+    let _w = solid_frame(&frame, [0, 255, 0]);
+    r.run_until(1.45, |_, _, _| {});
+    assert!(
+        r.wait_modes(&[2, 2]),
+        "released at the end: {:?}",
+        r.modes()
+    );
+    // Then taken over normally once the retake interval allows it.
+    r.run_until(8.0, |_, _, _| {});
+    assert!(r.wait_modes(&[0, 0]), "{:?}", r.modes());
+    fs::remove_dir_all(dir).ok();
+}
+
+// ---------------------------------------------------------------------------
+// Canvas parts: placements covering a labelled LED sub-range of a zone.
+// ---------------------------------------------------------------------------
+
+fn part(
+    device: &str,
+    zone: u32,
+    name: &str,
+    (first, count): (u32, u32),
+    x: f32,
+    w: f32,
+) -> Placement {
+    Placement {
+        label: format!("part {first}"),
+        first,
+        count,
+        ..placement(device, zone, name, x, w)
+    }
+}
+
+/// Two parts of the keyboard's 6-LED "Keys" zone: LEDs 0–2 on the right
+/// (blue) half, LEDs 3–5 on the left (red) half — each applies its rect
+/// to its own LEDs only. On the strip, a part with `count` past the end
+/// is clamped (LEDs 2–3 of "Strip A", left half), LEDs 0–1 stay unplaced
+/// (whole-frame slices 0–1 of 4: red); a part starting past the end of
+/// "Strip B" is stale and that zone stays unplaced.
+#[test]
+fn parts_of_one_zone_map_their_own_leds_and_the_rest_stays_unplaced() {
+    let dir = temp_dir("canvas-parts");
+    let frame = dir.join("f.bin");
+    let _w = split_frame(&frame);
+    let canvas = dir.join("c.json");
+    let mut r = Rig::new(Mode::Ambient, Some(frame));
+    let (kb, strip) = (stub_id(&r.stub, 0), stub_id(&r.stub, 1));
+    write_canvas(
+        &canvas,
+        vec![
+            part(&kb, 0, "Keys", (0, 3), 0.5, 0.5),
+            part(&kb, 0, "Keys", (3, 0), 0.0, 0.5),
+            part(&strip, 0, "Strip A", (2, 50), 0.0, 0.5),
+            part(&strip, 1, "Strip B", (3, 1), 0.5, 0.5),
+        ],
+    );
+    r.e.set_canvas(r.now, Some(canvas.clone()));
+    r.run_until(3.0, |_, _, _| {});
+    assert!(r.wait_modes(&[0, 0]));
+    thread::sleep(Duration::from_millis(100));
+    let st = r.e.status(r.now, 2);
+    assert_eq!((st.canvas.placements, st.canvas.stale), (4, 1));
+    let c = r.stub.controllers();
+    let k = &c[0].colors;
+    assert!(k[..3].iter().all(|x| near(*x, BLUE, 8)), "{k:?}");
+    assert!(k[3..].iter().all(|x| near(*x, RED, 8)), "{k:?}");
+    let s = &c[1].colors;
+    // Strip A: LEDs 0, 1 unplaced (slices 0, 1 of 4 of the frame: red);
+    // LEDs 2, 3 placed on the left half: red too (unplaced would be blue).
+    assert!(s[..4].iter().all(|x| near(*x, RED, 8)), "{s:?}");
+    // Strip B unplaced (stale part): 3 whole-frame slices, red → blue.
+    assert!(near(s[4], RED, 8) && near(s[6], BLUE, 8), "{s:?}");
+    fs::remove_dir_all(dir).ok();
+}
+
+/// Whole-zone placements written with explicit `first: 0, count: 0` (and a
+/// label) drive the devices byte-identically to the same placements
+/// without part fields, tick for tick.
+#[test]
+fn whole_zone_parts_are_byte_identical_to_plain_placements() {
+    let dir = temp_dir("canvas-whole-part");
+    let frame = dir.join("f.bin");
+    let _w = split_frame(&frame);
+    let run = |labelled: bool| {
+        let mut r = Rig::new(Mode::Ambient, Some(frame.clone()));
+        let (kb, strip) = (stub_id(&r.stub, 0), stub_id(&r.stub, 1));
+        let mut list = vec![
+            placement(&kb, 0, "Keys", 0.5, 0.5),
+            placement(&strip, 1, "", 0.0, 0.5),
+        ];
+        list[1].layout = Layout::Ring;
+        if labelled {
+            for p in &mut list {
+                p.label = "whole".into();
+            }
+        }
+        let path = dir.join(format!("c-{labelled}.json"));
+        write_canvas(&path, list);
+        r.e.set_canvas(r.now, Some(path));
+        let mut seen = Vec::new();
+        for k in 1..=30 {
+            r.run_until(k as f32 * 0.1, |_, _, _| {});
+            let sent: std::collections::BTreeMap<_, _> =
+                r.e.last_sent
+                    .iter()
+                    .map(|(slot, (_, v))| (slot.clone(), v.clone()))
+                    .collect();
+            seen.push(sent);
+        }
+        seen
+    };
+    assert_eq!(run(false), run(true));
+    fs::remove_dir_all(dir).ok();
+}
+
+/// Identify of one part lights only that LED range; a part range past the
+/// zone's end is ignored like an unknown zone; a `count` past the end is
+/// clamped.
+#[test]
+fn identify_of_a_part_lights_only_its_range() {
+    let dir = temp_dir("identify-part");
+    let frame = dir.join("f.bin");
+    let _w = solid_frame(&frame, [255, 0, 0]);
+    let mut r = Rig::new(Mode::Ambient, Some(frame));
+    r.run_until(3.0, |_, _, _| {});
+    assert!(r.wait_modes(&[0, 0]));
+    let kb = stub_id(&r.stub, 0);
+    assert!(
+        !r.e.identify(r.now, &kb, 0, PartRange::new(6, 1), 1000),
+        "past the end"
+    );
+    assert!(r.e.identify(r.now, &kb, 0, PartRange::new(2, 3), 1000));
+    r.run_until(3.5, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    let k = r.stub.controllers()[0].colors.clone();
+    let dim = Rgb::new(26, 0, 0);
+    assert!(k[2..5].iter().all(|x| *x == WHITE), "{k:?}");
+    assert!([k[0], k[1], k[5]].iter().all(|x| near(*x, dim, 1)), "{k:?}");
+    // Clamped: LEDs 4.. of the zone.
+    assert!(r.e.identify(r.now, &kb, 0, PartRange::new(4, 99), 1000));
+    r.run_until(3.8, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    let k = r.stub.controllers()[0].colors.clone();
+    assert!(k[4..].iter().all(|x| *x == WHITE), "{k:?}");
+    assert!(k[..4].iter().all(|x| near(*x, dim, 1)), "{k:?}");
+    fs::remove_dir_all(dir).ok();
+}

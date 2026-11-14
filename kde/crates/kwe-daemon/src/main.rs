@@ -7,6 +7,7 @@ mod audio;
 mod grants;
 mod inspect;
 mod led;
+mod led_canvas;
 mod occlusion;
 mod persist;
 mod playlist_session;
@@ -1324,6 +1325,65 @@ fn process_request(
                     json!({"error": "invalid_params", "detail": "led.reprobe takes no params"})
                 }
             }
+            // Canvas C1b: the persisted lighting canvas (own file
+            // `led-canvas-v1.json`; the worker gets its path).
+            "led.canvas.get" => {
+                if request.params.is_null()
+                    || request
+                        .params
+                        .as_object()
+                        .is_some_and(|params| params.is_empty())
+                {
+                    led_call(supervisor, |handle| {
+                        handle
+                            .led_canvas_get()
+                            .and_then(|canvas| led_canvas_result(&canvas))
+                    })
+                } else {
+                    json!({"error": "invalid_params", "detail": "led.canvas.get takes no params"})
+                }
+            }
+            // Validated (bounds, duplicates, encoded size) before the
+            // supervisor sees it, so an invalid canvas changes nothing.
+            "led.canvas.set" => {
+                match serde_json::from_value::<LedCanvasSetParams>(request.params.clone()) {
+                    Ok(params) => match kwe_led_protocol::encode_canvas_file(&params.canvas) {
+                        Ok(_) => led_call(supervisor, |handle| {
+                            handle
+                                .led_canvas_set(params.canvas)
+                                .and_then(|canvas| led_canvas_result(&canvas))
+                        }),
+                        Err(error) => {
+                            json!({"error": "invalid_params", "detail": error.to_string()})
+                        }
+                    },
+                    Err(error) => {
+                        json!({"error": "invalid_params", "detail": error.to_string()})
+                    }
+                }
+            }
+            // Flash one zone. Refused (`led_unavailable` + `reason`) when
+            // no worker is running and connected to an OpenRGB server.
+            "led.identify" => {
+                match serde_json::from_value::<LedIdentifyParams>(request.params.clone()) {
+                    Ok(params) => {
+                        match kwe_led_protocol::encode_identify(
+                            &params.device,
+                            params.zone,
+                            params.range(),
+                            params.ms,
+                        ) {
+                            Ok(_) => led_identify_call(supervisor, params),
+                            Err(error) => {
+                                json!({"error": "invalid_params", "detail": error.to_string()})
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        json!({"error": "invalid_params", "detail": error.to_string()})
+                    }
+                }
+            }
             // F3: an occlusion verdict from the daemon's detector helper (or
             // a test). The socket is user-private, so any local caller may
             // feed one; the worst case is a paused wallpaper on the same
@@ -1554,6 +1614,44 @@ struct SettingsSetParams {
     renderer_defaults: Option<RendererDefaultsPatch>,
 }
 
+/// `led.canvas.set` params (canvas C1b). The canvas itself rejects unknown
+/// fields too (`kwe_led_protocol::Canvas`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LedCanvasSetParams {
+    canvas: kwe_led_protocol::Canvas,
+}
+
+/// `led.identify` default flash length (ms).
+const LED_IDENTIFY_DEFAULT_MS: u32 = 2000;
+
+fn default_identify_ms() -> u32 {
+    LED_IDENTIFY_DEFAULT_MS
+}
+
+/// `led.identify` params (canvas C1b); bounds are the protocol's
+/// (`encode_identify`: device id, zone < 64, ms 100..=5000, `first` ≤ 8191,
+/// `count` ≤ 8192). `first`/`count` (optional, default 0 = the whole zone)
+/// pick a canvas part's LED range.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LedIdentifyParams {
+    device: String,
+    zone: u32,
+    #[serde(default)]
+    first: u32,
+    #[serde(default)]
+    count: u32,
+    #[serde(default = "default_identify_ms")]
+    ms: u32,
+}
+
+impl LedIdentifyParams {
+    fn range(&self) -> kwe_led_protocol::PartRange {
+        kwe_led_protocol::PartRange::new(self.first, self.count)
+    }
+}
+
 /// `display.power.report` params (F4): every output the helper knows about
 /// and the subset that is powered down (DPMS standby/suspend/off).
 #[derive(Debug, Deserialize)]
@@ -1778,6 +1876,45 @@ fn permissions_call<T: Serialize>(
             |error| json!({"error": "serialization_failed", "detail": error.to_string()}),
         ),
         Err(error) => json!({"error": "permissions_failed", "detail": error.to_string()}),
+    }
+}
+
+/// `{"canvas": ...}` for `led.canvas.get`/`.set`. Encoded through the
+/// canvas's own JSON text so the f32 coordinates read as their shortest
+/// form (`0.1`, as in the file), not widened to f64 (`0.10000000149…`).
+fn led_canvas_result(canvas: &kwe_led_protocol::Canvas) -> Result<Value> {
+    let canvas: Value = serde_json::from_slice(&serde_json::to_vec(canvas)?)?;
+    Ok(json!({"canvas": canvas}))
+}
+
+/// `led.identify`: `{"sent": true}`, or `led_unavailable` with the
+/// refusal `reason` (`disabled`, `not_configured`, `worker_not_running`,
+/// `not_connected`, `device_disabled`, `paused`, `off`) — the same code as
+/// "no supervisor" (no `reason` then).
+fn led_identify_call(supervisor: Option<&SupervisorHandle>, params: LedIdentifyParams) -> Value {
+    let Some(handle) = supervisor else {
+        return json!({"error": "led_unavailable"});
+    };
+    let range = params.range();
+    match handle.led_identify(params.device, params.zone, range, params.ms) {
+        Ok(Ok(())) => json!({"sent": true}),
+        Ok(Err(led::IdentifyRefusal::Invalid(error))) => {
+            json!({"error": "invalid_params", "detail": error.to_string()})
+        }
+        Ok(Err(refusal)) => {
+            let detail = match &refusal {
+                led::IdentifyRefusal::DeviceDisabled => "LED sync leaves this device alone",
+                led::IdentifyRefusal::Paused => "LED sync is paused",
+                led::IdentifyRefusal::Off => "LED sync is in mode off",
+                _ => "LED sync is not running or not connected to an OpenRGB server",
+            };
+            json!({
+                "error": "led_unavailable",
+                "reason": refusal.reason(),
+                "detail": detail,
+            })
+        }
+        Err(error) => json!({"error": "led_failed", "detail": error.to_string()}),
     }
 }
 
@@ -2479,6 +2616,261 @@ mod tests {
         let (_, result) =
             process_with_supervisor(r#"{"version":1,"method":"led.status"}"#, &handle);
         assert_eq!(result["state"], "disabled");
+    }
+
+    /// Canvas C1b: `led.canvas.get` / `led.canvas.set` shapes, validation
+    /// without partial apply, and `led.identify` refusals.
+    #[test]
+    fn led_canvas_rpcs_round_trip_and_reject_bad_canvases() {
+        let service = supervisor_service();
+        let handle = service.handle();
+        let (ok, result) =
+            process_with_supervisor(r#"{"version":1,"method":"led.canvas.get"}"#, &handle);
+        assert!(ok, "{result}");
+        assert_eq!(result, json!({"canvas": {"version": 1, "placements": []}}));
+        let placement = json!({"device":"0123456789abcdef","zone":0,"zone_name":"Channel A1",
+            "x":0.0,"y":0.0,"w":1.0,"h":0.1,"rotation":0,"reverse":false,"layout":"auto"});
+        let set = json!({"version":1,"method":"led.canvas.set",
+            "params":{"canvas":{"version":1,"placements":[placement.clone()]}}});
+        let (ok, result) = process_with_supervisor(&set.to_string(), &handle);
+        assert!(ok, "{result}");
+        // The documented example round-trips exactly (f32 fields print
+        // as their shortest form); the part fields are always answered,
+        // at their defaults for a whole-zone placement.
+        let mut answered = placement.clone();
+        answered["label"] = json!("");
+        answered["first"] = json!(0);
+        answered["count"] = json!(0);
+        assert_eq!(
+            result,
+            json!({"canvas": {"version": 1, "placements": [answered]}})
+        );
+        let (ok, got) = process_with_supervisor(
+            r#"{"version":1,"method":"led.canvas.get","params":{}}"#,
+            &handle,
+        );
+        assert!(ok, "{got}");
+        assert_eq!(got, result);
+        // Defaults fill rotation/reverse/layout; epsilon overshoot clamps.
+        let (ok, result) = process_with_supervisor(
+            r#"{"version":1,"method":"led.canvas.set","params":{"canvas":{"version":1,"placements":[{"device":"0123456789abcdef","zone":1,"zone_name":"Fan","x":-0.0005,"y":0,"w":0.5,"h":0.5}]}}}"#,
+            &handle,
+        );
+        assert!(ok, "{result}");
+        let p = &result["canvas"]["placements"][0];
+        assert_eq!(
+            (
+                p["rotation"].clone(),
+                p["reverse"].clone(),
+                p["layout"].clone()
+            ),
+            (json!(0), json!(false), json!("auto"))
+        );
+        assert_eq!(p["x"], json!(0.0));
+        let stored = result;
+        let part = |first: u32, count: u32| {
+            json!({"device":"0123456789abcdef","zone":0,"zone_name":"Channel A1",
+                "label": format!("part {first}"),"first":first,"count":count,
+                "x":0.0,"y":0.0,"w":1.0,"h":0.1})
+        };
+        let long = "é".repeat(80);
+        let too_big: Vec<Value> = (0..256)
+            .map(|i| {
+                json!({"device": format!("{:016x}", i / 64), "zone": i % 64, "zone_name": long,
+                "x":0.123_456_79,"y":0.234_567_9,"w":0.345_678_9,"h":0.456_789_1,
+                "rotation":270,"reverse":true,"layout":"ring"})
+            })
+            .collect();
+        for bad in [
+            json!({}),
+            json!({"canvas": {"version": 1, "placements": []}, "extra": 1}),
+            json!({"canvas": {"version": 2, "placements": []}}),
+            json!({"canvas": {"version": 1, "placements": [], "extra": true}}),
+            json!({"canvas": {"version": 1, "placements": [placement, placement]}}),
+            json!({"canvas": {"version": 1, "placements": [{"device":"XYZ","zone":0,"zone_name":"","x":0,"y":0,"w":1,"h":1}]}}),
+            json!({"canvas": {"version": 1, "placements": [{"device":"0123456789abcdef","zone":0,"zone_name":"","x":0.5,"y":0,"w":1,"h":1}]}}),
+            json!({"canvas": {"version": 1, "placements": [{"device":"0123456789abcdef","zone":0,"zone_name":"","x":0,"y":0,"w":1,"h":1,"rotation":45}]}}),
+            json!({"canvas": {"version": 1, "placements": [{"device":"0123456789abcdef","zone":0,"zone_name":"","x":0,"y":0,"w":1,"h":1,"layout":"spiral"}]}}),
+            json!({"canvas": {"version": 1, "placements": too_big}}),
+            json!({"canvas": {"version": 1, "placements": [part(0, 7), part(6, 2)]}}),
+            json!({"canvas": {"version": 1, "placements": [part(3, 0), part(9, 1)]}}),
+            json!({"canvas": {"version": 1, "placements": [part(3, 1), part(3, 2)]}}),
+            json!({"canvas": {"version": 1, "placements": [part(8192, 1)]}}),
+            json!({"canvas": {"version": 1, "placements": [part(0, 8193)]}}),
+            json!({"canvas": {"version": 1, "placements": [
+                {"device":"0123456789abcdef","zone":0,"zone_name":"","label":"l".repeat(81),
+                 "x":0,"y":0,"w":1,"h":1}]}}),
+        ] {
+            let request = json!({"version":1,"method":"led.canvas.set","params":bad}).to_string();
+            let (ok, result) = process_with_supervisor(&request, &handle);
+            assert!(!ok, "{bad} -> {result}");
+            assert_eq!(result["error"], "invalid_params", "{bad}");
+        }
+        let (_, got) =
+            process_with_supervisor(r#"{"version":1,"method":"led.canvas.get"}"#, &handle);
+        assert_eq!(got, stored, "nothing was applied");
+        let overlap = json!({"version":1,"method":"led.canvas.set",
+            "params":{"canvas":{"version":1,"placements":[part(0, 7), part(6, 2)]}}});
+        let (_, result) = process_with_supervisor(&overlap.to_string(), &handle);
+        assert_eq!(
+            result["detail"],
+            "placement 1: LED range overlaps placement 0 on the same device/zone"
+        );
+
+        // Parts: several per zone, label/first/count passed through and
+        // answered explicitly by set and get; the documented example.
+        let example = json!({"device":"0123456789abcdef","zone":0,"zone_name":"Channel A1",
+            "label":"Front Panel","first":0,"count":7,"x":0.0,"y":0.4,"w":0.05,"h":0.3,
+            "rotation":90,"reverse":false,"layout":"line"});
+        let tail = json!({"device":"0123456789abcdef","zone":0,"zone_name":"Channel A1",
+            "label":"Graphics Card Under","first":7,"x":0.5,"y":0.5,"w":0.5,"h":0.5});
+        let set = json!({"version":1,"method":"led.canvas.set",
+            "params":{"canvas":{"version":1,"placements":[example.clone(), tail]}}});
+        let (ok, result) = process_with_supervisor(&set.to_string(), &handle);
+        assert!(ok, "{result}");
+        let placements = &result["canvas"]["placements"];
+        assert_eq!(placements[0], example);
+        assert_eq!(
+            (
+                placements[1]["label"].clone(),
+                placements[1]["first"].clone(),
+                placements[1]["count"].clone()
+            ),
+            (json!("Graphics Card Under"), json!(7), json!(0))
+        );
+        let (_, got) =
+            process_with_supervisor(r#"{"version":1,"method":"led.canvas.get"}"#, &handle);
+        assert_eq!(got, result);
+        // Back to the earlier canvas for the checks below.
+        let restore = json!({"version":1,"method":"led.canvas.set","params": stored.clone()});
+        let (ok, result) = process_with_supervisor(&restore.to_string(), &handle);
+        assert!(ok, "{result}");
+        assert_eq!(result, stored);
+        let (ok, result) = process_with_supervisor(
+            r#"{"version":1,"method":"led.canvas.get","params":{"x":1}}"#,
+            &handle,
+        );
+        assert!(!ok);
+        assert_eq!(result["error"], "invalid_params");
+
+        // Identify: bad params are invalid_params; no worker → led_unavailable.
+        for bad in [
+            r#"{}"#,
+            r#"{"device":"0123456789abcdef"}"#,
+            r#"{"device":"XYZ","zone":0}"#,
+            r#"{"device":"0123456789abcdef","zone":64}"#,
+            r#"{"device":"0123456789abcdef","zone":0,"ms":99}"#,
+            r#"{"device":"0123456789abcdef","zone":0,"ms":5001}"#,
+            r#"{"device":"0123456789abcdef","zone":0,"extra":1}"#,
+            r#"{"device":"0123456789abcdef","zone":0,"first":8192}"#,
+            r#"{"device":"0123456789abcdef","zone":0,"count":8193}"#,
+            r#"{"device":"0123456789abcdef","zone":0,"first":-1}"#,
+        ] {
+            let request = format!(r#"{{"version":1,"method":"led.identify","params":{bad}}}"#);
+            let (ok, result) = process_with_supervisor(&request, &handle);
+            assert!(!ok, "{bad} -> {result}");
+            assert_eq!(result["error"], "invalid_params", "{bad}");
+        }
+        let (ok, result) = process_with_supervisor(
+            r#"{"version":1,"method":"led.identify","params":{"device":"0123456789abcdef","zone":2}}"#,
+            &handle,
+        );
+        assert!(!ok);
+        assert_eq!(result["error"], "led_unavailable");
+        assert_eq!(result["reason"], "not_configured");
+        let (ok, result) = process_with_supervisor(
+            r#"{"version":1,"method":"settings.set","params":{"led":{"enabled":false}}}"#,
+            &handle,
+        );
+        assert!(ok, "{result}");
+        let (_, result) = process_with_supervisor(
+            r#"{"version":1,"method":"led.identify","params":{"device":"0123456789abcdef","zone":2,"ms":100}}"#,
+            &handle,
+        );
+        assert_eq!(result["reason"], "disabled");
+        // The canvas is independent of `led.enabled`.
+        let (ok, got) =
+            process_with_supervisor(r#"{"version":1,"method":"led.canvas.get"}"#, &handle);
+        assert!(ok);
+        assert_eq!(got, stored);
+    }
+
+    /// Canvas C1b: identify reaches a running, connected (fake) worker as
+    /// one `led_identify` line with the default 2000 ms.
+    #[test]
+    fn led_identify_is_forwarded_to_a_connected_worker() {
+        let root = crate::led::tests::temporary_directory("rpc-identify");
+        let body = format!(
+            "printf '%s\\n' '{}'\nexec /bin/cat > \"$0.stdin\"",
+            crate::led::tests::connected_status_json("active", "ambient", None)
+        );
+        let worker = crate::led::tests::fake_worker(&root, &body);
+        let service = supervisor_service_with_led(Some(LedWorkerConfig {
+            worker_path: worker.clone(),
+            port: None,
+        }));
+        let handle = service.handle();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, result) =
+                process_with_supervisor(r#"{"version":1,"method":"led.status"}"#, &handle);
+            if result["state"] == "active" {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{result}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (ok, result) = process_with_supervisor(
+            r#"{"version":1,"method":"led.identify","params":{"device":"0123456789abcdef","zone":5}}"#,
+            &handle,
+        );
+        assert!(ok, "{result}");
+        assert_eq!(result, json!({"sent": true}));
+        let stdin = PathBuf::from(format!("{}.stdin", worker.display()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(&stdin).unwrap_or_default();
+            if let Some(line) = text.lines().find(|line| line.contains("led_identify")) {
+                assert_eq!(
+                    kwe_led_protocol::decode_control(line.as_bytes()).unwrap(),
+                    kwe_led_protocol::Control::Identify {
+                        device: "0123456789abcdef".into(),
+                        zone: 5,
+                        range: kwe_led_protocol::PartRange::WHOLE,
+                        ms: 2000
+                    }
+                );
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{text}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A part: `first`/`count` passed through.
+        let (ok, result) = process_with_supervisor(
+            r#"{"version":1,"method":"led.identify","params":{"device":"0123456789abcdef","zone":5,"first":7,"count":12,"ms":800}}"#,
+            &handle,
+        );
+        assert!(ok, "{result}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(&stdin).unwrap_or_default();
+            if let Some(line) = text.lines().filter(|l| l.contains("led_identify")).nth(1) {
+                assert_eq!(
+                    kwe_led_protocol::decode_control(line.as_bytes()).unwrap(),
+                    kwe_led_protocol::Control::Identify {
+                        device: "0123456789abcdef".into(),
+                        zone: 5,
+                        range: kwe_led_protocol::PartRange::new(7, 12),
+                        ms: 800
+                    }
+                );
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{text}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(service);
+        std::fs::remove_dir_all(root).ok();
     }
 
     /// `server_absent` is a normal, success-shaped answer (fake worker that

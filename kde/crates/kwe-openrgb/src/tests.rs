@@ -1087,3 +1087,228 @@ fn saved_revision_tracks_changes_only() {
     c.restore_all();
     assert!(c.saved_revision() > r1);
 }
+
+// ---- zone resize and LED counting ---------------------------------------
+
+use crate::count::{Answer, Options, Outcome, Probe, count_zone};
+
+/// One fixed zone of 2 LEDs, then a resizable zone (`min..=max`, currently
+/// `now`).
+fn resizable_server(min: u32, max: u32, now: u32) -> StubServer {
+    let mut c = sample_controller("ARGB Hub", &[("Logo", 2), ("Header 1", now)]);
+    c.zones[1].leds_min = min;
+    c.zones[1].leds_max = max;
+    stub(StubConfig {
+        controllers: vec![c],
+        ..StubConfig::default()
+    })
+}
+
+#[test]
+fn resize_zone_applies_and_validates() {
+    let server = resizable_server(1, 60, 10);
+    let mut c = connected(&server);
+    let id = c.controllers()[0].id;
+    assert_eq!(c.resize_zone(id, 1, 25), Ok(id));
+    assert_eq!(c.controller(id).unwrap().zones[1].leds_count, 25);
+    assert_eq!(c.controller(id).unwrap().leds.len(), 27);
+    let sent = server.received();
+    let p = sent
+        .iter()
+        .find(|p| p.id == packet_id::RESIZE_ZONE)
+        .unwrap();
+    assert_eq!(p.payload, [le(1), le(25)].concat());
+    // Same size: nothing is sent.
+    let before = server.received().len();
+    assert_eq!(c.resize_zone(id, 1, 25), Ok(id));
+    assert_eq!(server.received().len(), before);
+    // Out of range, fixed zone, unknown zone: refused locally.
+    assert!(matches!(
+        c.resize_zone(id, 1, 61),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        c.resize_zone(id, 1, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        c.resize_zone(id, 0, 3),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        c.resize_zone(id, 9, 3),
+        Err(Error::InvalidArgument(_))
+    ));
+    // The colours of other zones keep their place.
+    c.update_zone_leds(id, 1, &[Rgb::new(1, 2, 3); 25]).unwrap();
+    c.refresh().unwrap();
+    let colors = &c.controllers()[0].colors;
+    assert_eq!(colors[1], Rgb::default());
+    assert_eq!(colors[2], Rgb::new(1, 2, 3));
+}
+
+#[test]
+fn resize_zone_follows_a_device_list_update() {
+    let server = resizable_server(1, 60, 10);
+    let mut c = connected(&server);
+    let id = c.controllers()[0].id;
+    server.notify_device_list_updated();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(c.resize_zone(id, 1, 5), Err(Error::DeviceListChanged));
+    c.refresh().unwrap();
+    assert_eq!(c.resize_zone(id, 1, 5), Ok(id));
+}
+
+/// Answers like a person looking at a chain of `real` LEDs on zone 1.
+fn observer<'a>(
+    server: &'a StubServer,
+    real: usize,
+    asked: &'a mut Vec<Probe>,
+) -> impl FnMut(&Probe) -> Answer + 'a {
+    move |probe| {
+        asked.push(*probe);
+        // UpdateZoneLEDs has no reply: wait until the stub applied it.
+        std::thread::sleep(Duration::from_millis(40));
+        let c = &server.controllers()[0];
+        let zone = &c.colors[2..2 + c.zones[1].leds_count as usize];
+        let visible = &zone[..real.min(zone.len())];
+        let yes = match probe {
+            Probe::Window { .. } => visible.iter().any(|c| *c != Rgb::default()),
+            Probe::Ends { count } => {
+                *count as usize == real && visible.last().is_some_and(|c| c.g > 0 && c.r == 0)
+            }
+        };
+        if yes { Answer::Yes } else { Answer::No }
+    }
+}
+
+#[test]
+fn count_zone_finds_every_count() {
+    for real in [0usize, 1, 2, 7, 30, 59, 60] {
+        let server = resizable_server(1, 60, 10);
+        let mut c = connected(&server);
+        let mut id = c.controllers()[0].id;
+        c.take_control(id).unwrap();
+        let mut asked = Vec::new();
+        let report = count_zone(
+            &mut c,
+            &mut id,
+            1,
+            &Options::default(),
+            &mut observer(&server, real, &mut asked),
+        )
+        .unwrap();
+        assert_eq!(
+            report.outcome,
+            Outcome::Counted {
+                count: real as u32,
+                confirmed: true
+            },
+            "real {real}"
+        );
+        assert_eq!(report.at_ceiling(), real == 60);
+        // Not applied: the old size is back and the pattern is gone.
+        assert_eq!(
+            (report.before, report.after, report.applied),
+            (10, 10, false)
+        );
+        let state = &server.controllers()[0];
+        assert_eq!(state.zones[1].leds_count, 10);
+        assert!(state.colors.iter().all(|c| *c == Rgb::default()));
+        assert!(asked.len() <= 8, "real {real}: {} questions", asked.len());
+        if real == 0 {
+            assert_eq!(asked.len(), 1, "an empty channel takes one answer");
+        }
+    }
+}
+
+#[test]
+fn count_zone_applies_only_a_confirmed_count() {
+    let server = resizable_server(1, 60, 10);
+    let mut c = connected(&server);
+    let mut id = c.controllers()[0].id;
+    c.take_control(id).unwrap();
+    let apply = Options {
+        apply: true,
+        ..Options::default()
+    };
+    let mut asked = Vec::new();
+    let report = count_zone(
+        &mut c,
+        &mut id,
+        1,
+        &apply,
+        &mut observer(&server, 24, &mut asked),
+    )
+    .unwrap();
+    assert_eq!((report.after, report.applied), (24, true));
+    assert_eq!(server.controllers()[0].zones[1].leds_count, 24);
+
+    // "No" at the confirmation: reported, not applied.
+    let report = count_zone(&mut c, &mut id, 1, &apply, &mut |p: &Probe| {
+        std::thread::sleep(Duration::from_millis(5));
+        match p {
+            Probe::Window { first, .. } if *first < 12 => Answer::Yes,
+            _ => Answer::No,
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        report.outcome,
+        Outcome::Counted {
+            count: 12,
+            confirmed: false
+        }
+    );
+    assert_eq!((report.after, report.applied), (24, false));
+
+    // Abort: old size back, pattern blanked.
+    let mut n = 0;
+    let report = count_zone(&mut c, &mut id, 1, &apply, &mut |_: &Probe| {
+        n += 1;
+        if n == 3 { Answer::Abort } else { Answer::Yes }
+    })
+    .unwrap();
+    assert_eq!(report.outcome, Outcome::Aborted);
+    assert_eq!(report.after, 24);
+    std::thread::sleep(Duration::from_millis(60));
+    let state = &server.controllers()[0];
+    assert_eq!(state.zones[1].leds_count, 24);
+    assert!(state.colors.iter().all(|c| *c == Rgb::default()));
+}
+
+#[test]
+fn count_zone_skips_fixed_zones_and_honours_the_limit() {
+    let server = resizable_server(1, 300, 10);
+    let mut c = connected(&server);
+    let mut id = c.controllers()[0].id;
+    c.take_control(id).unwrap();
+    let before = server.received().len();
+    let report = count_zone(&mut c, &mut id, 0, &Options::default(), &mut |_: &Probe| {
+        panic!("a fixed zone asks nothing")
+    })
+    .unwrap();
+    assert_eq!(report.outcome, Outcome::Fixed);
+    assert_eq!(server.received().len(), before);
+
+    let limited = Options {
+        limit: Some(16),
+        ..Options::default()
+    };
+    let mut asked = Vec::new();
+    let report = count_zone(
+        &mut c,
+        &mut id,
+        1,
+        &limited,
+        &mut observer(&server, 40, &mut asked),
+    )
+    .unwrap();
+    // 40 real LEDs but a ceiling of 16: "at least 16".
+    assert_eq!(report.ceiling, 16);
+    assert!(report.at_ceiling());
+    assert!(asked.iter().all(|p| match p {
+        Probe::Window { first, len, .. } => first + len <= 16,
+        Probe::Ends { count } => *count <= 16,
+    }));
+}

@@ -11,10 +11,16 @@
 # audio is never captured. Opt-in from check.sh with KWE_RUN_LED_SMOKE=1.
 #
 # Cases: server absent (quiet) → server appears with no wallpaper (no
-# takeover) → solid wallpaper (colour, driven_count) → rate bound → live
-# settings (disable one device, then enabled:false restores all) → opt-in
-# gating across a daemon restart → worker SIGKILLed mid-drive (successor
-# restores the ORIGINAL modes) → daemon SIGTERM (restored, no strays).
+# takeover) → solid wallpaper (colour, driven_count) → lighting canvas
+# (placed zones follow their rect on a two-colour frame; stale / wildcard
+# zone names; invalid canvas refused; identify flashes one zone and resumes;
+# canvas survives a daemon restart; two labelled parts of one zone follow
+# their own rects, overlap refused, identify of one part; empty canvas =
+# whole frame again) → rate
+# bound → live settings (disable one device, then enabled:false restores
+# all) → opt-in gating across a daemon restart (identify refused) → worker
+# SIGKILLed mid-drive (successor restores the ORIGINAL modes) → daemon
+# SIGTERM (restored, no strays).
 set -euo pipefail
 
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -147,9 +153,12 @@ stop_daemon() {
 # The stand-in renderer draws a solid colour at an even fps and a fast
 # colour cycle at an odd fps (unchanged colours are not re-sent, so the rate
 # case needs a changing picture).
-apply_wallpaper() { # solid|animated
+# `split` (fps 24) is a static two-colour frame: left half red, right half
+# blue (the canvas case).
+apply_wallpaper() { # solid|animated|split
     local id="led-$1" fps=30
     [[ "$1" == animated ]] && fps=31
+    [[ "$1" == split ]] && fps=24
     call_daemon renderer.start \
         "{\"wallpaper_id\":\"$id\",\"content_hash\":\"hash-$id\",\"width\":160,\"height\":90,\"fps\":$fps}" >/dev/null
     wait_for "renderer $id live" \
@@ -244,6 +253,170 @@ status="$(led_status)"
 [[ "$(all_modes "$(stub snapshot)")" == "0 0" ]] || fail "devices not in Direct while driven"
 echo "led smoke passed: solid wallpaper → every LED ≈ rgb(${SOLID_RGB[*]}), driven_count 2"
 
+# --- 3b. Lighting canvas (led.canvas.* / led.identify, worker mapping) ----
+# Stub inventory: controller 0 "Stub Keyboard" (zone "Keys", 6 LEDs),
+# controller 1 "Stub Strip" (zone 0 "Strip A" = LEDs 0..3, zone 1 "Strip B"
+# = LEDs 4..6), all linear. On the split frame a linear zone that samples
+# the whole frame goes red → blue left to right; a zone placed on one half
+# is that half's colour on every LED.
+readonly RED='[255,0,0]' BLUE='[0,0,255]' WHITE='[255,255,255]'
+readonly CANVAS_FILE="$state_dir/led-canvas-v1.json"
+# [[controller, led, [r,g,b]], ...]
+readonly WHOLE_FRAME="[[0,0,$RED],[0,2,$RED],[0,3,$BLUE],[0,5,$BLUE],
+    [1,0,$RED],[1,1,$RED],[1,2,$BLUE],[1,3,$BLUE],[1,4,$RED],[1,6,$BLUE]]"
+readonly STRIP_A_LEFT="[[1,0,$RED],[1,1,$RED],[1,2,$RED],[1,3,$RED]]"
+readonly STRIP_B_RIGHT="[[1,4,$BLUE],[1,5,$BLUE],[1,6,$BLUE]]"
+readonly STRIP_B_WHOLE="[[1,4,$RED],[1,6,$BLUE]]"
+readonly KEYBOARD_WHOLE="[[0,0,$RED],[0,2,$RED],[0,3,$BLUE],[0,5,$BLUE]]"
+
+# leds_are <spec json array> [snapshot]: every listed LED within TOLERANCE.
+leds_are() {
+    local snap="${2:-}"
+    [[ -n "$snap" ]] || snap="$(stub snapshot)"
+    jq -e --argjson spec "$1" --argjson t "$TOLERANCE" \
+        '. as $s | $spec | all(.[]; . as [$c, $l, $want]
+            | ($s.controllers[$c].colors[$l]) as $p
+            | $p != null and ([0, 1, 2] | all(. as $i | (($p[$i] - $want[$i]) | fabs) <= $t)))' \
+        <<<"$snap" >/dev/null
+}
+# json_is <json> <expected json>: structural equality (key order ignored).
+json_is() { jq -e --argjson want "$2" '. == $want' <<<"$1" >/dev/null; }
+readonly EMPTY_CANVAS='{"canvas":{"version":1,"placements":[]}}'
+readonly CANVAS_OK='{"loaded":true,"placements":2,"stale":0,"error":null}'
+merge() { jq -cn --argjson a "$1" --argjson b "$2" '$a + $b'; }
+canvas_status() { led_status | jq -c '.result.worker_status.canvas'; }
+# canvas_params <zone 0 name> <zone 1 name>: Strip A on the left part of
+# the frame, Strip B on the right part.
+canvas_params() {
+    jq -cn --arg d "$strip_id" --arg a "$1" --arg b "$2" \
+        '{canvas: {version: 1, placements: [
+            {device: $d, zone: 0, zone_name: $a, x: 0.05, y: 0, w: 0.4, h: 1},
+            {device: $d, zone: 1, zone_name: $b, x: 0.55, y: 0.1, w: 0.4, h: 0.8}]}}'
+}
+canvas_set() { call_daemon led.canvas.set "$1" || true; }
+
+# Fresh state: the empty canvas, no file.
+reply="$(call_daemon led.canvas.get)"
+json_is "$(jq -c .result <<<"$reply")" "$EMPTY_CANVAS" || fail "fresh canvas not empty: $reply"
+[[ ! -e "$CANVAS_FILE" ]] || fail "canvas file exists before any set"
+
+apply_wallpaper split
+wait_for "whole-frame mapping on the split frame" 'leds_are "$WHOLE_FRAME"'
+[[ "$(canvas_status | jq -r .loaded)" == false ]] || fail "canvas loaded without a set"
+strip_id="$(led_status | jq -r '.result.worker_status.devices[] | select(.name == "Stub Strip") | .id')"
+[[ "$strip_id" =~ ^[0-9a-f]{16}$ ]] || fail "no device id for Stub Strip"
+strip_zone_name() {
+    led_status | jq -r --argjson z "$1" \
+        '.result.worker_status.devices[] | select(.name == "Stub Strip") | .zones[$z].name'
+}
+zone_a="$(strip_zone_name 0)"
+zone_b="$(strip_zone_name 1)"
+[[ "$zone_a" == "Strip A" && "$zone_b" == "Strip B" ]] || fail "Stub Strip zone names: '$zone_a' '$zone_b'"
+echo "led smoke passed: canvas: fresh state → empty canvas, no file; split frame → whole-frame mapping"
+
+# Placement: Strip A on the red half, Strip B on the blue half.
+reply="$(canvas_set "$(canvas_params "$zone_a" "$zone_b")")"
+[[ "$(jq -r '.result.canvas.placements | length' <<<"$reply")" == 2 ]] || fail "canvas.set: $reply"
+[[ -f "$CANVAS_FILE" ]] || fail "canvas.set wrote no file"
+[[ "$(stat -c %a "$CANVAS_FILE")" == 600 ]] || fail "canvas file not 0600"
+placed="$(merge "$(merge "$STRIP_A_LEFT" "$STRIP_B_RIGHT")" "$KEYBOARD_WHOLE")"
+wait_for "placed zones follow their rects" 'leds_are "$placed"'
+wait_for "canvas status loaded/2/stale 0" \
+    'json_is "$(canvas_status)" "$CANVAS_OK"'
+leds_are "$WHOLE_FRAME" && fail "placed output equals the whole-frame output"
+echo "led smoke passed: canvas: Strip A left → all red, Strip B right → all blue, keyboard unplaced (whole frame); status loaded/2/stale 0"
+
+# Wrong zone_name → stale, that zone back to whole-frame; "" → wildcard.
+canvas_set "$(canvas_params "$zone_a" "Renamed Zone")" >/dev/null
+wait_for "stale placement counted" '[[ "$(canvas_status | jq -r .stale)" == 1 ]]'
+[[ "$(canvas_status | jq -r .placements)" == 2 ]] || fail "stale canvas placement count"
+wait_for "stale zone samples the whole frame" \
+    'leds_are "$(merge "$STRIP_A_LEFT" "$STRIP_B_WHOLE")"'
+canvas_set "$(canvas_params "$zone_a" "")" >/dev/null
+wait_for "wildcard zone_name not stale" '[[ "$(canvas_status | jq -r .stale)" == 0 ]]'
+wait_for "wildcard placement applied" 'leds_are "$placed"'
+echo "led smoke passed: canvas: wrong zone_name → stale 1, zone on the whole frame; empty zone_name → not stale, placed"
+
+# Invalid canvases → invalid_params, nothing stored, output unchanged.
+stored="$(call_daemon led.canvas.get | jq -c .result)"
+cp -- "$CANVAS_FILE" "$smoke_root/canvas.before"
+for bad in \
+    "$(canvas_params "$zone_a" "$zone_b" | jq -c '.canvas.placements[0].rotation = 45')" \
+    "$(canvas_params "$zone_a" "$zone_b" | jq -c '.canvas.placements[1].x = 0.9')" \
+    "$(canvas_params "$zone_a" "$zone_b" | jq -c '.canvas.placements[1].zone = 0')" \
+    "$(canvas_params "$zone_a" "$zone_b" | jq -c '.canvas.version = 2')" \
+    "$(canvas_params "$zone_a" "$zone_b" | jq -c '.canvas.placements[0].extra = 1')" \
+    '{"canvas":{"version":1,"placements":[]},"extra":true}'; do
+    reply="$(canvas_set "$bad")"
+    [[ "$(jq -r .result.error <<<"$reply")" == invalid_params ]] || fail "accepted $bad: $reply"
+done
+[[ "$(call_daemon led.canvas.get | jq -c .result)" == "$stored" ]] || fail "invalid set changed the canvas"
+cmp -s -- "$CANVAS_FILE" "$smoke_root/canvas.before" || fail "invalid set rewrote the canvas file"
+sleep 0.5
+json_is "$(canvas_status)" "$CANVAS_OK" \
+    || fail "invalid set reached the worker: $(canvas_status)"
+leds_are "$placed" || fail "invalid set changed the output"
+echo "led smoke passed: canvas: 6 invalid canvases → invalid_params, stored canvas/file/output unchanged"
+
+# Identify Strip A: white, everything else at 10 %, then normal output.
+reply="$(call_daemon led.identify "{\"device\":\"$strip_id\",\"zone\":0,\"ms\":3000}" || true)"
+json_is "$(jq -c .result <<<"$reply")" '{"sent":true}' || fail "led.identify: $reply"
+identify_dim="[[1,0,$WHITE],[1,3,$WHITE],[1,4,[0,0,25]],[1,6,[0,0,25]],[0,0,[25,0,0]],[0,5,[0,0,25]]]"
+wait_for "identified zone white, the rest dimmed" 'leds_are "$identify_dim"'
+wait_for "normal output after identify" 'leds_are "$placed"'
+echo "led smoke passed: identify: Strip A white, others at 10 %, then the placed output resumes"
+
+# Daemon restart: the canvas is reloaded from the state dir and re-sent.
+stop_daemon
+[[ "$(all_modes "$(stub snapshot)")" == "2 2" ]] || fail "daemon stop left devices in Direct"
+start_daemon
+[[ "$(call_daemon led.canvas.get | jq -c .result)" == "$stored" ]] || fail "canvas lost across restart"
+apply_wallpaper split
+wait_for "canvas applied after a daemon restart" 'leds_are "$placed"'
+wait_for "canvas status after restart" \
+    'json_is "$(canvas_status)" "$CANVAS_OK"'
+echo "led smoke passed: canvas: daemon restart → persisted canvas reloaded and applied by the new worker"
+
+# Parts: the keyboard's 6-LED "Keys" zone as two labelled parts — LEDs 0–2
+# on the right (blue) half, LEDs 3–5 on the left (red) half (the reverse of
+# what the whole frame gives them); the strip unplaced (whole frame).
+kb_id="$(led_status | jq -r '.result.worker_status.devices[] | select(.name == "Stub Keyboard") | .id')"
+[[ "$kb_id" =~ ^[0-9a-f]{16}$ ]] || fail "no device id for Stub Keyboard"
+parts_params="$(jq -cn --arg d "$kb_id" \
+    '{canvas: {version: 1, placements: [
+        {device: $d, zone: 0, zone_name: "Keys", label: "Keys right", first: 0, count: 3,
+         x: 0.55, y: 0, w: 0.4, h: 1},
+        {device: $d, zone: 0, zone_name: "Keys", label: "Keys left", first: 3,
+         x: 0.05, y: 0, w: 0.4, h: 1, layout: "line", rotation: 0}]}}')"
+reply="$(canvas_set "$parts_params")"
+jq -e '.result.canvas.placements | length == 2
+    and .[0].label == "Keys right" and .[0].first == 0 and .[0].count == 3
+    and .[1].label == "Keys left" and .[1].first == 3 and .[1].count == 0' \
+    <<<"$reply" >/dev/null || fail "canvas.set with parts: $reply"
+json_is "$(call_daemon led.canvas.get | jq -c .result)" "$(jq -c .result <<<"$reply")" \
+    || fail "led.canvas.get differs from the parts set"
+parts_placed="[[0,0,$BLUE],[0,2,$BLUE],[0,3,$RED],[0,5,$RED],[1,0,$RED],[1,3,$BLUE]]"
+wait_for "parts of one zone follow their own rects" 'leds_are "$parts_placed"'
+wait_for "canvas status with parts" 'json_is "$(canvas_status)" "$CANVAS_OK"'
+# Overlapping parts are refused, nothing changes.
+reply="$(canvas_set "$(jq -c '.canvas.placements[1].first = 2' <<<"$parts_params")")"
+[[ "$(jq -r .result.error <<<"$reply")" == invalid_params ]] || fail "overlapping parts accepted: $reply"
+jq -r .result.detail <<<"$reply" | grep -q overlaps || fail "overlap detail: $reply"
+# Identify one part: only LEDs 3–5 white, the rest dimmed.
+reply="$(call_daemon led.identify "{\"device\":\"$kb_id\",\"zone\":0,\"first\":3,\"count\":3,\"ms\":2000}" || true)"
+json_is "$(jq -c .result <<<"$reply")" '{"sent":true}' || fail "led.identify part: $reply"
+part_dim="[[0,3,$WHITE],[0,5,$WHITE],[0,0,[0,0,25]],[0,2,[0,0,25]],[1,0,[25,0,0]],[1,3,[0,0,25]]]"
+wait_for "identified part white, the rest dimmed" 'leds_are "$part_dim"'
+wait_for "parts output after identify" 'leds_are "$parts_placed"'
+echo "led smoke passed: canvas parts: Keys 0–2 right → blue, 3–5 left → red, strip unplaced; overlap refused; identify of one part lights only LEDs 3–5"
+
+# Empty canvas → whole-frame behaviour again.
+reply="$(canvas_set '{"canvas":{"version":1,"placements":[]}}')"
+json_is "$(jq -c .result <<<"$reply")" "$EMPTY_CANVAS" || fail "clear: $reply"
+wait_for "whole frame after clearing the canvas" 'leds_are "$WHOLE_FRAME"'
+wait_for "canvas unloaded" '[[ "$(canvas_status | jq -r .loaded)" == false ]]'
+echo "led smoke passed: canvas: empty canvas → every zone back on the whole frame"
+
 # --- 4. Rate bound (changing picture: one UpdateLEDs per device and tick) --
 apply_wallpaper animated
 rate_hz=8
@@ -300,7 +473,10 @@ status="$(led_status)"
 if pgrep -f -- "kwe-led-worker .*--port $sdk_port( |\$)" >/dev/null; then
     fail "an LED worker process exists while disabled"
 fi
-echo "led smoke passed: led.enabled=false at daemon start → no worker spawned, no SDK connection"
+reply="$(call_daemon led.identify "{\"device\":\"$strip_id\",\"zone\":0}" || true)"
+[[ "$(jq -r '[.result.error, .result.reason] | join("/")' <<<"$reply")" == led_unavailable/disabled ]] \
+    || fail "identify not refused while disabled: $reply"
+echo "led smoke passed: led.enabled=false at daemon start → no worker spawned, no SDK connection, identify refused (disabled)"
 
 # --- 7. Worker SIGKILLed mid-drive → successor restores the ORIGINAL modes -
 call_daemon settings.set '{"led":{"enabled":true,"disabled_devices":[]}}' >/dev/null

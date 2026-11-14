@@ -57,6 +57,9 @@ pub enum Error {
     /// its index is out of range or names a different mode now.
     #[error("the remembered mode no longer exists on this device")]
     ModeGone,
+    /// After a zone resize the server still reports a different size.
+    #[error("server reports {actual} LEDs after a resize to {requested}")]
+    ResizeNotApplied { requested: u32, actual: u32 },
     #[error("invalid argument: {0}")]
     InvalidArgument(&'static str),
 }

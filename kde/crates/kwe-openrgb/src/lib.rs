@@ -9,7 +9,8 @@
 //! Scope is only what LED sync needs: protocol negotiation, client name,
 //! controller enumeration, `SetCustomMode`, `UpdateLEDs`, `UpdateZoneLEDs`,
 //! `UpdateMode` (used to restore the previous mode), and the server's
-//! device-list-updated notification.
+//! device-list-updated notification — plus `ResizeZone` for the LED count
+//! tool ([`count`], `examples/count_leds.rs`, `scripts/led-count.sh`).
 //!
 //! Safety posture:
 //! - The client can only dial `127.0.0.1` — [`ClientConfig`] has a port and no
@@ -22,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+pub mod count;
 mod error;
 mod model;
 pub mod wire;

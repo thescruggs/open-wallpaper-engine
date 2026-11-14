@@ -525,6 +525,114 @@ set for `rate_limited` and (review fixes B, additive) for
 worker's remaining stop grace); `null` otherwise. The new state arrives in a later
 `led.status` (poll; ≤ 250 ms worker-side).
 
+`worker_status` passes the canvas C1 additions through unchanged (the
+daemon re-serialises the line with the same `kwe-led-protocol` types):
+`canvas` `{loaded, placements, stale, error}` and per zone `name`,
+`leds_min`, `leds_max`, `segments` (`LED_PROTOCOL_V1.md` §Status).
+
+### Lighting canvas *(canvas C1b)*
+
+Where each OpenRGB zone sits on the sampled wallpaper frame (plan
+`docs/backlog/OPENRGB_CANVAS.md` Part A; format and bounds
+`LED_PROTOCOL_V1.md` §Canvas file). Stored in its **own** file
+`led-canvas-v1.json` in the state directory (beside `settings-v1.json`, not
+in the `led` settings record): exactly the protocol encoder's output
+(compact JSON + newline, ≤ 64 KiB), written atomically with the shared
+state-file helper (0600 file in the 0700 directory, fsync, rename). The
+canvas is independent of `led.enabled`: it can be read and edited while LED
+sync is off.
+
+- On load a missing file is the empty canvas. A file that cannot be read,
+  is not a bounded regular file (symlinks are not followed) or fails
+  `decode_canvas_file` (JSON, unknown field, version, any bound) never stops
+  the daemon: one `event=led_canvas.reset detail="..."` journal line, the
+  file is quarantined like the settings store does
+  (`led-canvas-v1.json.invalid-<unix>-<nanos>`, newest 8 kept), and the
+  daemon runs with the empty canvas; the next `led.canvas.set` writes a
+  fresh file.
+- Forwarding: the worker is told the file's absolute path,
+  `{"type":"led_canvas","path":"<state_dir>/led-canvas-v1.json"}`, right
+  after the `led_frame` line of every spawn (crash restarts included) while
+  the canvas has at least one placement, and again after every successful
+  `led.canvas.set` (same path = reload). An empty canvas is `led_canvas
+  null` to a running worker; a freshly spawned worker gets no canvas line
+  then (it starts without a canvas), so installs that never placed a zone
+  see no extra traffic. Latest wins, nonblocking, one pending line, like
+  `led_frame`. The worker reads the file itself: it runs as the same user
+  with no mount/user namespace (see the spawn hardening above), so the
+  state directory is readable to it; no copy is made. A path the wire
+  cannot carry (non-UTF-8, `.`/`..`) degrades to `null` with
+  `event=led.canvas_unencodable`.
+
+`led.canvas.get` (no params, or `{}`; anything else `invalid_params`) →
+the persisted, normalised canvas:
+
+```json
+{"canvas": {"version": 1, "placements": [
+  {"device": "0123456789abcdef", "zone": 0, "zone_name": "Channel A1",
+   "label": "", "first": 0, "count": 0,
+   "x": 0.0, "y": 0.0, "w": 1.0, "h": 0.1, "rotation": 0, "reverse": false, "layout": "auto"},
+  {"device": "0123456789abcdef", "zone": 1, "zone_name": "Channel B7",
+   "label": "Back Edge MB", "first": 0, "count": 14,
+   "x": 0.0, "y": 0.4, "w": 0.05, "h": 0.3, "rotation": 90, "reverse": false, "layout": "line"}]}}
+```
+
+`{"canvas": {"version": 1, "placements": []}}` when nothing is stored.
+Every placement always carries `label`, `first` and `count` (canvas parts:
+a labelled LED sub-range of a zone, `count` 0 = to the end of the zone,
+`first: 0, count: 0` = the whole zone; `LED_PROTOCOL_V1.md` §Canvas file),
+also when the stored file omits them at their defaults.
+
+`led.canvas.set` `{"canvas": {"version": 1, "placements": [...]}}` →
+validates and normalises with `kwe-led-protocol` (`rotation`, `reverse`,
+`layout`, `label`, `first`, `count` default to `0`, `false`, `"auto"`, `""`,
+`0`, `0` — a client that never sends the part fields gets exactly the
+whole-zone behaviour; coordinates up to 0.001 outside the frame are clamped
+in), checks the encoded size (≤ 64 KiB), persists,
+forwards, and answers the effective canvas in the `led.canvas.get` shape.
+The whole canvas is replaced; `placements: []` clears it. Errors:
+`invalid_params` (with `detail`) for unknown params or canvas fields,
+version ≠ 1, any placement bound (also `label` > 80 chars, `first` > 8191,
+`count` > 8192), a duplicate `(device, zone, first)` (`detail` "placement
+<i>: duplicate device/zone/first"), overlapping LED ranges of one `(device,
+zone)` ("placement <i>: LED range overlaps placement <j> on the same
+device/zone"; `count` 0 extends to the end), > 256 placements, or an
+encoding over 64 KiB — nothing is written or sent;
+`led_failed` when the supervisor did not answer or the atomic write failed
+(the stored canvas is unchanged); `led_unavailable` without a supervisor.
+
+`led.identify` `{"device": "<16 hex>", "zone": N, "first": F, "count": C,
+"ms": M}` (`ms` optional, default 2000; `first`/`count` optional, default 0
+= the whole zone, otherwise a canvas part's LED range with the canvas
+meaning, passed through) → sends `led_identify` to the running worker
+(flash that zone — or only that LED range of it — white, everything else
+dim, then resume — worker behaviour slice C2):
+
+```json
+{"sent": true}
+```
+
+Bounds are the protocol's (device id, `zone` < 64, `ms` 100..=5000,
+`first` ≤ 8191, `count` ≤ 8192);
+violations and unknown params are `invalid_params`. It is sent only while
+a worker runs, is connected to an OpenRGB server (fresh status line,
+`server.reachable`) and is driving (worker state `active`; the worker
+ignores identify in mode `off`), for a device not in
+`led.disabled_devices`; otherwise
+`{"error": "led_unavailable", "reason": "...", "detail": "..."}` with
+`reason` `disabled` (`led.enabled` off), `not_configured`
+(`--no-led-worker`), `device_disabled` (the device is in
+`led.disabled_devices`), `worker_not_running` (unavailable, restarting or
+stopping), `not_connected` (e.g. `server_absent`, `connecting`,
+`degraded`), `paused` (the F3/F4 pause verdict holds the worker in mode
+`off`) or `off` (the configured mode is `off`, or the worker still reports
+`off` because a resume has not reached it yet). The checks run in that
+order (after `invalid_params`). `led_unavailable` without `reason` still means "no
+supervisor"; `led_failed` = supervisor timeout. A newer identify replaces
+one still waiting for pipe space. The zone is not checked against the
+inventory daemon-side; an unknown zone is the worker's to handle
+(`LED_PROTOCOL_V1.md` §`led_identify`).
+
 ## Audio and media control
 
 *(BETA_M1a: daemon-side producers/forwarders for the two media wire types.)*
