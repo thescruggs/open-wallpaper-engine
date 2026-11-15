@@ -2550,7 +2550,7 @@ mod tests {
         assert!(ok, "{result}");
         assert_eq!(
             result["led"],
-            json!({"enabled":true,"mode":"ambient","brightness":100,"rate_hz":10,"disabled_devices":[]})
+            json!({"enabled":true,"mode":"ambient","brightness":100,"rate_hz":10,"disabled_devices":[],"off_when_display_off":true})
         );
         let (ok, result) = process_with_supervisor(
             r#"{"version":1,"method":"settings.set","params":{"led":{"mode":"ambient+pulse","brightness":40,"disabled_devices":["ffffffffffffffff","0123456789abcdef"]}}}"#,
@@ -3088,9 +3088,10 @@ mod tests {
         assert_eq!(result["render_paused"], false, "nothing is live");
         assert_eq!(result["display_power_detector"]["enabled"], true);
 
-        // Switching the policy off drops the verdict.
+        // Switching off every consumer of the verdict (the policy, and LED
+        // sync's lights-off-with-the-displays) drops it.
         let (ok, result) = process_with_supervisor(
-            r#"{"version":1,"method":"settings.set","params":{"pause_when_display_off":false}}"#,
+            r#"{"version":1,"method":"settings.set","params":{"pause_when_display_off":false,"led":{"off_when_display_off":false}}}"#,
             &handle,
         );
         assert!(ok, "{result}");

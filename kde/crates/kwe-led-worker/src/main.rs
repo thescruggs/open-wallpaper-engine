@@ -57,6 +57,10 @@ struct Args {
     /// Initially disabled device id (16 hex digits); repeatable.
     #[arg(long = "disable-device", value_parser = parse_device_id)]
     disable_device: Vec<String>,
+    /// Start in blackout (displays asleep): hold every enabled device at
+    /// black until a `led_config` line clears it.
+    #[arg(long)]
+    blackout: bool,
     /// Development: stdin EOF does not stop the worker.
     #[arg(long)]
     standalone: bool,
@@ -239,6 +243,7 @@ fn main() {
         brightness: args.brightness,
         rate_hz: args.rate_hz,
         disabled: args.disable_device.iter().cloned().collect(),
+        blackout: args.blackout,
     };
     let mut engine = Engine::new(cfg, settings, args.frame.clone(), now, LogLimiter::new(now));
     if let Some(path) = args.saved_modes.clone() {

@@ -322,6 +322,11 @@ int LedSyncClient::rateHz() const {
     return effective.value(QStringLiteral("rate_hz")).toInt(10);
 }
 
+bool LedSyncClient::offWhenDisplayOff() const {
+    const auto effective = merged(merged(m_settings, m_sentPatch), m_patch);
+    return effective.value(QStringLiteral("off_when_display_off")).toBool(true);
+}
+
 QStringList LedSyncClient::disabledDevices() const {
     const auto effective = merged(merged(m_settings, m_sentPatch), m_patch);
     QStringList ids;
@@ -368,6 +373,11 @@ void LedSyncClient::setBrightness(int percent) {
 
 void LedSyncClient::setRateHz(int hz) {
     editPatch(QStringLiteral("rate_hz"), qBound(1, hz, 20));
+}
+
+void LedSyncClient::setOffWhenDisplayOff(bool enabled) {
+    editPatch(QStringLiteral("off_when_display_off"), enabled);
+    flush();
 }
 
 void LedSyncClient::setDeviceEnabled(const QString &id, bool enabled) {
@@ -784,7 +794,8 @@ void LedSyncClient::applySettings(const QJsonObject &led) {
     QJsonObject settings;
     for (const auto &key : {QStringLiteral("enabled"), QStringLiteral("mode"),
                             QStringLiteral("brightness"), QStringLiteral("rate_hz"),
-                            QStringLiteral("disabled_devices")}) {
+                            QStringLiteral("disabled_devices"),
+                            QStringLiteral("off_when_display_off")}) {
         if (led.contains(key))
             settings.insert(key, led.value(key));
     }

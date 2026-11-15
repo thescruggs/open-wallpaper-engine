@@ -1572,3 +1572,83 @@ fn status_passes_the_canvas_object_and_zone_fields_through() {
     drop(led);
     fs::remove_dir_all(root).ok();
 }
+
+/// Displays asleep: one `blackout` line (never a hand-back through mode
+/// `off`, even when the pause verdict arrives with it), cleared on wake;
+/// with the setting off the pause verdict alone decides; a worker spawned
+/// while asleep starts in blackout.
+#[test]
+fn display_off_blacks_out_in_one_line_and_wins_over_pause() {
+    let root = temporary_directory("display-off");
+    let worker = fake_worker(&root, RECORDING_BODY);
+    let settings = LedSettings::default();
+    let mut led = manager(&worker, settings.clone());
+    led.set_timings_for_test(fast_timings());
+    tick_until(&mut led, "spawn", |led| led.running_pid().is_some());
+    let config = |mode: Option<Mode>, blackout: Option<bool>| {
+        proto::Control::Config(ConfigPatch {
+            mode,
+            blackout,
+            ..ConfigPatch::default()
+        })
+    };
+
+    // Asleep with the pause policy on too: blackout only, mode untouched.
+    led.set_verdicts(true, true);
+    led.set_verdicts(true, true);
+    let lines = stdin_lines(&worker, 2);
+    assert_eq!(decode(&lines[1]), config(None, Some(true)));
+    // Wake: both clear in one line.
+    led.set_verdicts(false, false);
+    let lines = stdin_lines(&worker, 3);
+    assert_eq!(decode(&lines[2]), config(None, Some(false)));
+    // Paused first (fullscreen app), then the displays sleep: off → mode
+    // back on with blackout, in one line.
+    led.set_paused(true);
+    led.set_display_off(true);
+    let lines = stdin_lines(&worker, 5);
+    assert_eq!(decode(&lines[3]), config(Some(Mode::Off), None));
+    assert_eq!(decode(&lines[4]), config(Some(Mode::Ambient), Some(true)));
+    // Setting off while asleep: the pause verdict takes over.
+    led.set_settings(LedSettings {
+        off_when_display_off: false,
+        ..settings.clone()
+    });
+    let lines = stdin_lines(&worker, 6);
+    assert_eq!(decode(&lines[5]), config(Some(Mode::Off), Some(false)));
+    // Asleep without the setting and without a pause: nothing is sent.
+    led.set_verdicts(false, false);
+    let lines = stdin_lines(&worker, 7);
+    assert_eq!(decode(&lines[6]), config(Some(Mode::Ambient), None));
+    led.set_display_off(true);
+    for _ in 0..5 {
+        led.tick();
+    }
+    assert_eq!(stdin_lines(&worker, 7).len(), 7);
+    led.begin_shutdown();
+    led.finish_shutdown();
+
+    // A worker spawned while the displays are asleep starts in blackout.
+    let root = temporary_directory("display-off-spawn");
+    let worker = fake_worker(&root, RECORDING_BODY);
+    let mut led = manager(&worker, settings);
+    led.set_timings_for_test(fast_timings());
+    led.set_verdicts(true, true);
+    tick_until(&mut led, "spawn", |led| led.running_pid().is_some());
+    let path = PathBuf::from(format!("{}.argv", worker.display()));
+    let deadline = Instant::now() + WAIT;
+    let argv = loop {
+        if let Ok(text) = fs::read_to_string(&path)
+            && text.contains("--rate-hz")
+        {
+            break text;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    };
+    let args: Vec<&str> = argv.lines().collect();
+    assert_eq!(&args[..2], ["--mode", "ambient"]);
+    assert!(args.contains(&"--blackout"), "{args:?}");
+    led.begin_shutdown();
+    led.finish_shutdown();
+}

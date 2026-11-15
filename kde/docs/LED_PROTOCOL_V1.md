@@ -41,6 +41,7 @@ the code is `crates/kwe-led-worker` (binary + library) and the wire types are
 | `--rate-hz N` | 10 | 1..=20 | initial LED update rate |
 | `--frame PATH` | none | absolute, ≤4096 B, no `.`/`..` | initial frame file |
 | `--disable-device ID` | none | 16 lowercase hex; repeatable | initially disabled device |
+| `--blackout` | off | | start in blackout (displays asleep; see `led_config.blackout`) |
 | `--probe` | | | print one `led_probe` JSON line and exit (below) |
 | `--timeout-ms N` | 1000 | 1..=30000 | `--probe` I/O timeout (enumeration additionally ≤ 2 s) |
 | `--saved-modes PATH` | none | absolute, ≤4096 B, no `.`/`..` | persist remembered device modes (below); without it they live in memory only |
@@ -106,7 +107,7 @@ with `decode_control`.
 | Type | Semantics |
 |---|---|
 | `audio_bands` | The renderer line from `kwe-input-protocol`, unchanged and validated by its own decoder. Latest wins; `sequence` is ignored. Fresh for 500 ms, then treated as "no audio". A frame whose **window level** — the sum of its mono raw bands `mean(l, r)` — is below **6.4e-4** (≈ −56 dBFS) is **silence** (review fixes D, M1; see §Audio levels) unless sound has started (≥ 6.4e-4 present for the 1 s takeover dwell) — it then continues down to **3.2e-4** (≈ −62 dBFS; review fixes E, R2): fresh but not a source. |
-| `led_config` | Every field optional; a present field replaces the current value, absent keeps it. `mode` ∈ `off`, `ambient`, `spectrum`, `ambient+pulse`; `brightness` 0..=100; `rate_hz` 1..=20; `disabled_devices` (≤128 ids) **replaces the whole set** (`[]` enables all). Unknown fields or out-of-range values reject the whole line (nothing applied). |
+| `led_config` | Every field optional; a present field replaces the current value, absent keeps it. `mode` ∈ `off`, `ambient`, `spectrum`, `ambient+pulse`; `brightness` 0..=100; `rate_hz` 1..=20; `disabled_devices` (≤128 ids) **replaces the whole set** (`[]` enables all); `blackout` (bool, *additive*): while `true` and the mode is not `off`, every enabled device is taken at once (no source, no dwell) and eased to black, then held there at keepalive rate with no frame reads — status `active` + reason `display_off`; `false` resumes the mode (still driving if its source is live, otherwise the devices are released). In mode `off` a blackout takes nothing. Unknown fields or out-of-range values reject the whole line (nothing applied). |
 | `led_frame` | The active renderer's frame file; `null` = no renderer live. Absolute UTF-8 path ≤4096 bytes, no NUL, no `.`/`..` components. Existence is not required (checked per tick). |
 | `led_canvas` | *Canvas C1.* The canvas file to (re)load (§Canvas file) — a path, because a canvas does not fit the 4096-byte line; `null` = no canvas (every zone samples the whole frame). Same path rules as `led_frame` (`validate_canvas_path`). Sending the same path again means "reload": the daemon sends it after every atomic rewrite. *Worker (C2):* read once per line (§Canvas file), never per tick; a status line follows as soon as the rate limit allows. |
 | `led_identify` | *Canvas C1.* Flash zone `zone` (< 64) of device `device` (a device id) white for `ms` (100..=5000) ms, everything else dim, then resume. `device`, `zone`, `ms` required. *Parts:* optional `first` (≤ 8191) and `count` (≤ 8192) pick an LED sub-range of the zone, same meaning as in §Canvas file (`count` 0 = to the end; both absent or 0 = the whole zone). `encode_identify(device, zone, range, ms)` writes them only for a sub-range (`PartRange::WHOLE` gives the line above unchanged). Semantics: §Identify (C2). |
@@ -179,7 +180,7 @@ heartbeat older than ~15 s while the process lives means it is wedged.
 |---|---|
 | `seq` | +1 per emitted line; a gap means the reader missed lines the worker replaced while unread (harmless: every line is a full snapshot) |
 | `state` | see below |
-| `reason` | `null`, or for `degraded`: `timeout`, `disconnected`, `io_error`, `protocol_error`, `unsupported_version`, `device_error`, `error`; for `active`: `waiting_for_source` (connected, nothing driven); on the final `stopped` line: `signal`, `led_stop`, `stdin_eof`, `duration` |
+| `reason` | `null`, or for `degraded`: `timeout`, `disconnected`, `io_error`, `protocol_error`, `unsupported_version`, `device_error`, `error`; for `active`: `waiting_for_source` (connected, nothing driven), `display_off` (blackout: devices held at black); on the final `stopped` line: `signal`, `led_stop`, `stdin_eof`, `duration` |
 | `driven_count` | devices this worker is sending colours to now; 0 while waiting for a source, in mode `off`, and while not connected. *Additive (review fixes A)*: decodes as 0 from an older worker |
 | `mode`, `brightness`, `rate_hz` | the settings in effect |
 | `server.reachable` | connected right now |

@@ -326,7 +326,8 @@ never leave the wallpaper frozen. Playlist timers keep running (wall clock).
 
 ### Pause when the displays are off *(F4)*
 
-While `pause_when_display_off` is on the supervisor runs
+While `pause_when_display_off` is on — or LED sync consumes the verdict
+(`led.enabled` AND `led.off_when_display_off`, see LED sync) — the supervisor runs
 `kwe-display-power-worker` (resolved beside the daemon,
 `--display-power-worker` overrides, `--no-display-power-worker` disables;
 the same bounded lifecycle as the occlusion worker, with its own restart
@@ -362,7 +363,7 @@ Settings record (`settings-v1.json` key `led`, every field optional on
 load and in `settings.set`):
 
 ```json
-{"enabled": true, "mode": "ambient", "brightness": 100, "rate_hz": 10, "disabled_devices": []}
+{"enabled": true, "mode": "ambient", "brightness": 100, "rate_hz": 10, "disabled_devices": [], "off_when_display_off": true}
 ```
 
 | Field | Default | Bounds (daemon-side; the worker re-checks) |
@@ -372,6 +373,7 @@ load and in `settings.set`):
 | `brightness` | 100 | 0..=100 (%) |
 | `rate_hz` | 10 | 1..=20 |
 | `disabled_devices` | `[]` | ≤ 128 device ids (16 lowercase hex, `led.status` `worker_status.devices[].id`); `settings.set` **replaces** the list; stored sorted and unique |
+| `off_when_display_off` | `true` | bool — while every display is powered down the driven devices are held at black (worker `blackout`), and resume on wake; keeps the display power helper running while `enabled` |
 
 An invalid `led` record in the file is repaired field by field, never
 turning `enabled` on (see Global settings above); unknown fields inside it
@@ -462,6 +464,13 @@ RPCs):
   renderer is live — the worker is told `mode: off` (devices go back to the
   user's own lighting); the configured mode is restored when the verdict
   clears. A mode change made while paused is stored and applied on resume.
+- **Displays off (maintainer request 2026-11-15):** while every display is
+  asleep and `off_when_display_off` is on, the worker is told
+  `blackout: true` instead — the lights go off rather than back to the
+  user's lighting. Blackout wins over the pause verdict (both usually
+  arrive together; the worker gets ONE merged `led_config`, so there is no
+  hand-back in between), needs no `pause_when_display_off`, and drops the
+  LED audio demand. Mode `off` and disabled devices are left alone.
 
 `led.status` (no params) → always success-shaped:
 
@@ -497,6 +506,7 @@ RPCs):
 | `server_absent` | `null` | **normal**: no SDK server on loopback — "enable OpenRGB's SDK server (SDK Server tab) or run `openrgb --server`" |
 | `active` | `null` | driving the enabled devices (`device_count` may be 0; `worker_status.driven_count` = devices driven) |
 | `active` | `waiting_for_source` | connected, **no device taken over**: the mode has nothing to show yet (no frame for `ambient`/`ambient+pulse`, no fresh audio for `spectrum`); passed through from the worker |
+| `active` | `display_off` | displays asleep: the enabled devices are held at black (`off_when_display_off`) |
 | `off` | `paused` \| `null` | connected, devices restored: by the pause verdict, or the user chose mode `off` |
 | `degraded` | worker reason (`timeout`, `disconnected`, `io_error`, `protocol_error`, `unsupported_version`, `device_error`, `error`) \| `worker_unresponsive` | re-probing / worker silent ≥ 15 s |
 

@@ -101,6 +101,11 @@ pub struct LedSettings {
     /// the worker must leave alone; sorted, unique, at most 128.
     #[serde(default)]
     pub disabled_devices: Vec<String>,
+    /// Turn the driven LEDs off (black) while every display is powered
+    /// down, and back on when one wakes (default on). The daemon runs its
+    /// display power helper while this and `enabled` are on.
+    #[serde(default = "default_true")]
+    pub off_when_display_off: bool,
 }
 
 impl Default for LedSettings {
@@ -111,11 +116,18 @@ impl Default for LedSettings {
             brightness: BRIGHTNESS_DEFAULT,
             rate_hz: RATE_DEFAULT_HZ,
             disabled_devices: Vec::new(),
+            off_when_display_off: true,
         }
     }
 }
 
 impl LedSettings {
+    /// LED sync needs the display power verdict (to turn the lights off
+    /// with the displays).
+    pub fn wants_display_power(&self) -> bool {
+        self.enabled && self.off_when_display_off
+    }
+
     /// Daemon-side bounds (the worker re-checks every line it receives).
     pub fn validate(&self) -> Result<()> {
         validate_led_values(
@@ -154,6 +166,9 @@ impl LedSettings {
             devices.dedup();
             next.disabled_devices = devices;
         }
+        if let Some(off) = patch.off_when_display_off {
+            next.off_when_display_off = off;
+        }
         next.validate()?;
         Ok(next)
     }
@@ -169,6 +184,7 @@ pub struct LedPatch {
     pub brightness: Option<u8>,
     pub rate_hz: Option<u8>,
     pub disabled_devices: Option<Vec<String>>,
+    pub off_when_display_off: Option<bool>,
 }
 
 impl LedPatch {
@@ -476,12 +492,17 @@ fn recover_led(raw: &serde_json::Value) -> LedSettings {
     disabled_devices.sort();
     disabled_devices.dedup();
     disabled_devices.truncate(MAX_DISABLED_DEVICES);
+    let off_when_display_off = object
+        .get("off_when_display_off")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(defaults.off_when_display_off);
     LedSettings {
         enabled,
         mode,
         brightness,
         rate_hz,
         disabled_devices,
+        off_when_display_off,
     }
 }
 
@@ -917,8 +938,11 @@ mod tests {
                     "0123456789abcdef".into(),
                     "ffffffffffffffff".into(),
                 ]),
+                off_when_display_off: Some(false),
             })
             .unwrap();
+        assert!(!next.off_when_display_off);
+        assert!(LedSettings::default().off_when_display_off, "default on");
         assert_eq!(
             next.disabled_devices,
             vec![

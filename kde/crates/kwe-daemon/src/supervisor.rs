@@ -1222,7 +1222,9 @@ impl SupervisorRuntime {
                 .map(|worker| worker.socket.clone())
                 .unwrap_or_default(),
         );
-        display_power.set_enabled(settings_store.pause_when_display_off());
+        display_power.set_enabled(
+            settings_store.pause_when_display_off() || settings_store.led().wants_display_power(),
+        );
         let mut led = LedManager::new(config.led_worker.clone(), settings_store.led().clone());
         led.set_state_dir(&config.state_dir);
         let led_canvas = CanvasStore::open(&config.state_dir);
@@ -1450,14 +1452,16 @@ impl SupervisorRuntime {
         let next = self.settings_store.led().patched(patch)?;
         if self.settings_store.set_led(next.clone())? {
             eprintln!(
-                "event=led.settings enabled={} mode={} brightness={} rate_hz={} disabled_devices={}",
+                "event=led.settings enabled={} off_when_display_off={} mode={} brightness={} rate_hz={} disabled_devices={}",
                 next.enabled,
+                next.off_when_display_off,
                 next.mode.as_str(),
                 next.brightness,
                 next.rate_hz,
                 next.disabled_devices.len()
             );
             self.led.set_settings(next.clone());
+            self.sync_display_power_detector();
         }
         Ok(next)
     }
@@ -1482,7 +1486,7 @@ impl SupervisorRuntime {
         let frame = self.active.as_ref().map(|worker| worker.frame_path.clone());
         self.led.set_frame(frame.as_deref());
         let paused = self.effective_render_pause();
-        self.led.set_paused(paused);
+        self.led.set_verdicts(paused, self.displays_asleep);
         self.led.tick();
         self.config
             .led_audio_demand
@@ -1515,12 +1519,22 @@ impl SupervisorRuntime {
     /// display power helper.
     fn set_pause_when_display_off(&mut self, enabled: bool) -> Result<bool> {
         self.settings_store.set_pause_when_display_off(enabled)?;
+        self.sync_display_power_detector();
+        self.sync_render_pause();
+        Ok(self.settings_store.pause_when_display_off())
+    }
+
+    /// The display power helper runs while anything consumes its verdict:
+    /// the F4 pause policy, or LED sync turning the lights off with the
+    /// displays. No detector → no verdict (a stale "asleep" must not
+    /// survive its consumers being switched off and on again).
+    fn sync_display_power_detector(&mut self) {
+        let enabled = self.settings_store.pause_when_display_off()
+            || self.settings_store.led().wants_display_power();
         self.display_power.set_enabled(enabled);
         if !enabled {
             self.displays_asleep = false;
         }
-        self.sync_render_pause();
-        Ok(self.settings_store.pause_when_display_off())
     }
 
     #[cfg(test)]
@@ -4284,12 +4298,20 @@ mod tests {
         );
         assert!(!runtime.status().render_paused);
 
-        // Asleep again, then the policy goes off: resumes and drops the
-        // verdict.
+        // Asleep again, then the policy goes off: resumes. The verdict is
+        // kept while LED sync still consumes it (lights off with the
+        // displays) and dropped once nothing does.
         let _ = runtime.display_power_report_for_test(true);
         assert!(runtime.status().render_paused);
         assert!(!runtime.set_pause_when_display_off(false).unwrap());
         assert!(!runtime.status().render_paused);
+        assert!(runtime.status().displays_asleep);
+        runtime
+            .set_led_settings(&LedPatch {
+                off_when_display_off: Some(false),
+                ..LedPatch::default()
+            })
+            .unwrap();
         assert!(!runtime.status().displays_asleep);
 
         runtime.stop_all(false);
@@ -4862,15 +4884,30 @@ mod tests {
                 ..ConfigPatch::default()
             })
         );
-        // Displays asleep (F4) pauses too.
+        // Displays asleep: the LEDs go black (one blackout line, no
+        // hand-back through mode off even with the F4 pause on), and come
+        // back on wake.
         runtime.set_pause_when_display_off(true).unwrap();
         let _ = runtime.display_power_report_for_test(true);
         runtime.sync_led();
-        assert_eq!(led_stdin(&led_worker, 5)[4], off);
+        assert_eq!(
+            led_stdin(&led_worker, 5)[4],
+            Control::Config(ConfigPatch {
+                blackout: Some(true),
+                ..ConfigPatch::default()
+            })
+        );
         let _ = runtime.display_power_report_for_test(false);
 
         // settings.set led.* is live: one led_config, persisted.
         runtime.sync_led();
+        assert_eq!(
+            led_stdin(&led_worker, 6)[5],
+            Control::Config(ConfigPatch {
+                blackout: Some(false),
+                ..ConfigPatch::default()
+            })
+        );
         let settings = runtime
             .set_led_settings(&LedPatch {
                 rate_hz: Some(5),

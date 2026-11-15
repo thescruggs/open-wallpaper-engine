@@ -190,7 +190,8 @@ private:
     static QString validate(const QJsonObject &patch) {
         static const QStringList fields{QStringLiteral("enabled"), QStringLiteral("mode"),
                                         QStringLiteral("brightness"), QStringLiteral("rate_hz"),
-                                        QStringLiteral("disabled_devices")};
+                                        QStringLiteral("disabled_devices"),
+                                        QStringLiteral("off_when_display_off")};
         if (patch.isEmpty())
             return QStringLiteral("settings.set needs at least one of ...");
         for (auto it = patch.begin(); it != patch.end(); ++it) {

@@ -96,6 +96,10 @@ ColumnLayout {
                      title: qsTr("OpenRGB's SDK server is not running"),
                      detail: qsTr("LED sync is optional. To use it, open OpenRGB and choose SDK Server → Start Server, or start OpenRGB with “openrgb --server”. LED sync connects by itself once the server is running.") };
         case "active":
+            if (reason === "display_off")
+                return { icon: "media-playback-pause", busy: false, checkAgain: false,
+                         title: qsTr("Lights off while the displays are off"),
+                         detail: qsTr("Your devices are dark and light up again when a display wakes.") };
             if (reason === "waiting_for_source")
                 return { icon: "dialog-information", busy: false, checkAgain: false,
                          title: ledSync.mode === "spectrum" ? qsTr("Connected to OpenRGB — waiting for audio")
@@ -344,6 +348,17 @@ ColumnLayout {
             Controls.ToolTip.visible: hovered
             Controls.ToolTip.text: Accessible.description
             onValueModified: ledSync.setRateHz(value)
+        }
+
+        Controls.CheckBox {
+            Kirigami.FormData.label: qsTr("Displays off:")
+            text: qsTr("Turn the lights off too")
+            checked: ledSync.offWhenDisplayOff
+            Accessible.name: qsTr("Turn the lights off while the displays are off")
+            Accessible.description: qsTr("When every display powers down, synced devices go dark. They light up again when a display wakes.")
+            Controls.ToolTip.visible: hovered
+            Controls.ToolTip.text: Accessible.description
+            onToggled: ledSync.setOffWhenDisplayOff(checked)
         }
     }
 

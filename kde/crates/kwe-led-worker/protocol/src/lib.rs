@@ -161,6 +161,10 @@ pub struct ConfigPatch {
     pub rate_hz: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled_devices: Option<Vec<String>>,
+    /// Blackout (displays asleep): while `true` and the mode is not `off`,
+    /// every enabled device is taken and held at black, source or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blackout: Option<bool>,
 }
 
 impl ConfigPatch {
@@ -201,6 +205,9 @@ impl ConfigPatch {
         }
         if newer.disabled_devices.is_some() {
             self.disabled_devices = newer.disabled_devices;
+        }
+        if newer.blackout.is_some() {
+            self.blackout = newer.blackout;
         }
     }
 
@@ -271,6 +278,8 @@ struct ConfigLine {
     rate_hz: Option<u8>,
     #[serde(default)]
     disabled_devices: Option<Vec<String>>,
+    #[serde(default)]
+    blackout: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -434,6 +443,7 @@ pub fn decode_control(bytes: &[u8]) -> Result<Control, ControlError> {
                 brightness: line.brightness,
                 rate_hz: line.rate_hz,
                 disabled_devices: line.disabled_devices,
+                blackout: line.blackout,
             };
             patch.validate()?;
             Ok(Control::Config(patch))
@@ -909,6 +919,7 @@ mod tests {
             brightness: Some(40),
             rate_hz: Some(20),
             disabled_devices: Some(vec!["0123456789abcdef".into()]),
+            blackout: Some(true),
         };
         let bytes = encode_config(&patch).unwrap();
         assert_eq!(decode_control(&bytes).unwrap(), Control::Config(patch));

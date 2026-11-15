@@ -102,6 +102,9 @@ pub const OFF_TICK: Duration = Duration::from_secs(1);
 pub const TICK_BUDGET: Duration = Duration::from_millis(500);
 /// Status `reason` on `active` while no device is driven.
 pub const WAITING_FOR_SOURCE: &str = "waiting_for_source";
+/// Status `reason` while state is `active` and the blackout holds the
+/// devices at black (displays asleep).
+pub const DISPLAY_OFF: &str = "display_off";
 /// An audio frame older than this counts as silence.
 pub const AUDIO_FRESH: Duration = Duration::from_millis(500);
 /// Unchanged colours are re-sent at most this often (keeps devices in sync
@@ -190,6 +193,9 @@ pub struct Settings {
     pub brightness: u8,
     pub rate_hz: u8,
     pub disabled: BTreeSet<String>,
+    /// Displays asleep: hold every enabled device at black (unless the
+    /// mode is `off`), whatever the source does.
+    pub blackout: bool,
 }
 
 impl Default for Settings {
@@ -199,6 +205,7 @@ impl Default for Settings {
             brightness: kwe_led_protocol::BRIGHTNESS_DEFAULT,
             rate_hz: kwe_led_protocol::RATE_DEFAULT_HZ,
             disabled: BTreeSet::new(),
+            blackout: false,
         }
     }
 }
@@ -217,6 +224,9 @@ impl Settings {
         }
         if let Some(list) = patch.disabled_devices {
             self.disabled = list.into_iter().collect();
+        }
+        if let Some(b) = patch.blackout {
+            self.blackout = b;
         }
     }
 
@@ -629,6 +639,9 @@ pub struct Engine {
     /// An identify took devices over while not driving: they are released
     /// when it ends unless driving starts right then.
     identify_took: bool,
+    /// The last completed blackout tick sent (or held) black on every
+    /// driven device: the tick rate can drop to keepalives.
+    blackout_dark: bool,
     smoothers: HashMap<String, Smoother>,
     last_sent: HashMap<String, (Instant, Vec<Rgb>)>,
     state: State,
@@ -687,6 +700,7 @@ impl Engine {
             canvas_stale: 0,
             identify: None,
             identify_took: false,
+            blackout_dark: false,
             smoothers: HashMap::new(),
             last_sent: HashMap::new(),
             state: State::Connecting,
@@ -903,6 +917,12 @@ impl Engine {
         true
     }
 
+    /// The blackout is in force: requested and the mode is not `off` (in
+    /// mode `off` the devices stay on the user's own lighting).
+    fn blackout(&self) -> bool {
+        self.settings.blackout && self.settings.mode != Mode::Off
+    }
+
     fn identifying(&self, now: Instant) -> bool {
         self.identify.as_ref().is_some_and(|i| now < i.until)
     }
@@ -989,6 +1009,8 @@ impl Engine {
                 let until = self.identify.as_ref().map_or(tick_start, |i| i.until);
                 (tick_start + self.settings.tick_interval()).min(until)
             }
+            // Blackout settled: only keepalives are left to send.
+            Conn::Up(_) if self.blackout() && self.blackout_dark => tick_start + OFF_TICK,
             Conn::Up(_) if self.driving => tick_start + self.settings.tick_interval(),
             Conn::Up(_) => tick_start + IDLE_TICK,
         }
@@ -1085,6 +1107,8 @@ impl Engine {
     fn connected_state(&mut self, now: Instant) {
         if self.settings.mode == Mode::Off {
             self.set_state(now, State::Off, None);
+        } else if self.blackout() && !self.identifying(now) {
+            self.set_state(now, State::Active, Some(DISPLAY_OFF));
         } else if self.driving || self.identifying(now) {
             self.set_state(now, State::Active, None);
         } else {
@@ -1271,7 +1295,9 @@ impl Engine {
             return;
         }
 
-        if matches!(self.settings.mode, Mode::Ambient | Mode::AmbientPulse) {
+        // No frame reads during a blackout (nothing is shown); the first
+        // tick after it reads again before `drive` judges the source.
+        if matches!(self.settings.mode, Mode::Ambient | Mode::AmbientPulse) && !self.blackout() {
             self.read_frame(now);
         }
         // Without sound ambient+pulse eases to steady ambient instead of the
@@ -1390,6 +1416,9 @@ impl Engine {
         if !identifying {
             self.identify = None;
         }
+        let blackout = self.blackout();
+        self.blackout_dark = false;
+        let mut all_dark = true;
         let present = self.source_now(now);
         if !present {
             self.live_since = None;
@@ -1405,6 +1434,11 @@ impl Engine {
             if !self.driving {
                 self.identify_took = true;
             }
+        } else if blackout {
+            // Displays asleep: take and hold every enabled device at black,
+            // source or not, with no dwell (nothing is being shown anyway).
+            self.driving = true;
+            self.identify_took = false;
         } else {
             if self.driving {
                 if !self.source_live(now) {
@@ -1556,6 +1590,9 @@ impl Engine {
             };
             let normal = if !self.driving {
                 None
+            } else if blackout {
+                // Eases to black from whatever was showing.
+                Some((vec![BLACK; leds], AMBIENT_TAUS))
             } else {
                 match (mode, grid) {
                     (Mode::Spectrum, _) => {
@@ -1621,6 +1658,7 @@ impl Engine {
                     apply_brightness(c, self.settings.brightness).to_rgb()
                 })
                 .collect();
+            all_dark &= out.iter().all(|c| *c == Rgb::default());
             if let Some((t, prev)) = self.last_sent.get(slot)
                 && *prev == out
                 && now.saturating_duration_since(*t) < KEEPALIVE
@@ -1637,6 +1675,7 @@ impl Engine {
                 Err(e) => device_error(&mut self.counters, &mut self.log, now, id, "update", &e),
             }
         }
+        self.blackout_dark = blackout && all_dark;
         Ok(())
     }
 

@@ -355,6 +355,15 @@ private slots:
         QTRY_COMPARE(m_daemon.sets.size(), 2);
         QCOMPARE(m_daemon.sets.at(1).value(QStringLiteral("led")).toObject(),
                  (QJsonObject{{QStringLiteral("rate_hz"), 20}}));
+        // Lights-off-with-the-displays: default on, sent at once.
+        QTRY_VERIFY(!client.busy());
+        QVERIFY(client.offWhenDisplayOff());
+        client.setOffWhenDisplayOff(false);
+        QTRY_COMPARE(m_daemon.sets.size(), 3);
+        QCOMPARE(m_daemon.sets.at(2).value(QStringLiteral("led")).toObject(),
+                 (QJsonObject{{QStringLiteral("off_when_display_off"), false}}));
+        QTRY_VERIFY(!client.busy());
+        QVERIFY(!client.offWhenDisplayOff());
     }
 
     void deviceToggleReplacesTheWholeListKeepingUnknownIds() {

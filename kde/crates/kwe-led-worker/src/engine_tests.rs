@@ -1447,3 +1447,87 @@ fn identify_of_a_part_lights_only_its_range() {
     assert!(k[..4].iter().all(|x| near(*x, dim, 1)), "{k:?}");
     fs::remove_dir_all(dir).ok();
 }
+
+// ---------------------------------------------------------------------------
+// Blackout (displays asleep).
+// ---------------------------------------------------------------------------
+
+fn blackout(e: &mut Engine, on: bool) {
+    e.apply_config(ConfigPatch {
+        blackout: Some(on),
+        ..ConfigPatch::default()
+    });
+}
+
+/// Blackout fades a driven ambient setup to black, keeps the devices (no
+/// hand-back to the user's lighting), and wake resumes the wallpaper
+/// colours without a new takeover.
+#[test]
+fn blackout_holds_black_and_wake_resumes_without_a_new_takeover() {
+    let dir = temp_dir("blackout");
+    let frame = dir.join("frame");
+    let _writer = solid_frame(&frame, [255, 40, 40]);
+    let mut r = Rig::new(Mode::Ambient, Some(frame));
+    let original = r.modes();
+    r.run_until(3.0, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    assert!(brightest(&r.stub) > 100, "lit before the blackout");
+    let taken = r.modes();
+    assert_ne!(taken, original, "devices are driven");
+    let takes = r.count(0, packet_id::SET_CUSTOM_MODE);
+
+    blackout(&mut r.e, true);
+    r.run_until(7.0, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(brightest(&r.stub), 0, "black while the displays sleep");
+    assert_eq!(r.modes(), taken, "still controlled, not handed back");
+    let st = r.e.status(r.now, 0);
+    assert_eq!(st.state, State::Active);
+    assert_eq!(st.reason.as_deref(), Some(DISPLAY_OFF));
+    // Settled: the tick rate drops to keepalives.
+    assert_eq!(r.e.next_tick(r.now), r.now + OFF_TICK);
+
+    blackout(&mut r.e, false);
+    r.run_until(10.0, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    assert!(brightest(&r.stub) > 100, "lit again after wake");
+    assert_eq!(r.count(0, packet_id::SET_CUSTOM_MODE), takes, "no retake");
+    assert_eq!(r.e.status(r.now, 0).reason, None);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Blackout needs no source: it takes the devices at once and holds black;
+/// ending it without a source gives them back.
+#[test]
+fn blackout_without_a_source_takes_then_gives_back() {
+    let mut r = Rig::new(Mode::Ambient, None);
+    let original = r.modes();
+    r.run_until(1.0, |_, _, _| {});
+    assert_eq!(
+        r.settled_modes(),
+        original,
+        "nothing taken without a source"
+    );
+
+    blackout(&mut r.e, true);
+    r.run_until(2.0, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    assert_ne!(r.modes(), original, "taken for the blackout");
+    assert_eq!(brightest(&r.stub), 0);
+
+    blackout(&mut r.e, false);
+    r.run_until(3.0, |_, _, _| {});
+    assert!(r.wait_modes(&original), "given back after wake");
+}
+
+/// Mode `off` means "leave my lighting alone": a blackout takes nothing.
+#[test]
+fn blackout_in_mode_off_leaves_the_devices_alone() {
+    let mut r = Rig::new(Mode::Off, None);
+    let original = r.modes();
+    blackout(&mut r.e, true);
+    r.run_until(2.0, |_, _, _| {});
+    assert_eq!(r.settled_modes(), original);
+    assert_eq!(r.count(0, packet_id::SET_CUSTOM_MODE), 0);
+    assert_eq!(r.e.status(r.now, 0).state, State::Off);
+}

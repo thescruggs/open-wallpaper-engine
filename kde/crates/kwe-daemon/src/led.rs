@@ -365,6 +365,11 @@ pub struct LedManager {
     config: Option<LedWorkerConfig>,
     settings: LedSettings,
     paused: bool,
+    /// Every display is powered down (the supervisor's F4 verdict).
+    display_off: bool,
+    /// The effective `(mode, blackout)` the worker was last given (spawn
+    /// arguments or a queued `led_config`); only a change sends a line.
+    sent: (Mode, bool),
     frame: Option<PathBuf>,
     /// Canvas C1b: the canvas file the worker should map with (`None` = no
     /// canvas); sent after every spawn and on every change.
@@ -434,8 +439,10 @@ impl LedManager {
         let next_spawn_at = settings.enabled.then(Instant::now);
         Self {
             config,
+            sent: (settings.mode, false),
             settings,
             paused: false,
+            display_off: false,
             frame: None,
             canvas: None,
             running: None,
@@ -467,12 +474,43 @@ impl LedManager {
         self.saved_modes = Some(state_dir.join(SAVED_MODES_FILE));
     }
 
-    /// The mode the worker should run: `off` while paused.
+    /// The displays are asleep and the setting turns the LEDs off for it:
+    /// the worker holds every driven device at black.
+    fn blackout(&self) -> bool {
+        self.display_off && self.settings.off_when_display_off
+    }
+
+    /// The pause verdict hands the devices back to the user's lighting. A
+    /// blackout wins over it: the lights stay off, not handed back.
+    fn pause_holds(&self) -> bool {
+        self.paused && !self.blackout()
+    }
+
+    /// The mode the worker should run: `off` while the pause holds.
     fn effective_mode(&self) -> Mode {
-        if self.paused {
+        if self.pause_holds() {
             Mode::Off
         } else {
             self.settings.mode
+        }
+    }
+
+    /// Sends the worker whatever changed in the effective `(mode,
+    /// blackout)` pair as ONE `led_config` line, so a pause and a blackout
+    /// arriving together never hand the devices back in between.
+    fn push_effective(&mut self, mut patch: ConfigPatch) {
+        let current = (self.effective_mode(), self.blackout());
+        if current.0 != self.sent.0 {
+            patch.mode = Some(current.0);
+        }
+        if current.1 != self.sent.1 {
+            patch.blackout = Some(current.1);
+        }
+        if self.running.is_some() {
+            self.sent = current;
+        }
+        if !patch.is_empty() {
+            self.queue_config(patch);
         }
     }
 
@@ -532,7 +570,7 @@ impl LedManager {
             self.audio_live_at = None;
             return;
         }
-        if !self.paused && self.worker_connected(now) {
+        if !self.paused && !self.blackout() && self.worker_connected(now) {
             self.audio_live_at = Some(now);
             if !self.audio_demand {
                 eprintln!("event=led.audio_demand demand=true");
@@ -546,7 +584,9 @@ impl LedManager {
         if self.audio_demand && !held {
             eprintln!(
                 "event=led.audio_demand demand=false why={}",
-                if self.paused {
+                if self.blackout() {
+                    "display_off"
+                } else if self.paused {
                     "paused"
                 } else {
                     "not_connected"
@@ -561,6 +601,7 @@ impl LedManager {
     pub fn consumes_audio(&self) -> bool {
         self.wants_audio()
             && !self.paused
+            && !self.blackout()
             && self
                 .running
                 .as_ref()
@@ -587,9 +628,6 @@ impl LedManager {
             return;
         }
         let mut patch = ConfigPatch::default();
-        if previous.mode != self.settings.mode && !self.paused {
-            patch.mode = Some(self.settings.mode);
-        }
         if previous.brightness != self.settings.brightness {
             patch.brightness = Some(self.settings.brightness);
         }
@@ -599,27 +637,41 @@ impl LedManager {
         if previous.disabled_devices != self.settings.disabled_devices {
             patch.disabled_devices = Some(self.settings.disabled_devices.clone());
         }
-        if !patch.is_empty() {
-            self.queue_config(patch);
-        }
+        // Mode and `off_when_display_off` reach the worker as the
+        // effective pair.
+        self.push_effective(patch);
     }
 
     /// F3/F4 pause verdict: while paused the worker runs mode `off`
     /// (devices back on the user's own lighting); resume restores the
     /// configured mode. Level-triggered: only a change sends a line.
+    #[cfg(test)]
     pub fn set_paused(&mut self, paused: bool) {
-        if self.paused == paused {
+        self.set_verdicts(paused, self.display_off);
+    }
+
+    /// Display power verdict: while every display is powered down (and
+    /// `off_when_display_off` is on) the worker holds the driven devices
+    /// at black; wake resumes the configured mode.
+    #[cfg(test)]
+    pub fn set_display_off(&mut self, display_off: bool) {
+        self.set_verdicts(self.paused, display_off);
+    }
+
+    /// Both verdicts at once (they usually change together when the
+    /// displays sleep or wake): one merged line, level-triggered.
+    pub fn set_verdicts(&mut self, paused: bool, display_off: bool) {
+        if self.paused == paused && self.display_off == display_off {
             return;
         }
         self.paused = paused;
+        self.display_off = display_off;
         eprintln!(
-            "event=led.pause paused={paused} mode={}",
-            self.effective_mode().as_str()
+            "event=led.pause paused={paused} display_off={display_off} mode={} blackout={}",
+            self.effective_mode().as_str(),
+            self.blackout()
         );
-        self.queue_config(ConfigPatch {
-            mode: Some(self.effective_mode()),
-            ..ConfigPatch::default()
-        });
+        self.push_effective(ConfigPatch::default());
     }
 
     /// The active renderer's frame file (`None` = no renderer live).
@@ -683,7 +735,7 @@ impl LedManager {
         }
         // The worker ignores identify in mode `off` (LED_PROTOCOL_V1.md
         // §Identify), so say why instead of answering `sent`.
-        if self.paused {
+        if self.pause_holds() {
             return Err(IdentifyRefusal::Paused);
         }
         let Some(running) = self.running.as_mut() else {
@@ -893,7 +945,8 @@ impl LedManager {
             State::Active => ("active", latest.reason.clone()),
             State::Off => (
                 "off",
-                (self.paused && self.settings.mode != Mode::Off).then(|| "paused".to_string()),
+                (self.pause_holds() && self.settings.mode != Mode::Off)
+                    .then(|| "paused".to_string()),
             ),
             State::Degraded => (
                 "degraded",
@@ -1324,6 +1377,9 @@ impl LedManager {
         if let Some(path) = &self.saved_modes {
             command.arg("--saved-modes").arg(path);
         }
+        if self.blackout() {
+            command.arg("--blackout");
+        }
         for id in &self.settings.disabled_devices {
             command.arg("--disable-device").arg(id);
         }
@@ -1413,6 +1469,7 @@ impl LedManager {
         };
         flush(&mut running, &mut self.tee);
         self.running = Some(running);
+        self.sent = (self.effective_mode(), self.blackout());
         // The new worker adopts the saved-modes file itself.
         self.restore_owed = false;
         Ok(())
