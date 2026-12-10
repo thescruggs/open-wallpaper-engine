@@ -56,6 +56,11 @@ const DEFINITIONS_FILE: &str = "playlists-v1.json";
 /// failing entry-change must never become an apply storm.
 const APPLY_BACKOFF_BASE: Duration = Duration::from_millis(1000);
 const APPLY_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Consecutive `ApplyError::PromotionFailed` outcomes for one entry before
+/// the session skips it. The retries ride the normal backoff (1 s, 2 s), so
+/// a renderer that cannot start costs about 3 s of last-good-frame instead
+/// of the entry's whole slot.
+const PROMOTION_SKIP_STRIKES: u32 = 3;
 /// The apply worker's request/completion queue bound (Finding 2): at most
 /// one apply is ever queued or in flight — a second dispatch busy-skips.
 const APPLY_QUEUE_CAPACITY: usize = 1;
@@ -373,6 +378,19 @@ struct SessionRuntime {
     /// `reset_apply` (a playlist switch/deactivation deserves a fresh
     /// evaluation).
     gate_refused_ids: BTreeSet<String>,
+    /// Wallpaper ids whose renderer failed to promote
+    /// `PROMOTION_SKIP_STRIKES` times in a row in THIS session
+    /// (`ApplyError::PromotionFailed`: refused, rolled back, or timed out).
+    /// Excluded through `unavailable_for` like `gate_refused_ids`, so the
+    /// playlist advances instead of holding the last good frame and
+    /// retrying for the entry's whole slot. The supervisor does not
+    /// quarantine a refusal (exit 73/74), so without this nothing ever
+    /// routes around such an entry. Session-scoped because the cause can
+    /// be environmental: cleared by `reset_apply` and by a daemon restart.
+    promotion_skipped_ids: BTreeSet<String>,
+    /// The entry currently accumulating promotion failures and its
+    /// consecutive count; any other outcome for the session clears it.
+    promotion_strikes: Option<(String, u32)>,
     /// The wallpaper the session last applied successfully (or satisfied
     /// itself was live). Distinguishes the session's OWN stale renderer
     /// from a foreign (user) one: the session displaces its own stale
@@ -432,6 +450,8 @@ impl SessionRuntime {
             valid_ids: config.valid_ids,
             quarantined_ids: BTreeSet::new(),
             gate_refused_ids: BTreeSet::new(),
+            promotion_skipped_ids: BTreeSet::new(),
+            promotion_strikes: None,
             applied_wallpaper: None,
             apply_failures: 0,
             next_apply_retry: Instant::now(),
@@ -525,6 +545,7 @@ impl SessionRuntime {
                     // crash-quarantined one — see `gate_refused_ids`'s doc
                     // comment.
                     || self.gate_refused_ids.contains(*id)
+                    || self.promotion_skipped_ids.contains(*id)
             })
             .cloned()
             .collect();
@@ -695,6 +716,7 @@ impl SessionRuntime {
             match result {
                 Ok(_) => {
                     self.applied_wallpaper = Some(wallpaper_id.clone());
+                    self.promotion_strikes = None;
                     self.reset_backoff();
                     eprintln!("event=playlist.assigned wallpaper_id={wallpaper_id}");
                 }
@@ -727,7 +749,24 @@ impl SessionRuntime {
                         missing.join(",")
                     );
                 }
+                // This entry's renderer never went live. Retry on the
+                // normal backoff, but only `PROMOTION_SKIP_STRIKES` times:
+                // after that the entry is excluded and the playlist
+                // advances (see `promotion_skipped_ids`).
+                Err(ApplyError::PromotionFailed(detail))
+                    if self.promotion_strike(&wallpaper_id) >= PROMOTION_SKIP_STRIKES =>
+                {
+                    self.promotion_strikes = None;
+                    self.promotion_skipped_ids.insert(wallpaper_id.clone());
+                    self.reset_backoff();
+                    eprintln!(
+                        "event=playlist.entry_skipped wallpaper_id={wallpaper_id} reason=promotion_failed failures={PROMOTION_SKIP_STRIKES} detail={detail}"
+                    );
+                }
                 Err(error) => {
+                    if !matches!(error, ApplyError::PromotionFailed(_)) {
+                        self.promotion_strikes = None;
+                    }
                     self.apply_failures = self.apply_failures.saturating_add(1);
                     let delay = apply_backoff(self.apply_failures);
                     self.next_apply_retry = Instant::now() + delay;
@@ -741,6 +780,17 @@ impl SessionRuntime {
             }
         }
         self.apply_completions = Some(completions);
+    }
+
+    /// Counts one more consecutive promotion failure for `wallpaper_id` and
+    /// returns the new count; a different entry restarts the count at 1.
+    fn promotion_strike(&mut self, wallpaper_id: &str) -> u32 {
+        let count = match &self.promotion_strikes {
+            Some((id, count)) if id == wallpaper_id => count.saturating_add(1),
+            _ => 1,
+        };
+        self.promotion_strikes = Some((wallpaper_id.to_string(), count));
+        count
     }
 
     /// Hands one apply request to the worker (bound queue of 1, busy-skip):
@@ -792,6 +842,8 @@ impl SessionRuntime {
         self.applied_wallpaper = None;
         self.reset_backoff();
         self.gate_refused_ids.clear();
+        self.promotion_skipped_ids.clear();
+        self.promotion_strikes = None;
     }
 
     /// Activation takeover: activation is an explicit user action, so the
@@ -1598,6 +1650,9 @@ mod tests {
         /// behavior, not the gate's own classification — that is already
         /// covered by `apply.rs`'s `scene_capability_gate` tests).
         gate_refused: Arc<Mutex<BTreeSet<String>>>,
+        /// Wallpaper ids whose renderer never promotes
+        /// (`ApplyError::PromotionFailed` on every attempt).
+        promotion_failing: Arc<Mutex<BTreeSet<String>>>,
     }
 
     impl RecordingLane {
@@ -1608,6 +1663,7 @@ mod tests {
                 remaining_busy: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 remaining_yielded: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 gate_refused: Arc::new(Mutex::new(BTreeSet::new())),
+                promotion_failing: Arc::new(Mutex::new(BTreeSet::new())),
             }
         }
 
@@ -1620,6 +1676,15 @@ mod tests {
         /// Always refuses `ids` with `ApplyError::CapabilityGate` (SR-1c2).
         fn gate_refusing(self, ids: &[&str]) -> Self {
             self.gate_refused
+                .lock()
+                .unwrap()
+                .extend(ids.iter().map(|id| id.to_string()));
+            self
+        }
+
+        /// Always fails `ids` with `ApplyError::PromotionFailed`.
+        fn promotion_failing(self, ids: &[&str]) -> Self {
+            self.promotion_failing
                 .lock()
                 .unwrap()
                 .extend(ids.iter().map(|id| id.to_string()));
@@ -1668,6 +1733,16 @@ mod tests {
                     missing: vec!["fake.missing.capability".into()],
                     inspection_reason: None,
                 });
+            }
+            if self
+                .promotion_failing
+                .lock()
+                .unwrap()
+                .contains(&wallpaper_id)
+            {
+                return Err(ApplyError::PromotionFailed(
+                    "renderer did not promote (exit_code_73)".into(),
+                ));
             }
             if self
                 .remaining_failures
@@ -2555,6 +2630,42 @@ mod tests {
         assert!(
             status.unavailable_ids.iter().any(|id| id == "1"),
             "a gate-refused entry must show up as unavailable: {status:?}"
+        );
+    }
+
+    /// An entry whose renderer never promotes is retried on the normal
+    /// backoff exactly `PROMOTION_SKIP_STRIKES` times, then excluded so the
+    /// playlist advances instead of holding the last good frame for the
+    /// entry's whole slot (the 2026-12-09 "Rainy Day" freeze).
+    #[test]
+    fn entry_that_never_promotes_is_skipped_after_three_strikes() {
+        let (_service, supervisor) = idle_supervisor();
+        let lane = RecordingLane::new().promotion_failing(&["1"]);
+        let session = PlaylistSessionService::start(config_with(
+            temporary_state_dir("promotion-skip"),
+            &["1", "2", "3"],
+            supervisor,
+            None,
+            Some(Arc::new(lane.clone())),
+        ));
+        let handle = session.handle();
+        handle.put(daily_playlist()).unwrap();
+        handle.activate(Some("daily".into())).unwrap();
+
+        // Attempts at 0 s, +1 s, +2 s, then entry 2 applies.
+        let (_, wallpaper_id, _) = wait_for_apply(&lane, "2");
+        assert_eq!(wallpaper_id, "2", "the failing entry 1 must be skipped");
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            lane.calls().iter().filter(|(_, id, _)| id == "1").count(),
+            PROMOTION_SKIP_STRIKES as usize,
+            "entry 1 must be attempted exactly three times: {:?}",
+            lane.calls()
+        );
+        let status = handle.status().unwrap();
+        assert!(
+            status.unavailable_ids.iter().any(|id| id == "1"),
+            "a skipped entry must show up as unavailable: {status:?}"
         );
     }
 

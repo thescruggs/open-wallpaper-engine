@@ -2855,7 +2855,36 @@ pub(crate) fn env_allowlist(
     home: &Path,
     video_audio: bool,
 ) -> Vec<(String, String)> {
-    env_allowlist_with_runtime(kind, home, video_audio, std::env::var_os("XDG_RUNTIME_DIR"))
+    let mut entries =
+        env_allowlist_with_runtime(kind, home, video_audio, std::env::var_os("XDG_RUNTIME_DIR"));
+    entries.extend(wayland_display_entry(
+        kind,
+        std::env::var_os("WAYLAND_DISPLAY"),
+    ));
+    entries
+}
+
+/// The web worker's CEF runs the Wayland ozone platform, and libwayland
+/// falls back to `wayland-0` when WAYLAND_DISPLAY is unset. The session's
+/// compositor socket is not always that name (KWin took `wayland-1` on the
+/// maintainer's session), and then every web worker exits 73 at browser
+/// init. Forward the daemon's own value to the web kind only: no other
+/// worker connects to the compositor.
+fn wayland_display_entry(
+    kind: RendererKind,
+    wayland_display: Option<OsString>,
+) -> Option<(String, String)> {
+    if kind != RendererKind::Web {
+        return None;
+    }
+    let value = wayland_display?;
+    if value.is_empty() {
+        return None;
+    }
+    Some((
+        "WAYLAND_DISPLAY".to_string(),
+        value.to_string_lossy().into_owned(),
+    ))
 }
 
 /// Every renderer HOME is a daemon-created 0700 directory. Remove it after
@@ -3533,6 +3562,30 @@ mod tests {
             );
             assert!(
                 granted.contains(&("XDG_RUNTIME_DIR".to_string(), "/run/user/1000".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn wayland_display_is_forwarded_to_the_web_kind_only() {
+        let forwarded = wayland_display_entry(RendererKind::Web, Some("wayland-1".into()));
+        assert_eq!(
+            forwarded,
+            Some(("WAYLAND_DISPLAY".to_string(), "wayland-1".to_string()))
+        );
+        // Unset or empty in the daemon: nothing to forward, libwayland's
+        // own default applies.
+        assert_eq!(wayland_display_entry(RendererKind::Web, None), None);
+        assert_eq!(
+            wayland_display_entry(RendererKind::Web, Some("".into())),
+            None
+        );
+        for kind in [RendererKind::Scene, RendererKind::Video, RendererKind::Test] {
+            assert_eq!(
+                wayland_display_entry(kind, Some("wayland-1".into())),
+                None,
+                "kind {} must not see the compositor socket name",
+                kind.as_str()
             );
         }
     }

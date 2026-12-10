@@ -1301,6 +1301,12 @@ pub enum ApplyError {
     DisplayUnavailable(String),
     /// A step of the apply transaction failed (already rolled back).
     Transaction(String),
+    /// The renderer for this wallpaper never reached a live phase (it was
+    /// refused, rolled back, stopped, or timed out). Same `apply_failed`
+    /// wire code and detail shape as `Transaction`; a separate variant so
+    /// the playlist session can tell a failure of THIS entry's renderer
+    /// from a shell/output failure that would hit every entry alike.
+    PromotionFailed(String),
     /// The supervisor refused to start this content because its persisted
     /// failure record is quarantined (three strikes under this build). The
     /// detail is the record's last failure detail; a client that wants to
@@ -1349,6 +1355,7 @@ impl ApplyError {
             ApplyError::ShellUnreachable(_) => "shell_unreachable",
             ApplyError::DisplayUnavailable(_) => "display_unavailable",
             ApplyError::Transaction(_) => "apply_failed",
+            ApplyError::PromotionFailed(_) => "apply_failed",
             ApplyError::Quarantined(_) => "apply_quarantined",
             ApplyError::RestoreFailed(_) => "restore_failed",
             // Deliberately the same wire code as `Incompatible` above (see
@@ -1367,6 +1374,7 @@ impl ApplyError {
             | ApplyError::ShellUnreachable(detail)
             | ApplyError::DisplayUnavailable(detail)
             | ApplyError::Transaction(detail)
+            | ApplyError::PromotionFailed(detail)
             | ApplyError::Quarantined(detail)
             | ApplyError::RestoreFailed(detail) => Some(detail),
             ApplyError::CapabilityGate { detail, .. } => Some(detail),
@@ -2337,13 +2345,13 @@ impl ApplyHandle {
             match promotion_verdict(status.phase, ours, status.last_failure_detail.as_deref()) {
                 Some(Ok(())) => return Ok(()),
                 Some(Err(detail)) => {
-                    return Err(ApplyError::Transaction(format!(
+                    return Err(ApplyError::PromotionFailed(format!(
                         "renderer did not promote ({detail})"
                     )));
                 }
                 None => {
                     if Instant::now() >= deadline {
-                        return Err(ApplyError::Transaction(format!(
+                        return Err(ApplyError::PromotionFailed(format!(
                             "renderer did not promote within {} ms",
                             self.promotion_timeout.as_millis()
                         )));
