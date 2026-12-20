@@ -96,24 +96,76 @@ impl Mode {
 }
 
 /// Settings identifier of a physical device (`disabled_devices`, status
-/// `devices[].id`): FNV-1a 64 over `name NUL vendor NUL serial NUL
-/// location`, as 16 lowercase hex digits — **except that `location` is
-/// left out (hashed as empty) when the device reports a non-empty serial**.
-/// Locations such as `/dev/hidraw3` change on replug/reboot, which would
-/// silently re-enable a device the user disabled; a serial identifies the
-/// unit by itself. Devices without a serial keep the location (it is the
-/// only thing telling two identical units apart), so their ids still change
-/// when the location does. Two units with the same name, vendor and serial
-/// share one id (disabling one disables both).
+/// `devices[].id`, canvas `device`): FNV-1a 64 over `name NUL vendor NUL
+/// serial NUL location`, as 16 lowercase hex digits, where `location` is
 ///
-/// Deterministic across runs, processes, and controller re-ordering.
+/// * left out (hashed as empty) when the device reports a non-empty
+///   serial — a serial identifies the unit by itself;
+/// * otherwise hashed with the number of a `/dev/hidrawN` node removed
+///   ([`stable_location`]). The kernel hands those numbers out in plug
+///   order, so they change on replug/reboot; an id that followed them
+///   silently re-enabled disabled devices and orphaned canvas placements.
+///
+/// Two units with the same name, vendor and serial — or, serial-less, the
+/// same stable location — share one id (disabling one disables both; a
+/// placement applies to both).
+///
+/// Deterministic across runs, processes, and controller re-ordering. Ids
+/// stored before the hidraw number was dropped are recognised by
+/// [`is_legacy_device_id`].
 pub fn device_id(name: &str, vendor: &str, serial: &str, location: &str) -> String {
-    let location = if serial.trim().is_empty() {
-        location
+    if serial.trim().is_empty() {
+        device_key_hash(name, vendor, serial, &stable_location(location))
     } else {
-        ""
+        device_key_hash(name, vendor, serial, "")
+    }
+}
+
+const HIDRAW: &str = "/dev/hidraw";
+
+/// Splits `location` around the number of its first `/dev/hidrawN` node:
+/// `(up to and including "/dev/hidraw", after the digits)`. `None` when
+/// there is no such node or it carries no number.
+fn split_hidraw(location: &str) -> Option<(&str, &str)> {
+    let at = location.find(HIDRAW)? + HIDRAW.len();
+    let (head, tail) = location.split_at(at);
+    let rest = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+    (rest.len() < tail.len()).then_some((head, rest))
+}
+
+/// `location` without the volatile number of a `/dev/hidrawN` node
+/// (`HID: /dev/hidraw21` → `HID: /dev/hidraw`); anything else unchanged.
+pub fn stable_location(location: &str) -> String {
+    match split_hidraw(location) {
+        Some((head, rest)) => format!("{head}{rest}"),
+        None => location.to_owned(),
+    }
+}
+
+/// hidraw numbers tried by [`is_legacy_device_id`] (the kernel's
+/// `HIDRAW_MAX_DEVICES` is 64).
+pub const LEGACY_HIDRAW_NUMBERS: u32 = 256;
+
+/// Whether `id` is an id this device had under the previous derivation,
+/// which hashed a serial-less device's full location: true when the device
+/// has no serial, sits on a `/dev/hidrawN` node, and `id` is the full-key
+/// hash for some node number below [`LEGACY_HIDRAW_NUMBERS`]. Lets stored
+/// ids (canvas, `disabled_devices`) be moved to [`device_id`].
+pub fn is_legacy_device_id(
+    id: &str,
+    name: &str,
+    vendor: &str,
+    serial: &str,
+    location: &str,
+) -> bool {
+    if !serial.trim().is_empty() {
+        return false;
+    }
+    let Some((head, rest)) = split_hidraw(location) else {
+        return false;
     };
-    device_key_hash(name, vendor, serial, location)
+    (0..LEGACY_HIDRAW_NUMBERS)
+        .any(|n| device_key_hash(name, vendor, serial, &format!("{head}{n}{rest}")) == id)
 }
 
 /// FNV-1a 64 over all four key strings (`name NUL vendor NUL serial NUL
@@ -901,9 +953,61 @@ mod tests {
             device_key_hash("Kbd", "Vendor", "SN", "loc"),
             device_key_hash("Kbd", "Vendor", "SN", "loc2")
         );
+        // The hidraw node number changes on replug/reboot and is not part
+        // of the id; the rest of the location still is.
+        let q1 = device_id("Keychron Q1 Max", "Keychron", "", "HID: /dev/hidraw1");
+        assert_eq!(
+            q1,
+            device_id("Keychron Q1 Max", "Keychron", "", "HID: /dev/hidraw21")
+        );
+        assert_eq!(
+            q1,
+            device_key_hash("Keychron Q1 Max", "Keychron", "", "HID: /dev/hidraw")
+        );
+        assert_ne!(
+            q1,
+            device_id("Keychron Q1 Max", "Keychron", "", "USB: /dev/hidraw1")
+        );
+        assert_eq!(stable_location("HID: /dev/hidraw21"), "HID: /dev/hidraw");
+        assert_eq!(stable_location("a /dev/hidraw7, b"), "a /dev/hidraw, b");
+        assert_eq!(stable_location("/dev/hidraw"), "/dev/hidraw");
+        assert_eq!(stable_location("I2C: /dev/i2c-5"), "I2C: /dev/i2c-5");
+        // Ids stored under the old derivation (full location) are
+        // recognised for whatever node number the device has now. Pinned:
+        // a real stored id of this keyboard on hidraw21.
+        let legacy = "a6c142ec961a1e1d";
+        for location in ["HID: /dev/hidraw1", "HID: /dev/hidraw21"] {
+            assert!(is_legacy_device_id(
+                legacy,
+                "Keychron Q1 Max",
+                "Keychron",
+                "",
+                location
+            ));
+        }
+        assert!(!is_legacy_device_id(
+            legacy,
+            "Keychron K0 Max",
+            "Keychron",
+            "",
+            "HID: /dev/hidraw1"
+        ));
+        assert!(!is_legacy_device_id(
+            legacy,
+            "Keychron Q1 Max",
+            "Keychron",
+            "SN",
+            "HID: /dev/hidraw1"
+        ));
+        assert!(!is_legacy_device_id(
+            legacy,
+            "Keychron Q1 Max",
+            "Keychron",
+            "",
+            "elsewhere"
+        ));
         // Pinned values: changing the hash would silently re-enable every
-        // device a user disabled. Serial-less ids are the original
-        // derivation; serial ids hash the location as empty.
+        // device a user disabled. Serial ids hash the location as empty.
         assert_eq!(device_id("", "", "", ""), "d94d12186c0f2fb7");
         assert_eq!(device_key_hash("", "", "", ""), "d94d12186c0f2fb7");
         assert_eq!(

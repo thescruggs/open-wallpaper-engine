@@ -863,6 +863,16 @@ impl LedManager {
         }
     }
 
+    /// The device inventory of the worker's latest status line and when
+    /// that line arrived (`None` until a running worker has reported).
+    pub fn inventory(&self) -> Option<(Instant, &[kwe_led_protocol::DeviceInfo])> {
+        let reader = &self.running.as_ref()?.reader;
+        Some((
+            reader.latest_at?,
+            reader.latest.as_ref()?.devices.as_slice(),
+        ))
+    }
+
     pub fn status(&self) -> LedStatusReport {
         let now = Instant::now();
         let latest = self

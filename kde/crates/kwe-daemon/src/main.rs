@@ -8,6 +8,7 @@ mod grants;
 mod inspect;
 mod led;
 mod led_canvas;
+mod led_ids;
 mod occlusion;
 mod persist;
 mod playlist_session;

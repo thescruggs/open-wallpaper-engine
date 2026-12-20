@@ -232,12 +232,18 @@ serial** (review fixes A). Persist these in settings (`led.disabled_devices`).
 - Stable across processes, restarts, and controller re-ordering (OpenRGB
   indexes are not stable).
 - With a serial: also stable across replug/reboot.
-- **Without a serial the id includes `location`** (e.g. `/dev/hidrawN`,
-  which can change on replug/reboot): such a device then gets a new id and
-  a disabled one comes back enabled. Known limit — without a serial the
-  location is the only thing telling identical units apart.
+- Without a serial the id includes `location`, **minus the number of a
+  `/dev/hidrawN` node** (`HID: /dev/hidraw21` hashes as `HID:
+  /dev/hidraw`): the kernel numbers those nodes in plug order, so the
+  number changes on replug/reboot. Other locations are hashed as reported
+  and can still move the id.
+- Ids stored before the hidraw number was dropped (full location) are
+  recognised by `is_legacy_device_id`; once the worker reports the device,
+  the daemon rewrites them in `led-canvas-v1.json` and
+  `led.disabled_devices` (`event=led.ids_migrated`). A legacy canvas id is
+  left alone when the canvas already has placements under the current id.
 - Units with the same name, vendor and serial (or, serial-less, the same
-  location) share one id: disabling one disables all of them. Internally
+  hidraw-less location) share one id: disabling one disables all of them. Internally
   the worker still drives, remembers and restores each controller
   separately (full key + occurrence in list order).
 - Changed from the L2 derivation for devices with a serial; nothing had

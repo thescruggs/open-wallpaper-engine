@@ -1187,6 +1187,9 @@ struct SupervisorRuntime {
     /// Canvas C1b: `led-canvas-v1.json` in the state directory; its path
     /// reaches the worker through `led_canvas`.
     led_canvas: CanvasStore,
+    /// Arrival time of the worker status line whose inventory the stored
+    /// device ids were last checked against (`migrate_led_ids`).
+    led_ids_checked: Option<Instant>,
 }
 
 impl SupervisorRuntime {
@@ -1252,6 +1255,7 @@ impl SupervisorRuntime {
             displays_asleep: false,
             led,
             led_canvas,
+            led_ids_checked: None,
         }
     }
 
@@ -1476,6 +1480,43 @@ impl SupervisorRuntime {
         Ok(effective)
     }
 
+    /// Moves stored device ids (canvas, `led.disabled_devices`) written
+    /// under the old serial-less derivation to the ids the worker reports
+    /// now (`led_ids`). Checked once per new worker status line; a failed
+    /// write is logged and tried again with the next line.
+    fn migrate_led_ids(&mut self) {
+        let Some((at, devices)) = self.led.inventory() else {
+            return;
+        };
+        if self.led_ids_checked == Some(at) {
+            return;
+        }
+        self.led_ids_checked = Some(at);
+        let canvas = crate::led_ids::migrate_canvas(self.led_canvas.canvas(), devices);
+        let disabled =
+            crate::led_ids::migrate_disabled(&self.settings_store.led().disabled_devices, devices);
+        if let Some(canvas) = canvas {
+            match self.set_led_canvas(&canvas) {
+                Ok(_) => eprintln!("event=led.ids_migrated store=canvas"),
+                Err(error) => {
+                    eprintln!("event=led.ids_migrate_failed store=canvas detail={error:#}")
+                }
+            }
+        }
+        if let Some(disabled_devices) = disabled {
+            let patch = LedPatch {
+                disabled_devices: Some(disabled_devices),
+                ..LedPatch::default()
+            };
+            match self.set_led_settings(&patch) {
+                Ok(_) => eprintln!("event=led.ids_migrated store=settings"),
+                Err(error) => {
+                    eprintln!("event=led.ids_migrate_failed store=settings detail={error:#}");
+                }
+            }
+        }
+    }
+
     /// OpenRGB L3: level-triggered sync of the LED worker with the
     /// supervisor's own state — the active renderer's frame file (`None`
     /// when nothing is promoted) and the F3/F4 pause verdict — then one
@@ -1488,6 +1529,7 @@ impl SupervisorRuntime {
         let paused = self.effective_render_pause();
         self.led.set_verdicts(paused, self.displays_asleep);
         self.led.tick();
+        self.migrate_led_ids();
         self.config
             .led_audio_demand
             .store(self.led.audio_demand(), Ordering::Release);
