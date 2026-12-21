@@ -20,6 +20,18 @@
       <default>0.1</default>
     </entry>
     <entry name="scanlines" type="Bool"><default>true</default></entry>
+    <entry name="monochrome" type="Bool">
+      <label>One phosphor colour (accent); secondary and danger are ignored.</label>
+      <default>true</default>
+    </entry>
+    <entry name="curvature" type="Double">
+      <label>Barrel distortion of the text in the tube (0 to 0.3); 0 turns the shader off.</label>
+      <default>0.08</default>
+    </entry>
+    <entry name="idleScale" type="Double">
+      <label>Size of the tube while idle, relative to the login size (0.3 to 1).</label>
+      <default>0.62</default>
+    </entry>
     <entry name="poolDir" type="String">
       <label>kwe-sddm-sync pool; only its host-name marker is read.</label>
       <default>/var/lib/kwe-sddm/pool</default>
