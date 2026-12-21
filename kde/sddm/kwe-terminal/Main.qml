@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // KWE Terminal: SDDM greeter that plays a random clip from the KDE
 // Wallpaper Engine login pool (filled by kwe-sddm-sync) behind a
-// terminal/CRT login. The greeter only lists a directory and plays H.264;
+// green-phosphor CRT terminal, tube shape and all. The greeter only lists a directory and plays H.264;
 // no wallpaper content is parsed or rendered here.
 import QtQuick
 import QtQuick.Effects
@@ -19,8 +19,17 @@ Rectangle {
     // SDDM sets primaryScreen per view; the login lives on the primary only.
     readonly property bool isPrimary: typeof primaryScreen === "undefined" || primaryScreen
     readonly property color accent: cfg("accent", "#33ff66")
-    readonly property color secondary: cfg("secondary", "#00e5ff")
-    readonly property color danger: cfg("danger", "#ff3355")
+    // A monochrome tube has one phosphor: dim and hot shades of the accent
+    // stand in for the secondary and danger colours.
+    readonly property bool monochrome: String(cfg("monochrome", "true")) === "true"
+    readonly property color secondary: monochrome ? Qt.darker(accent, 1.4) : cfg("secondary", "#00e5ff")
+    readonly property color danger: monochrome ? Qt.lighter(accent, 1.55) : cfg("danger", "#ff3355")
+    readonly property color glassDark: "#020503"
+    readonly property bool scanlines: String(cfg("scanlines", "true")) === "true"
+    // Barrel distortion of the text in the tube; 0 turns the shader off.
+    readonly property real curvature: Math.max(0, Math.min(0.3, Number(cfg("curvature", "0.08"))))
+    // Size of the clock-only tube on the other screens.
+    readonly property real idleScale: Math.max(0.3, Math.min(1, Number(cfg("idleScale", "0.62"))))
     readonly property string mono: cfg("font", "Hack")
     readonly property real unit: Math.max(12, Math.min(width / 110, height / 48))
     // The daemon supplies sddm.hostName; preview (--test-mode) has none, so
@@ -47,6 +56,11 @@ Rectangle {
     function cfg(key, fallback) {
         const value = config.stringValue ? config.stringValue(key) : config[key];
         return value !== undefined && value !== null && value !== "" ? value : fallback;
+    }
+
+    function tint(c, k, a) {
+        return "rgba(" + Math.round(c.r * 255 * k) + "," + Math.round(c.g * 255 * k) + ","
+            + Math.round(c.b * 255 * k) + "," + a + ")";
     }
 
     function pickClip() {
@@ -214,7 +228,7 @@ Rectangle {
         }
     }
 
-    // ---- CRT treatment ----
+    // ---- over the clip: dim and vignette ----
 
     Rectangle {
         anchors.fill: parent
@@ -229,6 +243,7 @@ Rectangle {
         onHeightChanged: requestPaint()
         onPaint: {
             const ctx = getContext("2d");
+            ctx.reset();
             const r = Math.max(width, height) * 0.75;
             const g = ctx.createRadialGradient(width / 2, height / 2, r * 0.35, width / 2, height / 2, r);
             g.addColorStop(0, "rgba(0,0,0,0)");
@@ -238,269 +253,448 @@ Rectangle {
         }
     }
 
-    Canvas {
-        id: scanlines
+    QtObject {
+        id: clock
 
-        anchors.fill: parent
-        visible: root.cfg("scanlines", "true") === "true"
-        onWidthChanged: requestPaint()
-        onHeightChanged: requestPaint()
-        onPaint: {
-            const ctx = getContext("2d");
-            ctx.clearRect(0, 0, width, height);
-            ctx.fillStyle = "rgba(0,0,0,0.22)";
-            for (let y = 0; y < height; y += 3)
-                ctx.fillRect(0, y, width, 1);
-        }
+        property date now: new Date()
+        property Timer tick: Timer { interval: 1000; running: true; repeat: true; onTriggered: clock.now = new Date() }
     }
 
-    Rectangle {
-        // Rolling refresh band.
-        visible: scanlines.visible
-        width: parent.width
-        height: parent.height * 0.18
-        gradient: Gradient {
-            GradientStop { position: 0; color: "transparent" }
-            GradientStop { position: 0.5; color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.05) }
-            GradientStop { position: 1; color: "transparent" }
-        }
-        NumberAnimation on y { from: -root.height * 0.2; to: root.height; duration: 7000; loops: Animation.Infinite }
-    }
-
-    // ---- top bar ----
+    // ---- the tube: a 4:3 phosphor CRT holding the clock and the login ----
+    //
+    // Same look as lockscreen/ (LockScreenUi.qml). The primary screen gets
+    // the login terminal; the others get a scaled-down tube with the clock.
 
     Item {
-        id: topBar
+        id: crt
 
-        anchors { left: parent.left; right: parent.right; top: parent.top; margins: root.unit * 1.5 }
-        height: clock.height
-
-        Column {
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: root.unit * 0.2
-
-            HackerText {
-                text: "kwe://" + root.host
-                color: root.accent
-                font.pixelSize: root.unit * 1.1
-                font.bold: true
-            }
-            HackerText {
-                visible: root.isPrimary
-                text: "tty1 :: " + root.sessionName(root.sessionIndex).toLowerCase()
-                      + (keyboard.layouts.length > 1 ? " :: kbd " + keyboard.layouts[keyboard.currentLayout].shortName : "")
-                opacity: 0.7
-            }
-        }
-
-        Column {
-            id: clock
-
-            anchors.right: parent.right
-            spacing: root.unit * 0.1
-            property date now: new Date()
-            Timer { interval: 1000; running: true; repeat: true; onTriggered: clock.now = new Date() }
-
-            HackerText {
-                anchors.right: parent.right
-                text: Qt.formatTime(clock.now, "HH:mm:ss")
-                font.pixelSize: root.unit * 3.2
-                font.bold: true
-                color: root.accent
-                glow: true
-            }
-            HackerText {
-                anchors.right: parent.right
-                text: Qt.formatDate(clock.now, "yyyy-MM-dd  dddd").toLowerCase()
-                opacity: 0.75
-            }
-        }
-    }
-
-    // ---- terminal ----
-
-    Rectangle {
-        id: terminal
-
-        visible: root.isPrimary
+        readonly property real bezel: root.unit * 1.3
+        // How far each glass edge bows outwards, and the corner rounding.
+        readonly property real bulge: root.unit * 1.1
+        readonly property real corner: root.unit * 3
+        readonly property real glassH: Math.min(root.unit * 40, root.height * 0.86 - 2 * bezel)
+        readonly property real glassW: Math.min(glassH * 4 / 3, root.width - root.unit * 4)
+        readonly property real targetScale: root.isPrimary ? 1 : root.idleScale
         property real baseX: (root.width - width) / 2
+
+        // The glass outline: a rectangle whose four sides bow outwards.
+        function glassPath(ctx) {
+            const b = bulge, r = corner;
+            const l = bezel + b, t = bezel + b;
+            const rt = bezel + glassW - b, bt = bezel + glassH - b;
+            const cx = bezel + glassW / 2, cy = bezel + glassH / 2;
+            ctx.beginPath();
+            ctx.moveTo(l + r, t);
+            ctx.quadraticCurveTo(cx, t - 2 * b, rt - r, t);
+            ctx.quadraticCurveTo(rt, t, rt, t + r);
+            ctx.quadraticCurveTo(rt + 2 * b, cy, rt, bt - r);
+            ctx.quadraticCurveTo(rt, bt, rt - r, bt);
+            ctx.quadraticCurveTo(cx, bt + 2 * b, l + r, bt);
+            ctx.quadraticCurveTo(l, bt, l, bt - r);
+            ctx.quadraticCurveTo(l - 2 * b, cy, l, t + r);
+            ctx.quadraticCurveTo(l, t, l + r, t);
+            ctx.closePath();
+        }
+
+        width: glassW + 2 * bezel
+        height: glassH + 2 * bezel
         x: baseX
-        anchors.verticalCenter: parent.verticalCenter
-        width: Math.min(root.unit * 46, root.width - root.unit * 4)
-        height: titleBar.height + termColumn.implicitHeight + root.unit * 2.4
-        color: Qt.rgba(0.01, 0.03, 0.02, 0.78)
-        border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.55)
-        border.width: 1
+        y: (root.height - height) / 2
+        scale: targetScale
 
         SequentialAnimation {
             id: shake
 
-            NumberAnimation { target: terminal; property: "x"; to: terminal.baseX - 14; duration: 40 }
-            NumberAnimation { target: terminal; property: "x"; to: terminal.baseX + 12; duration: 50 }
-            NumberAnimation { target: terminal; property: "x"; to: terminal.baseX - 8; duration: 50 }
-            NumberAnimation { target: terminal; property: "x"; to: terminal.baseX + 4; duration: 50 }
-            NumberAnimation { target: terminal; property: "x"; to: terminal.baseX; duration: 40 }
+            NumberAnimation { target: crt; property: "x"; to: crt.baseX - 14; duration: 40 }
+            NumberAnimation { target: crt; property: "x"; to: crt.baseX + 12; duration: 50 }
+            NumberAnimation { target: crt; property: "x"; to: crt.baseX - 8; duration: 50 }
+            NumberAnimation { target: crt; property: "x"; to: crt.baseX + 4; duration: 50 }
+            NumberAnimation { target: crt; property: "x"; to: crt.baseX; duration: 40 }
         }
 
-        // Title bar.
-        Rectangle {
-            id: titleBar
+        Canvas {
+            // Housing and the unlit glass, under the text.
+            anchors.fill: parent
+            onWidthChanged: requestPaint()
+            onHeightChanged: requestPaint()
+            onPaint: {
+                const ctx = getContext("2d");
+                ctx.reset();
+                const housing = ctx.createLinearGradient(0, 0, 0, height);
+                housing.addColorStop(0, "#3a3b33");
+                housing.addColorStop(1, "#15160f");
+                ctx.fillStyle = housing;
+                ctx.beginPath();
+                ctx.roundedRect(0.5, 0.5, width - 1, height - 1, crt.bezel * 1.9, crt.bezel * 1.9);
+                ctx.fill();
+                ctx.lineWidth = 1;
+                ctx.strokeStyle = "rgba(255,255,255,0.10)";
+                ctx.stroke();
 
-            anchors { left: parent.left; right: parent.right; top: parent.top }
-            height: root.unit * 1.7
-            color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.14)
-
-            HackerText {
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.left: parent.left
-                anchors.leftMargin: root.unit * 0.8
-                text: "── secure-shell :: auth ── " + root.host
-                opacity: 0.85
-            }
-            HackerText {
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.right: parent.right
-                anchors.rightMargin: root.unit * 0.8
-                text: "■ □ ×"
-                opacity: 0.5
+                // Phosphor never goes fully black: a faint glow, brightest
+                // in the middle of the tube.
+                crt.glassPath(ctx);
+                const cx = width / 2, cy = height / 2;
+                const glass = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(width, height) * 0.62);
+                glass.addColorStop(0, root.tint(root.accent, 0.15, 0.96));
+                glass.addColorStop(1, root.tint(root.accent, 0.02, 0.97));
+                ctx.fillStyle = glass;
+                ctx.fill();
+                // The lip where the glass meets the housing.
+                ctx.lineWidth = root.unit * 0.45;
+                ctx.strokeStyle = "rgba(0,0,0,0.85)";
+                ctx.stroke();
+                ctx.lineWidth = 1;
+                ctx.strokeStyle = root.tint(root.accent, 0.5, 0.35);
+                ctx.stroke();
             }
         }
 
-        Column {
-            id: termColumn
+        Item {
+            id: picture
 
-            anchors { left: parent.left; right: parent.right; top: titleBar.bottom; margins: root.unit * 1.2 }
-            spacing: root.unit * 0.45
+            anchors.fill: parent
 
-            BootLog {
-                id: boot
-
-                width: parent.width
-                lines: [
-                    "[ OK ] link established :: " + root.host,
-                    "[ OK ] wallpaper engine :: " + (root.clipUrl != ""
-                        ? (root.cfg("showWallpaperTitle", "true") === "true" ? root.clipTitle : "clip")
-                          + "  <" + root.clipKind + (root.clipId ? " #" + root.clipId : "") + ">"
-                        : "login pool empty — run kwe-sddm-sync"),
-                    "[ OK ] entropy pool seeded :: " + Math.floor(Math.random() * 0xffffffff).toString(16),
-                    "[ .. ] awaiting credentials"
-                ]
-                onFinished: loginField.forceActiveFocus()
+            SequentialAnimation on opacity {
+                // Mains flicker.
+                loops: Animation.Infinite
+                NumberAnimation { to: 0.93; duration: 60 }
+                NumberAnimation { to: 1; duration: 90 }
+                PauseAnimation { duration: 2300 }
+                NumberAnimation { to: 0.96; duration: 40 }
+                NumberAnimation { to: 1; duration: 70 }
+                PauseAnimation { duration: 4100 }
             }
 
-            Item { width: 1; height: root.unit * 0.4 }
+            Item {
+                id: screen
 
-            PromptRow {
-                label: "login"
-                width: parent.width
-                field: LineInput {
-                    id: loginField
+                // Inside the bowed, rounded glass outline.
+                anchors.fill: parent
+                anchors.margins: crt.bezel + crt.bulge + root.unit * 1.9
 
-                    text: root.userName(root.userIndex) || userModel.lastUser
-                    Accessible.name: qsTr("User name")
-                    KeyNavigation.tab: passwordField
-                    Keys.onUpPressed: root.cycleUser(-1)
-                    Keys.onDownPressed: root.cycleUser(1)
-                    Keys.onReturnPressed: passwordField.forceActiveFocus()
-                    Keys.onEnterPressed: passwordField.forceActiveFocus()
-                }
-            }
+                // ---- other screens: big clock ----
 
-            PromptRow {
-                label: "password"
-                width: parent.width
-                field: LineInput {
-                    id: passwordField
-
-                    echoMode: TextInput.Password
-                    passwordCharacter: "*"
-                    Accessible.name: qsTr("Password")
-                    KeyNavigation.tab: sessionPicker
-                    KeyNavigation.backtab: loginField
-                    Keys.onReturnPressed: root.authenticate()
-                    Keys.onEnterPressed: root.authenticate()
-                }
-            }
-
-            PromptRow {
-                label: "session"
-                width: parent.width
-                field: FocusScope {
-                    id: sessionPicker
-
-                    height: sessionText.height
-                    activeFocusOnTab: true
-                    Accessible.role: Accessible.ComboBox
-                    Accessible.name: qsTr("Session: %1").arg(root.sessionName(root.sessionIndex))
-                    KeyNavigation.tab: loginField
-                    KeyNavigation.backtab: passwordField
-                    Keys.onLeftPressed: root.cycleSession(-1)
-                    Keys.onRightPressed: root.cycleSession(1)
-                    Keys.onSpacePressed: root.cycleSession(1)
-                    Keys.onReturnPressed: root.authenticate()
-                    Keys.onEnterPressed: root.authenticate()
+                Column {
+                    anchors.centerIn: parent
+                    spacing: root.unit * 0.7
+                    visible: !root.isPrimary
 
                     HackerText {
-                        id: sessionText
-
-                        text: "< " + root.sessionName(root.sessionIndex) + " >"
-                        color: sessionPicker.activeFocus ? root.accent : root.secondary
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: Qt.formatTime(clock.now, "HH:mm")
+                        font.pixelSize: root.unit * 11
+                        font.bold: true
+                        color: root.accent
+                        glow: true
                     }
-                    MouseArea {
-                        anchors.fill: sessionText
-                        acceptedButtons: Qt.LeftButton | Qt.RightButton
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: (mouse) => root.cycleSession(mouse.button === Qt.RightButton ? -1 : 1)
+                    HackerText {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: Qt.formatDate(clock.now, "yyyy-MM-dd  dddd").toLowerCase()
+                        font.pixelSize: root.unit * 1.9
+                        glow: true
+                    }
+                    Item { width: 1; height: root.unit * 0.6 }
+                    HackerText {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: "kwe://" + root.host
+                        font.pixelSize: root.unit * 1.5
+                    }
+                }
+
+                // ---- primary screen: header with the clock, login, power ----
+
+                Item {
+                    anchors.fill: parent
+                    visible: root.isPrimary
+
+                    Item {
+                        id: header
+
+                        anchors { left: parent.left; right: parent.right; top: parent.top }
+                        height: topClock.height
+
+                        Column {
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: root.unit * 0.2
+
+                            HackerText {
+                                text: "kwe://" + root.host
+                                color: root.accent
+                                font.pixelSize: root.unit * 1.1
+                                font.bold: true
+                                glow: true
+                            }
+                            HackerText {
+                                text: "tty1 :: " + root.sessionName(root.sessionIndex).toLowerCase()
+                                      + (keyboard.layouts.length > 1 ? " :: kbd " + keyboard.layouts[keyboard.currentLayout].shortName : "")
+                            }
+                        }
+
+                        Column {
+                            id: topClock
+
+                            anchors.right: parent.right
+                            spacing: root.unit * 0.1
+
+                            HackerText {
+                                anchors.right: parent.right
+                                text: Qt.formatTime(clock.now, "HH:mm:ss")
+                                font.pixelSize: root.unit * 3.2
+                                font.bold: true
+                                color: root.accent
+                                glow: true
+                            }
+                            HackerText {
+                                anchors.right: parent.right
+                                text: Qt.formatDate(clock.now, "yyyy-MM-dd  dddd").toLowerCase()
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        id: rule
+
+                        anchors { left: parent.left; right: parent.right; top: header.bottom; topMargin: root.unit * 0.8 }
+                        height: Math.max(1, root.unit * 0.1)
+                        color: root.secondary
+                    }
+
+                    Column {
+                        id: termColumn
+
+                        anchors { left: parent.left; right: parent.right; top: rule.bottom; topMargin: root.unit * 1.2 }
+                        spacing: root.unit * 0.45
+
+                        HackerText {
+                            text: "secure-shell :: auth :: " + root.host
+                            color: root.accent
+                            font.bold: true
+                        }
+
+                        Item { width: 1; height: root.unit * 0.1 }
+
+                        BootLog {
+                            id: boot
+
+                            width: parent.width
+                            lines: [
+                                "[ OK ] link established :: " + root.host,
+                                "[ OK ] wallpaper engine :: " + (root.clipUrl != ""
+                                    ? (root.cfg("showWallpaperTitle", "true") === "true" ? root.clipTitle : "clip")
+                                      + "  <" + root.clipKind + (root.clipId ? " #" + root.clipId : "") + ">"
+                                    : "login pool empty — run kwe-sddm-sync"),
+                                "[ OK ] entropy pool seeded :: " + Math.floor(Math.random() * 0xffffffff).toString(16),
+                                "[ .. ] awaiting credentials"
+                            ]
+                            onFinished: loginField.forceActiveFocus()
+                        }
+
+                        Item { width: 1; height: root.unit * 0.3 }
+
+                        PromptRow {
+                            label: "login"
+                            width: parent.width
+                            field: LineInput {
+                                id: loginField
+
+                                text: root.userName(root.userIndex) || userModel.lastUser
+                                Accessible.name: qsTr("User name")
+                                KeyNavigation.tab: passwordField
+                                Keys.onUpPressed: root.cycleUser(-1)
+                                Keys.onDownPressed: root.cycleUser(1)
+                                Keys.onReturnPressed: passwordField.forceActiveFocus()
+                                Keys.onEnterPressed: passwordField.forceActiveFocus()
+                            }
+                        }
+
+                        PromptRow {
+                            label: "password"
+                            width: parent.width
+                            field: LineInput {
+                                id: passwordField
+
+                                echoMode: TextInput.Password
+                                passwordCharacter: "*"
+                                Accessible.name: qsTr("Password")
+                                KeyNavigation.tab: sessionPicker
+                                KeyNavigation.backtab: loginField
+                                Keys.onReturnPressed: root.authenticate()
+                                Keys.onEnterPressed: root.authenticate()
+                            }
+                        }
+
+                        PromptRow {
+                            label: "session"
+                            width: parent.width
+                            field: FocusScope {
+                                id: sessionPicker
+
+                                height: sessionText.height
+                                activeFocusOnTab: true
+                                Accessible.role: Accessible.ComboBox
+                                Accessible.name: qsTr("Session: %1").arg(root.sessionName(root.sessionIndex))
+                                KeyNavigation.tab: loginField
+                                KeyNavigation.backtab: passwordField
+                                Keys.onLeftPressed: root.cycleSession(-1)
+                                Keys.onRightPressed: root.cycleSession(1)
+                                Keys.onSpacePressed: root.cycleSession(1)
+                                Keys.onReturnPressed: root.authenticate()
+                                Keys.onEnterPressed: root.authenticate()
+
+                                HackerText {
+                                    id: sessionText
+
+                                    text: "< " + root.sessionName(root.sessionIndex) + " >"
+                                    color: sessionPicker.activeFocus ? root.accent : root.secondary
+                                }
+                                MouseArea {
+                                    anchors.fill: sessionText
+                                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: (mouse) => root.cycleSession(mouse.button === Qt.RightButton ? -1 : 1)
+                                }
+                            }
+                        }
+
+                        Item { width: 1; height: root.unit * 0.2 }
+
+                        StatusLine {
+                            id: status
+
+                            width: parent.width
+                        }
+
+                        HackerText {
+                            visible: keyboard.capsLock
+                            text: "!! CAPS LOCK ENGAGED"
+                            color: root.danger
+                            font.bold: true
+                            glow: true
+                        }
+
+                        HackerText {
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            text: "[enter] auth  [tab] next  [↑↓] user  [←→] session  [f10] power"
+                            opacity: 0.7
+                            font.pixelSize: root.unit * 0.75
+                        }
+                    }
+
+                    HackerText {
+                        anchors { left: parent.left; right: parent.right; bottom: power.top; bottomMargin: root.unit * 0.5 }
+                        visible: root.clipUrl != "" && root.cfg("showWallpaperTitle", "true") === "true"
+                        elide: Text.ElideRight
+                        text: "▶ " + root.clipTitle.toLowerCase()
+                        opacity: 0.8
+                    }
+
+                    Row {
+                        id: power
+
+                        anchors { right: parent.right; bottom: parent.bottom }
+                        spacing: root.unit * 1.2
+
+                        PowerButton { label: "suspend"; visible: sddm.canSuspend; onActivated: sddm.suspend() }
+                        PowerButton { label: "hibernate"; visible: sddm.canHibernate; onActivated: sddm.hibernate() }
+                        PowerButton { label: "reboot"; visible: sddm.canReboot; onActivated: sddm.reboot() }
+                        PowerButton { id: powerOff; label: "poweroff"; visible: sddm.canPowerOff; onActivated: sddm.powerOff() }
                     }
                 }
             }
 
-            Item { width: 1; height: root.unit * 0.3 }
+            // The text, bent like an image on bulged glass. If the shader
+            // cannot run (software rendering, missing .qsb) it never reaches
+            // Compiled, the flat text above stays visible and unlock works
+            // as before.
+            ShaderEffectSource {
+                id: pictureTexture
 
-            StatusLine {
-                id: status
-
-                width: parent.width
+                sourceItem: screen
+                // The whole tube, so the bend is centred on the glass.
+                sourceRect: Qt.rect(-screen.x, -screen.y, crt.width, crt.height)
+                hideSource: bend.status === ShaderEffect.Compiled
+                visible: false
             }
 
-            HackerText {
-                visible: keyboard.capsLock
-                text: "!! CAPS LOCK ENGAGED"
-                color: root.danger
-                font.bold: true
-            }
+            ShaderEffect {
+                id: bend
 
-            HackerText {
-                width: parent.width
-                wrapMode: Text.WordWrap
-                text: "[enter] auth  [tab] next  [↑↓] user  [←→] session  [f10] power"
-                opacity: 0.45
-                font.pixelSize: root.unit * 0.75
+                property var source: pictureTexture
+                property real curvature: root.curvature
+
+                anchors.fill: parent
+                visible: root.curvature > 0
+                fragmentShader: root.curvature > 0 ? Qt.resolvedUrl("barrel.frag.qsb") : ""
             }
         }
-    }
 
-    // ---- power ----
+        Item {
+            // Rolling refresh band, kept inside the glass.
+            visible: root.scanlines
+            anchors.fill: parent
+            anchors.margins: crt.bezel + crt.bulge * 1.2
+            clip: true
 
-    Row {
-        id: power
+            Rectangle {
+                width: parent.width
+                height: parent.height * 0.2
+                gradient: Gradient {
+                    GradientStop { position: 0; color: "transparent" }
+                    GradientStop { position: 0.5; color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.045) }
+                    GradientStop { position: 1; color: "transparent" }
+                }
+                NumberAnimation on y { from: -crt.height * 0.2; to: crt.height; duration: 7000; loops: Animation.Infinite }
+            }
+        }
 
-        visible: root.isPrimary
-        anchors { right: parent.right; bottom: parent.bottom; margins: root.unit * 1.5 }
-        spacing: root.unit * 1.2
+        Canvas {
+            // Over the text: scanlines, the darkening towards the curved
+            // edge, and the reflection on the glass.
+            id: glassOverlay
 
-        PowerButton { label: "suspend"; visible: sddm.canSuspend; onActivated: sddm.suspend() }
-        PowerButton { label: "hibernate"; visible: sddm.canHibernate; onActivated: sddm.hibernate() }
-        PowerButton { label: "reboot"; visible: sddm.canReboot; onActivated: sddm.reboot() }
-        PowerButton { id: powerOff; label: "poweroff"; visible: sddm.canPowerOff; onActivated: sddm.powerOff() }
-    }
+            anchors.fill: parent
+            onWidthChanged: requestPaint()
+            onHeightChanged: requestPaint()
+            onPaint: {
+                const ctx = getContext("2d");
+                ctx.reset();
+                ctx.save();
+                crt.glassPath(ctx);
+                ctx.clip();
+                if (root.scanlines) {
+                    // Three device pixels per line at the size the tube
+                    // is shown at, so the scaled-down clock tube has no moiré.
+                    const step = 3 / crt.targetScale;
+                    ctx.fillStyle = "rgba(0,0,0,0.30)";
+                    for (let y = crt.bezel - crt.bulge; y < height; y += step)
+                        ctx.fillRect(0, y, width, step / 3);
+                }
+                const cx = width / 2, cy = height / 2;
+                const r = Math.sqrt(cx * cx + cy * cy);
+                const edge = ctx.createRadialGradient(cx, cy, r * 0.5, cx, cy, r);
+                edge.addColorStop(0, "rgba(0,0,0,0)");
+                edge.addColorStop(1, "rgba(0,0,0,0.75)");
+                ctx.fillStyle = edge;
+                ctx.fillRect(0, 0, width, height);
+                const glare = ctx.createRadialGradient(width * 0.28, height * 0.2, 0, width * 0.28, height * 0.2, width * 0.5);
+                glare.addColorStop(0, "rgba(255,255,255,0.09)");
+                glare.addColorStop(1, "rgba(255,255,255,0)");
+                ctx.fillStyle = glare;
+                ctx.fillRect(0, 0, width, height);
+                ctx.restore();
+            }
 
-    HackerText {
-        anchors { left: parent.left; bottom: parent.bottom; margins: root.unit * 1.5 }
-        visible: root.clipUrl != "" && root.cfg("showWallpaperTitle", "true") === "true"
-        text: "▶ " + root.clipTitle.toLowerCase()
-        opacity: 0.55
+            Connections {
+                target: crt
+
+                function onTargetScaleChanged() {
+                    glassOverlay.requestPaint();
+                }
+            }
+        }
     }
 
     Shortcut {
@@ -513,16 +707,39 @@ Rectangle {
     // ---- components ----
 
     component HackerText: Text {
+        id: hackerText
+
         property bool glow: false
 
         color: root.secondary
         font.family: root.mono
         font.pixelSize: root.unit * 0.95
-        renderType: Text.NativeRendering
-        layer.enabled: glow
-        layer.effect: MultiEffect {
+        // Not native rendering: the tube is scaled while idle.
+        renderType: Text.QtRendering
+
+        // The glow is a sibling effect behind the text, not the text's own
+        // layer: if the shader cannot run (software rendering), only the
+        // glow is lost and the text stays readable.
+        Text {
+            id: glowSource
+
+            visible: false
+            // Same line breaks as the text when it wraps; otherwise its own
+            // size, because a field may be wider than its text.
+            width: hackerText.wrapMode !== Text.NoWrap ? hackerText.width : implicitWidth
+            wrapMode: hackerText.wrapMode
+            text: hackerText.text
+            color: hackerText.color
+            font: hackerText.font
+        }
+        MultiEffect {
+            z: -1
+            width: glowSource.width
+            height: glowSource.height
+            visible: hackerText.glow
+            source: glowSource
             shadowEnabled: true
-            shadowColor: root.accent
+            shadowColor: hackerText.color
             shadowBlur: 0.8
             shadowHorizontalOffset: 0
             shadowVerticalOffset: 0
@@ -534,7 +751,7 @@ Rectangle {
         font.family: root.mono
         font.pixelSize: root.unit * 1.05
         selectionColor: root.accent
-        selectedTextColor: "black"
+        selectedTextColor: root.glassDark
         clip: true
         activeFocusOnTab: true
         cursorDelegate: Rectangle {
@@ -647,16 +864,29 @@ Rectangle {
         Accessible.role: Accessible.StaticText
         Accessible.name: message
 
-        // RGB-split ghosts for the failure glitch.
-        HackerText { x: 3; text: main.text; color: "#ff0044"; opacity: ghost.value; font.bold: true }
-        HackerText { x: -3; text: main.text; color: "#00e5ff"; opacity: ghost.value; font.bold: true }
+        // One phosphor cannot turn red: a denial is shown in inverse video.
+        readonly property bool inverse: glitch && root.monochrome && message.length > 0
+
+        Rectangle {
+            visible: line.inverse
+            x: -root.unit * 0.3
+            y: -root.unit * 0.1
+            width: main.contentWidth + root.unit * 0.6
+            height: main.height + root.unit * 0.2
+            color: line.tone
+        }
+        // Split ghosts for the failure glitch (RGB unless monochrome).
+        HackerText { x: 3; text: main.text; color: root.monochrome ? root.accent : "#ff0044"; opacity: ghost.value; font.bold: true }
+        HackerText { x: -3; text: main.text; color: root.monochrome ? root.accent : "#00e5ff"; opacity: ghost.value; font.bold: true }
         HackerText {
             id: main
 
+            width: line.width
+            wrapMode: Text.WordWrap
             text: line.message.length > 0 ? "> " + line.message : ""
-            color: line.tone
+            color: line.inverse ? root.glassDark : line.tone
             font.bold: true
-            glow: line.glitch
+            glow: line.glitch && !line.inverse
         }
 
         QtObject { id: ghost; property real value: 0 }
@@ -690,7 +920,9 @@ Rectangle {
         MouseArea {
             id: hover
 
+            // The bend shifts the drawn text off its item near the corners.
             anchors.fill: parent
+            anchors.margins: -root.unit * (root.curvature > 0 ? 1.6 : 0)
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: button.activated()

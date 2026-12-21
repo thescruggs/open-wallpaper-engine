@@ -205,7 +205,8 @@ package() {
     # SDDM login theme + its pool refresher (sddm/README.md).
     install -Dm755 sddm/kwe-sddm-sync "${pkgdir}/usr/bin/kwe-sddm-sync"
     install -Dm644 -t "${pkgdir}/usr/share/sddm/themes/kwe-terminal" \
-        sddm/kwe-terminal/Main.qml sddm/kwe-terminal/metadata.desktop sddm/kwe-terminal/theme.conf
+        sddm/kwe-terminal/Main.qml sddm/kwe-terminal/metadata.desktop sddm/kwe-terminal/theme.conf \
+        sddm/kwe-terminal/barrel.frag sddm/kwe-terminal/barrel.frag.qsb
     install -Dm644 sddm/README.md "${pkgdir}/usr/share/doc/kde-wallpaper-engine/sddm/README.md"
     install -Dm644 -t "${pkgdir}/usr/lib/systemd/user" \
         packaging/systemd/kwe-sddm-sync.service packaging/systemd/kwe-sddm-sync.timer

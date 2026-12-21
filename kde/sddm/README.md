@@ -1,7 +1,9 @@
 # KWE Terminal — SDDM login theme
 
-A terminal/CRT login screen that plays a random Wallpaper Engine wallpaper
-from your library behind it.
+A green-phosphor CRT terminal login (4:3 tube with bowed glass, scanlines
+and glare; same look as `lockscreen/`) over a random Wallpaper Engine
+wallpaper from your library. The primary screen shows the login; other
+screens show a smaller tube with the clock.
 
 ## How it works
 
@@ -61,8 +63,10 @@ sddm-greeter-qt6 --test-mode --theme /usr/share/sddm/themes/kwe-terminal
   scaled down to `--max-width` (default 2560).
 - `--kinds scene,video,web` and `--ratings Everyone,Questionable`.
 
-Theme options live in `theme.conf`: colors, font, dim level, scanlines,
-whether to show the wallpaper title, and `poolDir`.
+Theme options live in `theme.conf`: phosphor colour (`accent`),
+`monochrome`, `curvature` (text bend; the `barrel.frag` shader, flat text
+if it cannot run), `idleScale`, font, dim level, scanlines, whether to show
+the wallpaper title, and `poolDir`.
 
 ## Keys
 
