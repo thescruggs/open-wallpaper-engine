@@ -34,6 +34,14 @@ int main(int argc, char *argv[]) {
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM") &&
         !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY"))
         qputenv("QT_QPA_PLATFORM", "wayland");
+    // The daemon unit runs with ProtectHome=read-only, so ~/.config is not
+    // writable here. libkscreen's DPMS backend opens the application's
+    // KConfig (kwe-display-power-workerrc), and KConfig then pops a kdialog
+    // "Configuration file ... not writable" at every login. This helper
+    // never writes configuration; tell KConfig the read-only home is
+    // intended.
+    if (qEnvironmentVariableIsEmpty("KDE_HOME_READONLY"))
+        qputenv("KDE_HOME_READONLY", "1");
     QCoreApplication::setAttribute(Qt::AA_DisableSessionManager);
     QGuiApplication application(argc, argv);
     application.setApplicationName(QStringLiteral("kwe-display-power-worker"));
