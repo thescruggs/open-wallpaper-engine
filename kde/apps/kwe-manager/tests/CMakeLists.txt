@@ -149,6 +149,12 @@ if(KWE_QMLTESTRUNNER)
     add_test(NAME kwe-unsubscribe-dialog-qmltest
         COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen
             -input "${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_unsubscribedialog.qml")
+    # Browse page keyboard and confirmation flow, against the stand-in
+    # org.kde.kwe module in qml/browsestubs.
+    add_test(NAME kwe-workshop-browse-qmltest
+        COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen
+            -import "${CMAKE_CURRENT_SOURCE_DIR}/qml/browsestubs"
+            -input "${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_workshopbrowse.qml")
 else()
     message(WARNING "Qt 6 qmltestrunner not found: kwe-unsubscribe-dialog-qmltest is not registered")
 endif()

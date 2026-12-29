@@ -1,0 +1,13 @@
+module org.kde.kwe
+WorkshopClient 1.0 WorkshopClient.qml
+RemoteCatalogModel 1.0 RemoteCatalogModel.qml
+QrCodeItem 1.0 QrCodeItem.qml
+singleton WallpaperSelection 1.0 ../../../../../../qml/WallpaperSelection.qml
+CardGrid 1.0 ../../../../../../qml/CardGrid.qml
+MediaCard 1.0 ../../../../../../qml/MediaCard.qml
+RemoteItemCard 1.0 ../../../../../../qml/RemoteItemCard.qml
+SecondaryLabel 1.0 ../../../../../../qml/SecondaryLabel.qml
+IconButton 1.0 ../../../../../../qml/IconButton.qml
+SteamSignInCard 1.0 ../../../../../../qml/SteamSignInCard.qml
+UnsubscribeDialog 1.0 ../../../../../../qml/UnsubscribeDialog.qml
+WorkshopBrowsePage 1.0 ../../../../../../qml/WorkshopBrowsePage.qml
