@@ -164,6 +164,31 @@ if(KWE_QMLTESTRUNNER)
     # The style main.cpp selects.
     set_tests_properties(kwe-wallpaper-detail-qmltest PROPERTIES
         ENVIRONMENT "QT_QUICK_CONTROLS_STYLE=org.kde.desktop")
+    # Keyboard model shared by every gallery (CardGrid.qml).
+    add_test(NAME kwe-card-grid-qmltest
+        COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen
+            -input "${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_cardgrid.qml")
+    # Playlist entries: reordering keeps the focus and the rows (P1).
+    # PlaylistPanel uses the WallpaperSelection singleton, which a plain
+    # directory import cannot provide, so the files it needs are linked into
+    # a small module of their own.
+    set(KWE_PLAYLIST_TEST_MODULE "${CMAKE_CURRENT_BINARY_DIR}/qmlimports/KwePlaylistTest")
+    file(MAKE_DIRECTORY "${KWE_PLAYLIST_TEST_MODULE}")
+    foreach(name PlaylistPanel IconButton SecondaryLabel WallpaperSelection)
+        file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/../qml/${name}.qml"
+            "${KWE_PLAYLIST_TEST_MODULE}/${name}.qml" SYMBOLIC)
+    endforeach()
+    file(WRITE "${KWE_PLAYLIST_TEST_MODULE}/qmldir"
+"module KwePlaylistTest
+PlaylistPanel 1.0 PlaylistPanel.qml
+IconButton 1.0 IconButton.qml
+SecondaryLabel 1.0 SecondaryLabel.qml
+singleton WallpaperSelection 1.0 WallpaperSelection.qml
+")
+    add_test(NAME kwe-playlist-panel-qmltest
+        COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen
+            -import "${CMAKE_CURRENT_BINARY_DIR}/qmlimports"
+            -input "${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_playlistpanel.qml")
 else()
     message(WARNING "Qt 6 qmltestrunner not found: the QML tests are not registered")
 endif()

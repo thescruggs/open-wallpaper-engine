@@ -79,7 +79,7 @@ int main(int argc, char *argv[]) {
     parser.addOption(daemonActivationOption);
     QCommandLineOption startPageOption(
         QStringLiteral("start-page"),
-        QStringLiteral("Page shown first: installed, workshop, settings, led (Settings scrolled to LED sync) or lighting (Lighting canvas; development and screenshots)"),
+        QStringLiteral("Page shown first: installed (the Library), workshop, playlists, settings, led (Settings scrolled to LED sync) or lighting (Lighting canvas; development and screenshots)"),
         QStringLiteral("page"));
     parser.addOption(startPageOption);
     parser.process(application);
