@@ -149,8 +149,17 @@ if(KWE_QMLTESTRUNNER)
     add_test(NAME kwe-unsubscribe-dialog-qmltest
         COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen
             -input "${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_unsubscribedialog.qml")
+    # The wallpaper details view with stubbed clients (qml/stubs stands in for
+    # the C++ types whose enums it reads).
+    add_test(NAME kwe-wallpaper-detail-qmltest
+        COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen
+            -import "${CMAKE_CURRENT_SOURCE_DIR}/qml/stubs"
+            -input "${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_wallpaperdetail.qml")
+    # The style main.cpp selects.
+    set_tests_properties(kwe-wallpaper-detail-qmltest PROPERTIES
+        ENVIRONMENT "QT_QUICK_CONTROLS_STYLE=org.kde.desktop")
 else()
-    message(WARNING "Qt 6 qmltestrunner not found: kwe-unsubscribe-dialog-qmltest is not registered")
+    message(WARNING "Qt 6 qmltestrunner not found: the QML tests are not registered")
 endif()
 
 # Lighting page interaction test: the real LightingPage.qml and
