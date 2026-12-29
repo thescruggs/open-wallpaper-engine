@@ -1,0 +1,4 @@
+module org.kde.kwe
+ApplyClient 1.0 ApplyClient.qml
+WorkshopClient 1.0 WorkshopClient.qml
+singleton WallpaperSelection 1.0 ../../../../../../qml/WallpaperSelection.qml
