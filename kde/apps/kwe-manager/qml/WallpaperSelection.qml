@@ -20,7 +20,6 @@ QtObject {
 
     function select(title, id, kind, compatibility, detail, preview, tags, entry, contentRoot, diagnosticSummary, permissions) {
         selectedTitle = title
-        selectedId = id
         selectedKind = kind
         selectedCompatibility = compatibility
         selectedDetail = detail
@@ -30,6 +29,13 @@ QtObject {
         selectedContentRoot = contentRoot
         selectedDiagnosticSummary = diagnosticSummary
         selectedPermissions = permissions
+        // Last: views react to the id changing and must find the other
+        // properties already describing the same wallpaper.
+        selectedId = id
+    }
+
+    function clear() {
+        select("", "", "", "", "", "", [], "", "", "", [])
     }
 
     // One place that turns daemon values into the words the UI uses

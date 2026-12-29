@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import QtQuick
+import QtQuick.Window
 import org.kde.kirigami as Kirigami
 
 // Grid of cards with one keyboard model for every gallery:
@@ -22,9 +23,9 @@ GridView {
     property bool keyboardNavigation: false
 
     function pointerSelect(index) {
-        keyboardNavigation = false
         currentIndex = index
         forceActiveFocus(Qt.MouseFocusReason)
+        keyboardNavigation = false
     }
 
     function activateCurrent(extendRange) {
@@ -46,8 +47,11 @@ GridView {
             return
         if (currentIndex < 0 && count > 0)
             currentIndex = 0
-        if (focusReason === Qt.TabFocusReason || focusReason === Qt.BacktabFocusReason
-                || focusReason === Qt.ShortcutFocusReason)
+        // Only controls know why they got the focus; a view does not. A
+        // returning window (ActiveWindowFocusReason) changes nothing.
+        const reason = Window.activeFocusItem?.focusReason
+        if (reason === undefined || reason === Qt.TabFocusReason
+                || reason === Qt.BacktabFocusReason || reason === Qt.ShortcutFocusReason)
             keyboardNavigation = true
     }
 
@@ -57,7 +61,20 @@ GridView {
                 && currentItem !== null && typeof currentItem.secondaryAction === "function") {
             currentItem.secondaryAction()
             event.accepted = true
+            return
         }
+        if (count === 0)
+            return
+        const columns = Math.max(1, Math.floor(width / cellWidth))
+        const page = columns * Math.max(1, Math.floor(height / cellHeight))
+        switch (event.key) {
+        case Qt.Key_Home: currentIndex = 0; break
+        case Qt.Key_End: currentIndex = count - 1; break
+        case Qt.Key_PageUp: currentIndex = Math.max(0, currentIndex - page); break
+        case Qt.Key_PageDown: currentIndex = Math.min(count - 1, currentIndex + page); break
+        default: return
+        }
+        event.accepted = true
     }
     Keys.onReturnPressed: event => grid.activateCurrent((event.modifiers & Qt.ShiftModifier) !== 0)
     Keys.onEnterPressed: event => grid.activateCurrent((event.modifiers & Qt.ShiftModifier) !== 0)

@@ -109,7 +109,7 @@ Kirigami.ApplicationWindow {
     }
 
     function clearSelection() {
-        WallpaperSelection.select("", "", "", "", "", "", [], "", "", "", [])
+        WallpaperSelection.clear()
     }
 
     // Narrow window: the selected wallpaper's details are a page of their

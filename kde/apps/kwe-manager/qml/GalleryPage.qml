@@ -130,7 +130,7 @@ Kirigami.Page {
     }
 
     function clearSelection() {
-        WallpaperSelection.select("", "", "", "", "", "", [], "", "", "", [])
+        WallpaperSelection.clear()
     }
 
     function focusGrid() {

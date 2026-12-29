@@ -16,8 +16,6 @@ import org.kde.kwe
 Kirigami.ScrollablePage {
     id: detailPage
 
-    // Unused; kept so a host that still sets it keeps loading.
-    property string activePlaylistName: ""
     required property bool detailsVisible
 
     visible: detailPage.detailsVisible
@@ -312,7 +310,8 @@ Kirigami.ScrollablePage {
                     id: previewBox
                     objectName: "previewBox"
                     Layout.fillWidth: true
-                    Layout.preferredHeight: width * 9 / 16
+                    // Capped so Apply stays near the top on a short, wide page.
+                    Layout.preferredHeight: Math.min(width * 9 / 16, Kirigami.Units.gridUnit * 14)
                     Accessible.ignored: true
 
                     Rectangle {

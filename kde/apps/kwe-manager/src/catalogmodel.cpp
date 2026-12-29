@@ -222,8 +222,9 @@ void WallpaperFilterModel::setKindFilter(const QString &value) {
 void WallpaperFilterModel::setSortMode(const QString &value) {
     if (m_sortMode == value) return;
     m_sortMode = value;
-    if (m_sortMode == QStringLiteral("kind")) sort(CatalogModel::KindRole, Qt::AscendingOrder);
-    else sort(CatalogModel::TitleRole, Qt::AscendingOrder);
+    // sort() takes a column, not a role: the role is set separately.
+    setSortRole(m_sortMode == QStringLiteral("kind") ? CatalogModel::KindRole : CatalogModel::TitleRole);
+    sort(0, Qt::AscendingOrder);
     emit sortModeChanged();
 }
 
