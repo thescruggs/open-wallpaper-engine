@@ -375,3 +375,47 @@ and a keyboard walk by the maintainer.
 - W4, G14, G2, the two developer notices in G10, "1 entries" plural, and
   the "Sear…" toolbar squeeze (Rescan and Safe mode to overflow): all small,
   independent, and visible.
+
+## Status (2026-12-29, branch `ui-review`, local only)
+
+All five phases were implemented in one pass under the decisions above.
+Not installed, not pushed, not walked by keyboard in the live app.
+
+- **Done**: Phase 1 (shared components, label mapping); Phase 2 (details
+  page when narrow, grid keyboard model with range select, canvas keys,
+  playlist focus, single Subscribe control, announcements); Phase 3
+  (Playlists destination, slim Library toolbar, details hierarchy, empty
+  states, device rows, header errors, channel/strip vocabulary, undo,
+  Browse toolbar and sign-in card, `%n` plurals with an English
+  catalogue); Phase 4 (Settings column, card status line, canvas labels
+  and halos, Title Case, tab bar above content, window geometry saved).
+- **Checked**: full build; `ctest -R kwe-` (24 tests, includes new QML
+  tests for card grid, playlist panel, details, Workshop browse and the
+  repaired lighting test); `scripts/qml-typecheck.sh`; snapshots of every
+  destination in the maintainer's scheme, Library / Playlists / Lighting in
+  Breeze Light, Library at 134 DPI text.
+- **Not checked**: keyboard walk and screen reader in the running app;
+  760 px width in a snapshot (Phase 0's `--window-size` was not added);
+  states that need daemon changes to reach (errors, empty library,
+  signed-out Workshop, sheets and dialogs open).
+
+### Still open
+
+- **G13** "Test Again" on a quarantined wallpaper: the manager has no
+  `renderer.retry` call yet.
+- **P2** quarantined or unsupported playlist entries are marked only while
+  playing: `CatalogModel::itemById` does not carry `compatibility`.
+- **X6** icon sweep is partial on the Lighting page.
+- Apply accepts only `renderer_dependent`; a daemon answering `compatible`
+  would leave Apply disabled.
+- The pointer permission switch has no daemon effect yet.
+- Settings switches disable while a write is busy, which can drop keyboard
+  focus.
+- Kirigami `PageRow` logs a gradient warning with two pages open; the
+  `OverlaySheet` `implicitHeight` binding loop predates this pass.
+- Rounded artwork corners use a surface-coloured frame because shader
+  effects (`ShadowedImage`, `MultiEffect` mask) drew nothing on the
+  maintainer's machine; revisit if that is fixed.
+- The maintainer's colour scheme gives switches, sliders and checkboxes
+  low contrast; that comes from the scheme, not the app.
+

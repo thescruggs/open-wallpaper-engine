@@ -227,6 +227,8 @@ Flickable {
                     // button is the action to take.
                     enabled: panel.isActive || panel.hasEntries
                     highlighted: enabled
+                    // The desktop style draws the accent from this, not from `highlighted`.
+                    Accessible.defaultButton: enabled
                     onClicked: panel.isActive ? playlistController.stop()
                                               : playlistController.play(panel.playlistName)
                 }
@@ -235,6 +237,8 @@ Flickable {
                     text: qsTr("Add Wallpapers…")
                     icon.name: "list-add-symbolic"
                     highlighted: !panel.hasEntries && !panel.isActive
+                    // The desktop style draws the accent from this, not from `highlighted`.
+                    Accessible.defaultButton: !panel.hasEntries && !panel.isActive
                     onClicked: panel.addWallpapersRequested()
                 }
                 Item { Layout.fillWidth: true }

@@ -662,7 +662,7 @@ private slots:
         // Older daemon: no name, no min/max.
         const auto unnamed = zones.at(1).toMap();
         QVERIFY(!unnamed.value(QStringLiteral("hasName")).toBool());
-        QCOMPARE(unnamed.value(QStringLiteral("name")).toString(), QStringLiteral("Zone 2"));
+        QCOMPARE(unnamed.value(QStringLiteral("name")).toString(), QStringLiteral("Channel 2"));
         QCOMPARE(unnamed.value(QStringLiteral("ledsMin")).toInt(), 1);
         QCOMPARE(unnamed.value(QStringLiteral("ledsMax")).toInt(), 1);
         const auto keys = zones.at(2).toMap();

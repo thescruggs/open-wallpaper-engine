@@ -123,6 +123,8 @@ Kirigami.AbstractCard {
             // Disabled only while checking; the heading says so.
             enabled: card.authState !== WorkshopClient.Unknown
             highlighted: offersSignIn
+            // The desktop style draws the accent from this, not from `highlighted`.
+            Accessible.defaultButton: offersSignIn
             text: card.pending ? qsTr("Cancel")
                 : card.authState === WorkshopClient.Failed ? qsTr("Try Again")
                 : card.authState === WorkshopClient.WorkerUnavailable ? qsTr("Check Again")

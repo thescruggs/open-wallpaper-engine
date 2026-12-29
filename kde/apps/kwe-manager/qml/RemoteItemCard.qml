@@ -116,7 +116,7 @@ FocusScope {
             }
             SecondaryLabel {
                 wrapMode: Text.NoWrap
-                text: qsTr("%1 subscribers").arg(Number(cardRoot.subscriptions).toLocaleString(Qt.locale(), "f", 0))
+                text: qsTr("%Ln subscriber(s)", "", cardRoot.subscriptions)
             }
         }
     }

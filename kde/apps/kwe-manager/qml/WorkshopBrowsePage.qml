@@ -526,6 +526,8 @@ Kirigami.Page {
                     readonly property bool pending: browsePage.detail.subscriptionPending === true
                     visible: browsePage.signedIn
                     highlighted: !subscribed
+                    // The desktop style draws the accent from this, not from `highlighted`.
+                    Accessible.defaultButton: !subscribed
                     text: pending ? (subscribed ? qsTr("Unsubscribing…") : qsTr("Subscribing…"))
                         : subscribed ? qsTr("Unsubscribe…") : qsTr("Subscribe")
                     icon.name: pending ? "view-refresh-symbolic"
@@ -546,6 +548,8 @@ Kirigami.Page {
                     id: signInButton
                     visible: !browsePage.signedIn
                     highlighted: true
+                    // The desktop style draws the accent from this, not from `highlighted`.
+                    Accessible.defaultButton: true
                     text: qsTr("Sign In to Steam")
                     icon.name: "view-barcode-qr-symbolic"
                     // The sign-in card is behind the sheet.

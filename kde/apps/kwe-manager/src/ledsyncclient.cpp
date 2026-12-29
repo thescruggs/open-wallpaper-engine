@@ -686,7 +686,7 @@ void LedSyncClient::failTransport(const QString &error) {
     if (isCanvasKind(kind)) {
         if (kind == Kind::CanvasGet && m_canvasState == QStringLiteral("loading"))
             setCanvasState(QStringLiteral("failed"));
-        setCanvasError(kind == Kind::Identify  ? tr("The zone could not be identified: %1").arg(error)
+        setCanvasError(kind == Kind::Identify  ? tr("The channel could not be identified: %1").arg(error)
                        : kind == Kind::CanvasSet ? tr("The lighting layout was not saved: %1").arg(error)
                                                  : tr("The lighting layout could not be read: %1").arg(error));
         settleCanvas();
@@ -801,7 +801,7 @@ void LedSyncClient::applyStatus(const QJsonObject &status) {
             const auto zoneName = boundedText(zone.value(QStringLiteral("name")));
             zoneEntry.insert(QStringLiteral("hasName"), !zoneName.isEmpty());
             zoneEntry.insert(QStringLiteral("name"),
-                             zoneName.isEmpty() ? tr("Zone %1").arg(index + 1) : zoneName);
+                             zoneName.isEmpty() ? tr("Channel %1").arg(index + 1) : zoneName);
             auto kind = boundedText(zone.value(QStringLiteral("type")));
             if (kind.isEmpty())
                 kind = boundedText(zone.value(QStringLiteral("kind")));
@@ -1199,7 +1199,7 @@ void LedSyncClient::setPlacement(const QString &device, int zone, int first, dou
         next.replace(index, *normalised);
     } else {
         if (next.size() >= MaxPlacements) {
-            setCanvasError(tr("At most %1 zones and strips can be placed.").arg(MaxPlacements));
+            setCanvasError(tr("At most %1 channels and strips can be placed.").arg(MaxPlacements));
             return;
         }
         const PartRange range{first, count};
@@ -1235,7 +1235,7 @@ void LedSyncClient::setPartLabel(const QString &device, int zone, int first, con
 
 QString LedSyncClient::validateParts(const QString &device, int zone, const QVariantList &parts) const {
     if (!deviceIdPattern().match(device).hasMatch() || zone < 0 || zone > MaxZoneIndex)
-        return tr("This zone cannot be placed.");
+        return tr("This channel cannot be placed.");
     const int leds = zoneLeds(device, zone);
     QList<std::pair<QString, PartRange>> ranges;
     for (const auto &value : parts) {
@@ -1248,10 +1248,10 @@ QString LedSyncClient::validateParts(const QString &device, int zone, const QVar
         if (!firstOk || !countOk || !validPartRange(first, count))
             return tr("%1 is outside the LEDs a strip can cover.").arg(label.isEmpty() ? tr("A strip") : label);
         if (leds >= 0 && first >= leds)
-            return tr("%1 starts at LED %2, but the zone has only %3 LEDs.")
+            return tr("%1 starts at LED %2, but the channel has only %3 LEDs.")
                 .arg(label.isEmpty() ? tr("A strip") : label).arg(first + 1).arg(leds);
         if (leds >= 0 && count > 0 && qint64(first) + count > leds)
-            return tr("%1 ends at LED %2, but the zone has only %3 LEDs.")
+            return tr("%1 ends at LED %2, but the channel has only %3 LEDs.")
                 .arg(label.isEmpty() ? tr("A strip") : label).arg(qint64(first) + count).arg(leds);
         const PartRange range{first, count};
         for (const auto &[otherLabel, other] : ranges) {
@@ -1266,7 +1266,7 @@ QString LedSyncClient::validateParts(const QString &device, int zone, const QVar
             ++others;
     }
     if (others + ranges.size() > MaxPlacements)
-        return tr("At most %1 zones and strips can be placed; %2 are placed elsewhere.")
+        return tr("At most %1 channels and strips can be placed; %2 are placed elsewhere.")
             .arg(MaxPlacements).arg(others);
     return {};
 }
@@ -1366,7 +1366,7 @@ QString LedSyncClient::splitZone(const QString &device, int zone, const QVariant
                                              false, QStringLiteral("auto"));
         }
         if (!normalised)
-            return tr("This zone cannot be placed.");
+            return tr("This channel cannot be placed.");
         taken.push_back({normalised->value(QStringLiteral("x")).toDouble(),
                          normalised->value(QStringLiteral("y")).toDouble()});
         previous = *normalised;
@@ -1503,7 +1503,7 @@ void LedSyncClient::applyCanvasAnswer(Kind kind, const QJsonObject &result,
             emit identifySent(params.value(QStringLiteral("device")).toString(),
                               params.value(QStringLiteral("zone")).toInt());
         } else {
-            setCanvasError(tr("LED sync did not flash the zone. Is it connected to OpenRGB?"));
+            setCanvasError(tr("LED sync did not flash the channel. Is it connected to OpenRGB?"));
         }
         return;
     }
@@ -1593,7 +1593,7 @@ bool LedSyncClient::flushPending(int timeoutMilliseconds) {
 void LedSyncClient::handleCanvasFailure(Kind kind, const QString &error, const QString &detail) {
     if (error == QStringLiteral("unknown_method")) {
         if (kind == Kind::Identify) {
-            setCanvasError(tr("Identifying zones needs a newer wallpaper service."));
+            setCanvasError(tr("Identifying channels needs a newer wallpaper service."));
         } else {
             setCanvasState(QStringLiteral("unsupported"));
             setCanvasError({});
@@ -1606,8 +1606,8 @@ void LedSyncClient::handleCanvasFailure(Kind kind, const QString &error, const Q
         message = tr("The wallpaper service returned an invalid lighting layout answer.");
     } else if (kind == Kind::Identify) {
         message = detail.isEmpty()
-            ? tr("The zone could not be identified (%1). LED sync needs to be connected to OpenRGB.").arg(error)
-            : tr("The zone could not be identified: %1").arg(detail);
+            ? tr("The channel could not be identified (%1). LED sync needs to be connected to OpenRGB.").arg(error)
+            : tr("The channel could not be identified: %1").arg(detail);
     } else if (kind == Kind::CanvasSet) {
         message = detail.isEmpty() ? tr("The lighting layout was not saved (%1).").arg(error)
                                    : tr("The lighting layout was not saved: %1").arg(detail);

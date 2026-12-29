@@ -1130,17 +1130,17 @@ Kirigami.Page {
                 Layout.fillWidth: true
                 Layout.topMargin: Kirigami.Units.smallSpacing
                 spacing: Kirigami.Units.smallSpacing
-                SmallLabel {
+                SecondaryLabel {
                     Layout.fillWidth: true
                     text: qsTr("Name")
                     Accessible.ignored: true
                 }
-                SmallLabel {
+                SecondaryLabel {
                     Layout.preferredWidth: splitDialog.spinWidth
                     text: qsTr("First LED")
                     Accessible.ignored: true
                 }
-                SmallLabel {
+                SecondaryLabel {
                     Layout.preferredWidth: splitDialog.spinWidth
                     text: qsTr("Last LED")
                     Accessible.ignored: true
@@ -1192,7 +1192,7 @@ Kirigami.Page {
                             Accessible.name: qsTr("Last LED of strip %1").arg(stripRow.index + 1)
                             onValueModified: splitDialog.edit(stripRow.index, "last", value)
                         }
-                        IconToolButton {
+                        IconButton {
                             Layout.preferredWidth: splitDialog.buttonWidth
                             icon.name: "list-remove"
                             enabled: stripRows.count > 1
@@ -1210,7 +1210,7 @@ Kirigami.Page {
                             Layout.preferredHeight: Kirigami.Units.iconSizes.small
                             Accessible.ignored: true
                         }
-                        SmallLabel {
+                        SecondaryLabel {
                             Layout.fillWidth: true
                             text: stripRow.error
                             Accessible.role: Accessible.AlertMessage
@@ -1230,13 +1230,13 @@ Kirigami.Page {
                     Accessible.description: splitDialog.addHint
                     onClicked: splitDialog.addRow()
                 }
-                SmallLabel {
+                SecondaryLabel {
                     Layout.fillWidth: true
                     text: splitDialog.addHint
                 }
             }
 
-            SmallLabel {
+            SecondaryLabel {
                 Layout.fillWidth: true
                 visible: text !== ""
                 text: splitDialog.uncoveredText
@@ -1251,23 +1251,9 @@ Kirigami.Page {
         }
     }
 
-    // SecondaryLabel.qml and IconButton.qml, repeated here: the page is also
-    // compiled into the lighting page test's own QML module, which does not
-    // list those two files.
-    component SmallLabel: Controls.Label {
-        font: Kirigami.Theme.smallFont
-        textFormat: Text.PlainText
-        wrapMode: Text.WordWrap
-    }
-    component IconToolButton: Controls.ToolButton {
-        display: Controls.AbstractButton.IconOnly
-        Accessible.name: text
-        Controls.ToolTip.visible: hovered || visualFocus
-        Controls.ToolTip.text: text
-    }
 
     // The expand / collapse toggle of the selected row.
-    component ExpandToggle: IconToolButton {
+    component ExpandToggle: IconButton {
         property bool expanded: false
         property string rowName: ""
         objectName: "expandToggle"
@@ -1710,6 +1696,8 @@ Kirigami.Page {
                     text: qsTr("Place")
                     icon.name: "list-add"
                     highlighted: true
+                    // The desktop style draws the accent from this, not from `highlighted`.
+                    Accessible.defaultButton: true
                     enabled: ledSync.placements.length < ledSync.maxPlacements
                     Accessible.name: qsTr("Place the selected channel on the canvas")
                     onClicked: lightingPage.place(lightingPage.selectedDevice, lightingPage.selectedZone)
@@ -1770,7 +1758,7 @@ Kirigami.Page {
 
         ColumnLayout {
             spacing: 0
-            SmallLabel {
+            SecondaryLabel {
                 objectName: "identifyNote"
                 Layout.fillWidth: true
                 visible: text !== ""
@@ -1782,7 +1770,7 @@ Kirigami.Page {
                 text: qsTr("Open Settings")
                 onClicked: lightingPage.openSettingsRequested()
             }
-            SmallLabel {
+            SecondaryLabel {
                 Layout.fillWidth: true
                 visible: !lightingPage.selectedPlaced && ledSync.placements.length >= ledSync.maxPlacements
                 text: qsTr("The canvas is full. Remove a placement to place another.")
@@ -1890,7 +1878,7 @@ Kirigami.Page {
                             color: zoneDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                         }
                         // The state first: the end is what gets elided.
-                        SmallLabel {
+                        SecondaryLabel {
                             objectName: "zoneSubtitle"
                             Layout.fillWidth: true
                             text: zoneColumn.title !== zoneColumn.openRgbName
@@ -1903,7 +1891,7 @@ Kirigami.Page {
                             color: zoneDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                         }
                     }
-                    IconToolButton {
+                    IconButton {
                         objectName: "renameButton"
                         icon.name: "edit-rename"
                         text: qsTr("Rename channel %1").arg(zoneColumn.title)
@@ -2006,7 +1994,7 @@ Kirigami.Page {
                                     elide: Text.ElideRight
                                     color: partDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                                 }
-                                SmallLabel {
+                                SecondaryLabel {
                                     Layout.fillWidth: true
                                     text: qsTr("%1 · %2").arg(partColumn.stateText).arg(partColumn.range)
                                     wrapMode: Text.NoWrap
@@ -2033,7 +2021,7 @@ Kirigami.Page {
                 }
             }
 
-            SmallLabel {
+            SecondaryLabel {
                 Layout.fillWidth: true
                 Layout.leftMargin: lightingPage.listIndent * 2
                 // The open panel of the channel says it too.
@@ -2336,7 +2324,7 @@ Kirigami.Page {
                     Layout.fillWidth: true
                     implicitHeight: Math.max(backgroundCaption.implicitHeight, keyHint.implicitHeight)
                     readonly property bool showsKeys: canvasArea.activeFocus && ledSync.placements.length > 0
-                    SmallLabel {
+                    SecondaryLabel {
                         id: backgroundCaption
                         width: parent.width
                         visible: !parent.showsKeys
@@ -2344,7 +2332,7 @@ Kirigami.Page {
                             ? qsTr("Frame shown as a grid: apply a wallpaper to see it here.")
                             : qsTr("Background: the wallpaper applied most recently.")
                     }
-                    SmallLabel {
+                    SecondaryLabel {
                         id: keyHint
                         objectName: "keyHint"
                         width: parent.width
@@ -2421,13 +2409,13 @@ Kirigami.Page {
                                 Layout.fillWidth: true
                                 text: deviceDelegate.modelData.name
                             }
-                            SmallLabel {
+                            SecondaryLabel {
                                 Layout.fillWidth: true
                                 Layout.leftMargin: lightingPage.listIndent
                                 visible: !deviceDelegate.synced
                                 text: qsTr("Not synced: LED sync leaves this device alone. Turn it on in Settings.")
                             }
-                            SmallLabel {
+                            SecondaryLabel {
                                 Layout.fillWidth: true
                                 Layout.leftMargin: lightingPage.listIndent
                                 visible: deviceDelegate.modelData.zones.length === 0
@@ -2467,7 +2455,7 @@ Kirigami.Page {
                 }
             }
 
-            SmallLabel {
+            SecondaryLabel {
                 Layout.fillWidth: true
                 visible: lightingPage.unlistedPlacements > 0
                 text: qsTr("Kept for devices that are not connected right now: %n placement(s)", "", lightingPage.unlistedPlacements)

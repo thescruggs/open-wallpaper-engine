@@ -166,7 +166,13 @@ switch, a mode picker (Ambient / Spectrum / Ambient + pulse, each with a
 one-line description; the switch covers "off", so Off is not a picker entry
 — a daemon whose stored mode is `off` shows "Off" until another mode is
 chosen), a brightness slider (0–100 %, steps of 5), an update-rate spin box
-(1–20 Hz) and one checkbox per detected device (name, vendor, LED count).
+(1–20 Hz) and one row per detected device (name, vendor, LED count) with
+two checkboxes beside the name: "Sync" and "White light".
+Layout (UI pass, 2026-12-29): Settings and LED sync share one centred
+reading column capped at 36 grid units. Each control has one short line of
+help under it; longer background sits behind "More About This". A rejected
+write shows in the page header, so it is seen wherever the page is
+scrolled. Counts use plural forms ("1 device found" / "9 devices found").
 `led.status` is polled every 3 s only while Settings is visible and its
 window is not minimised (review fixes C2).
 
@@ -220,8 +226,8 @@ values.
 
 ### Lighting tab (OpenRGB canvas, slice C3)
 
-A footer tab "Lighting" (`LightingPage.qml`) is shown only while LED sync is
-enabled; turning sync off while the tab is open falls back to Settings.
+A "Lighting" destination in the tab bar (`LightingPage.qml`) is shown only
+while LED sync is enabled; turning sync off while the tab is open falls back to Settings.
 `--start-page lighting` opens it for smokes and screenshots.
 
 - **Canvas**: the wallpaper frame at its aspect ratio (the most recently
@@ -343,8 +349,26 @@ enabled; turning sync off while the tab is open falls back to Settings.
   too ("starts at LED 11, but the zone has only 10 LEDs now"); one that
   only reaches past the end gets a mild information icon and hint ("LED
   sync drives the 5 that exist"), not the warning.
-- **Keyboard**: the canvas takes focus; arrows move the selected zone or
-  strip by 1 % of the frame, Shift+arrows resize it, Delete removes it.
+- **Keyboard** (UI pass, 2026-12-29): the canvas is one Tab stop from
+  outside. Inside it, Tab / Shift+Tab and Page Down / Page Up walk the
+  placements, arrows move the selected one by 1 % of the frame,
+  Shift+arrows resize it, Delete removes it and Escape deselects (focus
+  then leaves with the next Tab). The keys are listed in a caption under
+  the canvas. The focus ring is drawn outside the frame. List rows are Tab
+  stops and scroll into view when focused.
+- **Vocabulary and grouping** (UI pass, 2026-12-29): the words are
+  "channel" (an OpenRGB zone) and "strip" (a labelled LED range of one);
+  "zone" no longer appears in the interface or in LED error text. A channel
+  that is not split has one name, shown once. Each row leads with its
+  state ("Placed · Linear · 10 LEDs"). A device's unplaced channels sit in
+  a collapsed "Not placed (N)" group. Page-wide actions ("Choose Synced
+  Devices in Settings", "Reset All…") are in the page header.
+- **Undo**: Remove and "Merge into One" show a passive notification with
+  Undo instead of asking first; "Reset All…" still asks.
+- **Canvas drawing**: LED dots and labels use scheme colours with a halo,
+  so they stay readable over any wallpaper preview and in light and dark
+  schemes; labels are moved so they never overlap; the resize handle has a
+  24 px target.
   Every control has an accessible name (strips include their label and
   range); placed zones and strips read out their position, size and
   direction.

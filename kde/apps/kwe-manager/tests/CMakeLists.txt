@@ -204,6 +204,8 @@ qt_add_executable(kwe-lighting-page-test
 )
 set_source_files_properties(../qml/LightingPage.qml PROPERTIES QT_RESOURCE_ALIAS LightingPage.qml)
 set_source_files_properties(../qml/PlacementItem.qml PROPERTIES QT_RESOURCE_ALIAS PlacementItem.qml)
+set_source_files_properties(../qml/SecondaryLabel.qml PROPERTIES QT_RESOURCE_ALIAS SecondaryLabel.qml)
+set_source_files_properties(../qml/IconButton.qml PROPERTIES QT_RESOURCE_ALIAS IconButton.qml)
 set_source_files_properties(lighting/LightingHarness.qml PROPERTIES QT_RESOURCE_ALIAS LightingHarness.qml)
 qt_add_qml_module(kwe-lighting-page-test
     URI KweLightingTest
@@ -212,6 +214,8 @@ qt_add_qml_module(kwe-lighting-page-test
     QML_FILES
         ../qml/LightingPage.qml
         ../qml/PlacementItem.qml
+        ../qml/SecondaryLabel.qml
+        ../qml/IconButton.qml
         lighting/LightingHarness.qml
 )
 target_link_libraries(kwe-lighting-page-test PRIVATE

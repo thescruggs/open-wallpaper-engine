@@ -231,6 +231,8 @@ Kirigami.Page {
                     text: qsTr("New Playlist…")
                     icon.name: "list-add-symbolic"
                     highlighted: true
+                    // The desktop style draws the accent from this, not from `highlighted`.
+                    Accessible.defaultButton: true
                     onClicked: playlistsPage.newPlaylistRequested()
                 }
             }

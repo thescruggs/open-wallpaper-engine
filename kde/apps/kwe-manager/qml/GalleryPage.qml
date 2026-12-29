@@ -296,6 +296,8 @@ Kirigami.Page {
                         text: qsTr("Done")
                         icon.name: "dialog-ok-apply-symbolic"
                         highlighted: true
+                        // The desktop style draws the accent from this, not from `highlighted`.
+                        Accessible.defaultButton: true
                         Accessible.description: qsTr("Finish and return to the playlist")
                         onClicked: galleryPage.finishEditing()
                     }
@@ -536,7 +538,7 @@ Kirigami.Page {
                     Accessible.ignored: true
                 }
                 SecondaryLabel {
-                    text: qsTr("%1 need attention").arg(catalogStats.issueCount)
+                    text: qsTr("%n need(s) attention", "", catalogStats.issueCount)
                 }
             }
         }
