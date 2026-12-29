@@ -379,16 +379,296 @@ private slots:
         const auto names = m_daemon.zoneNames;
         QCOMPARE(names.size(), 2);
         shot(QStringLiteral("5-renamed-channels"));
-        // The OpenRGB name stays visible as the row's second line.
+        // The OpenRGB name stays visible at the end of the row's second line.
         QVERIFY(prop(findNamed(findNamed(m_page, zoneRow(2)), QStringLiteral("zoneSubtitle")), "text")
-                    .toString().startsWith(QStringLiteral("Channel B7")));
-        // Reset (the dialog's "Reset name" calls this): OpenRGB's name again.
+                    .toString().endsWith(QStringLiteral("Channel B7")));
+        // Reset (the dialog's "Reset Name" does this): OpenRGB's name again.
         m_client->clearChannelName(HubId, 0);
         QTRY_COMPARE(prop(item(0), "label").toString(), QStringLiteral("ARGB Hub — Channel A1"));
         QTRY_VERIFY(rowText(zoneRow(0)).startsWith(QStringLiteral("Channel A1")));
     }
 
+    // The canvas by keyboard alone: Tab and Page keys walk the placements in
+    // list order, Tab leaves at the ends, Escape deselects.
+    void canvasKeysWalkThePlacements() {
+        loadStrips();
+        focusCanvas();
+        auto *hint = named(QStringLiteral("keyHint"));
+        QTRY_VERIFY(hint != nullptr && hint->isVisible());
+        QVERIFY(named(QStringLiteral("canvasFocusRing"))->isVisible());
+        QCOMPARE(selection(), QString());
+        for (const auto &expected : {QStringLiteral("0/0"), QStringLiteral("0/7"), QStringLiteral("1/0")}) {
+            key(Qt::Key_Tab);
+            QCOMPARE(selection(), expected);
+            QVERIFY(m_canvasHasFocus());
+        }
+        QVERIFY(prop(item(1), "selected").toBool());
+        QTRY_VERIFY(prop(findNamed(m_page, zoneRow(1)), "highlighted").toBool());
+        shot(QStringLiteral("6-canvas-keys"));
+        // Page Down stays at the end; Tab leaves and keeps the selection.
+        key(Qt::Key_PageDown);
+        QCOMPARE(selection(), QStringLiteral("1/0"));
+        QVERIFY(m_canvasHasFocus());
+        key(Qt::Key_Tab);
+        QVERIFY(!m_canvasHasFocus());
+        QVERIFY(!hint->isVisible());
+        QCOMPARE(selection(), QStringLiteral("1/0"));
+
+        focusCanvas();
+        key(Qt::Key_PageUp);
+        QCOMPARE(selection(), QStringLiteral("0/7"));
+        key(Qt::Key_Backtab, Qt::ShiftModifier);
+        QCOMPARE(selection(), QStringLiteral("0/0"));
+        key(Qt::Key_Backtab, Qt::ShiftModifier);
+        QVERIFY(!m_canvasHasFocus());
+
+        // Arrows and Shift+arrows act on the selected one; Escape clears.
+        focusCanvas();
+        const auto before = m_client->placement(HubId, 0, 0);
+        key(Qt::Key_Right);
+        key(Qt::Key_Down, Qt::ShiftModifier);
+        const auto after = m_client->placement(HubId, 0, 0);
+        QVERIFY(qAbs(after.value(QStringLiteral("x")).toDouble() - before.value(QStringLiteral("x")).toDouble() - 0.01) < 1e-6);
+        QVERIFY(qAbs(after.value(QStringLiteral("h")).toDouble() - before.value(QStringLiteral("h")).toDouble() - 0.01) < 1e-6);
+        key(Qt::Key_Escape);
+        QCOMPARE(selection(), QString());
+        QVERIFY(m_canvasHasFocus());
+    }
+
+    // Delete, Remove and Merge can be undone, with everything the placement
+    // had.
+    void removeAndMergeCanBeUndone() {
+        loadStrips();
+        const auto front = m_client->placement(HubId, 0, 0);
+        const auto back = m_client->placement(HubId, 0, 7);
+        focusCanvas();
+        key(Qt::Key_Tab);
+        key(Qt::Key_Delete);
+        QVERIFY(!m_client->isPlaced(HubId, 0, 0));
+        QVERIFY(m_canvasHasFocus());
+        shot(QStringLiteral("7-undo-offered"));
+        QTest::keySequence(m_window, QKeySequence::Undo);
+        QTRY_COMPARE(m_client->placement(HubId, 0, 0), front);
+        QCOMPARE(m_client->placement(HubId, 0, 7), back);
+        QCOMPARE(selection(), QStringLiteral("0/0"));
+        // One level only.
+        QVERIFY(m_page->property("undoRecord").isNull() || !m_page->property("undoRecord").toBool());
+
+        clickNamedRow(zoneRow(0));
+        QTRY_COMPARE(selection(), QStringLiteral("0/-1"));
+        QVERIFY(QMetaObject::invokeMethod(m_page, "mergeSelected"));
+        QVERIFY(!m_client->isZoneSplit(HubId, 0));
+        QCOMPARE(selection(), QStringLiteral("0/0"));
+        QTRY_VERIFY(named(zoneRow(0))->hasActiveFocus());
+        QTest::keySequence(m_window, QKeySequence::Undo);
+        QTRY_VERIFY(m_client->isZoneSplit(HubId, 0));
+        QCOMPARE(m_client->placement(HubId, 0, 0), front);
+        QCOMPARE(m_client->placement(HubId, 0, 7), back);
+
+        // A whole channel.
+        const auto whole = m_client->placement(HubId, 1, 0);
+        clickItem(1);
+        QTRY_COMPARE(selection(), QStringLiteral("1/0"));
+        key(Qt::Key_Delete);
+        QVERIFY(!m_client->isPlaced(HubId, 1, 0));
+        QTest::keySequence(m_window, QKeySequence::Undo);
+        QTRY_COMPARE(m_client->placement(HubId, 1, 0), whole);
+        QTRY_VERIFY(!m_client->canvasBusy());
+        QCOMPARE(m_daemon.canvas.size(), 3);
+    }
+
+    // An unsplit channel has one name. A label from an earlier version is
+    // shown until the channel is renamed, and does not come back.
+    void anUnsplitChannelHasOneName() {
+        auto old = wholeZone(0, QStringLiteral("Channel A1"), 0.25, 0.1, 0.5, 0.08);
+        old.insert(QStringLiteral("label"), QStringLiteral("Old label"));
+        m_daemon.canvas = QJsonArray{old, wholeZone(1, QStringLiteral("Channel A2"), 0.25, 0.6, 0.4, 0.06)};
+        m_client->loadCanvas();
+        QTRY_COMPARE(prop(item(0), "label").toString(), QStringLiteral("Old label"));
+        QCOMPARE(rowText(zoneRow(0)), QStringLiteral("Old label"));
+        clickItem(0);
+        QTRY_VERIFY(named(QStringLiteral("stripNameField")) != nullptr);
+        auto *field = named(QStringLiteral("stripNameField"));
+        QCOMPARE(field->property("text").toString(), QStringLiteral("Old label"));
+        field->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keySequence(m_window, QKeySequence::SelectAll);
+        key(Qt::Key_X);
+        // Finished by selecting another channel: still this one's name.
+        clickItem(1);
+        QTRY_COMPARE(m_client->channelName(HubId, 0), QStringLiteral("x"));
+        QCOMPARE(m_client->channelName(HubId, 1), QString());
+        QCOMPARE(m_client->placement(HubId, 0, 0).value(QStringLiteral("label")).toString(), QString());
+        QTRY_COMPARE(prop(item(0), "label").toString(), QStringLiteral("x"));
+        QCOMPARE(rowText(zoneRow(0)), QStringLiteral("x"));
+    }
+
+    // Many channels that are not placed are one collapsed row; opening it,
+    // placing one and removing it keep the focus on that channel's row.
+    void unplacedChannelsAreGrouped() {
+        auto status = hubStatus();
+        auto hub = status.value(QStringLiteral("devices")).toArray().at(0).toObject();
+        auto zones = hub.value(QStringLiteral("zones")).toArray();
+        for (int i = 0; i < 12; ++i)
+            zones.append(zoneJson(QStringLiteral("Empty %1").arg(i), 0));
+        hub.insert(QStringLiteral("zones"), zones);
+        status.insert(QStringLiteral("devices"), QJsonArray{hub});
+        m_daemon.workerStatus = status;
+        m_window->resize(1200, 600); // shorter than the list
+        m_client->refresh();
+        const auto group = QStringLiteral("unplacedGroup/%1").arg(HubId);
+        QTRY_VERIFY(named(group) != nullptr && named(group)->isVisible());
+        QTRY_VERIFY(rowText(group).contains(QStringLiteral("14")));
+        QVERIFY(named(zoneRow(2)) == nullptr);
+        named(group)->forceActiveFocus(Qt::TabFocusReason);
+        key(Qt::Key_Space);
+        QTRY_VERIFY(named(zoneRow(2)) != nullptr);
+        shot(QStringLiteral("8-group-open"));
+
+        // Tab through the whole list: the focused control stays in view.
+        auto *list = named(group);
+        while (list != nullptr && !list->inherits("QQuickFlickable"))
+            list = list->parentItem();
+        QVERIFY(list != nullptr);
+        bool reachedLast = false;
+        for (int i = 0; i < 60 && !reachedLast; ++i) {
+            key(Qt::Key_Tab);
+            QTest::qWait(5);
+            QQuickItem *focus = m_window->activeFocusItem();
+            QVERIFY(focus != nullptr);
+            if (!list->isAncestorOf(focus))
+                break;
+            const qreal top = focus->mapToItem(list, QPointF(0, 0)).y();
+            QVERIFY2(top >= -1 && top + focus->height() <= list->height() + 1,
+                     qPrintable(QStringLiteral("%1 at %2").arg(focus->objectName()).arg(top)));
+            reachedLast = focus->objectName() == zoneRow(15);
+        }
+        QVERIFY(reachedLast);
+        QVERIFY(list->property("contentY").toReal() > 0);
+
+        QVERIFY(QMetaObject::invokeMethod(m_page, "place", Q_ARG(QVariant, HubId), Q_ARG(QVariant, 2)));
+        QTRY_VERIFY(m_client->isPlaced(HubId, 2, 0));
+        QTRY_VERIFY(named(zoneRow(2)) != nullptr && named(zoneRow(2))->hasActiveFocus());
+        QVERIFY(QMetaObject::invokeMethod(m_page, "removeSelected"));
+        QTRY_VERIFY(named(zoneRow(2)) != nullptr && named(zoneRow(2))->hasActiveFocus());
+    }
+
+    // "Add Strip" on a fully covered channel divides a strip: no overlap.
+    void addStripNeverOverlaps() {
+        auto *dialog = m_page->findChild<QObject *>(QStringLiteral("splitDialog"));
+        QVERIFY(dialog != nullptr);
+        QVERIFY(QMetaObject::invokeMethod(dialog, "openFor", Q_ARG(QVariant, HubId), Q_ARG(QVariant, 0)));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        for (int rows = 2; rows <= 19; ++rows) {
+            QVERIFY(dialog->property("canAdd").toBool());
+            QVERIFY(QMetaObject::invokeMethod(dialog, "addRow"));
+            QVERIFY2(dialog->property("rowsValid").toBool(), qPrintable(QString::number(rows)));
+            QCOMPARE(dialog->property("uncoveredText").toString(), QString());
+            if (rows == 3)
+                shot(QStringLiteral("9-split-dialog"));
+        }
+        // 19 LEDs, 19 strips.
+        QVERIFY(!dialog->property("canAdd").toBool());
+        QVERIFY(!dialog->property("addHint").toString().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
+    }
+
+    // The labels on the canvas never overlap; the selected one is shown.
+    void labelsDoNotOverlap() {
+        QJsonArray canvas;
+        for (int zone = 0; zone < 4; ++zone)
+            canvas.append(wholeZone(zone, QStringLiteral("Channel %1").arg(QStringList{
+                                        QStringLiteral("A1"), QStringLiteral("A2"), QStringLiteral("B7"),
+                                        QStringLiteral("B8")}.at(zone)), 0.3 + zone * 0.01, 0.4, 0.3, 0.05));
+        m_daemon.canvas = canvas;
+        m_client->loadCanvas();
+        QTRY_VERIFY(item(3) != nullptr);
+        for (int selected = 0; selected < 4; ++selected) {
+            focusCanvas();
+            key(selected == 0 ? Qt::Key_Escape : Qt::Key_PageDown);
+            if (selected == 0)
+                key(Qt::Key_PageDown);
+            QTRY_VERIFY(prop(item(selected), "labelSlot").toInt() >= 0);
+            QTest::qWait(20);
+            QList<QRectF> shown;
+            QQuickItem *frame = item(0)->parentItem();
+            for (QQuickItem *child : frame->childItems()) {
+                if (child->objectName() == QStringLiteral("placementLabel") && child->isVisible())
+                    shown.append(QRectF(child->x(), child->y(), child->width(), child->height()));
+            }
+            QVERIFY(!shown.isEmpty());
+            for (int a = 0; a < shown.size(); ++a) {
+                for (int b = a + 1; b < shown.size(); ++b)
+                    QVERIFY(!shown.at(a).adjusted(0.5, 0.5, -0.5, -0.5).intersects(shown.at(b)));
+            }
+        }
+    }
+
+    // A tiny placement: the handle is a 24 px target, and the item can
+    // still be dragged.
+    void tinyPlacementsCanBeResizedAndMoved() {
+        m_daemon.canvas = QJsonArray{wholeZone(0, QStringLiteral("Channel A1"), 0.5, 0.5, 0.01, 0.01)};
+        m_client->loadCanvas();
+        QTRY_VERIFY(item(0) != nullptr && item(0)->width() < 20);
+        QTRY_VERIFY(qAbs(m_client->placement(HubId, 0, 0).value(QStringLiteral("w")).toDouble() - 0.01) < 1e-6);
+        focusCanvas();
+        key(Qt::Key_Tab);
+        auto *handle = qobject_cast<QQuickItem *>(findNamed(item(0), QStringLiteral("resizeHandle")));
+        QVERIFY(handle != nullptr && handle->isVisible());
+        QVERIFY(handle->width() >= 24 && handle->height() >= 24);
+        drag(item(0)->mapToScene(QPointF(1, 1)), QPointF(40, 0));
+        const auto moved = m_client->placement(HubId, 0, 0);
+        QVERIFY(moved.value(QStringLiteral("x")).toDouble() > 0.51);
+        QVERIFY(qAbs(moved.value(QStringLiteral("w")).toDouble() - 0.01) < 0.002);
+        drag(item(0)->mapToScene(QPointF(item(0)->width() + 6, item(0)->height() + 6)), QPointF(60, 40));
+        QVERIFY(m_client->placement(HubId, 0, 0).value(QStringLiteral("w")).toDouble() > 0.04);
+    }
+
+    // The smallest window (Main.qml: 760 x 520): canvas, list and caption
+    // are inside the page.
+    void fitsTheMinimumWindow() {
+        loadStrips();
+        m_window->resize(760, 520);
+        QTRY_COMPARE(m_window->width(), 760);
+        focusCanvas();
+        key(Qt::Key_Tab);
+        QTest::qWait(100);
+        shot(QStringLiteral("10-minimum"));
+        auto *page = qobject_cast<QQuickItem *>(m_page);
+        for (const auto &name : {QStringLiteral("canvasArea"), QStringLiteral("keyHint"), zoneRow(0)}) {
+            auto *target = named(name);
+            QVERIFY2(target != nullptr && target->isVisible(), qPrintable(name));
+            const QRectF r = target->mapRectToItem(page, QRectF(0, 0, target->width(), target->height()));
+            QVERIFY2(r.left() >= 0 && r.right() <= page->width() && r.bottom() <= page->height(), qPrintable(name));
+        }
+        QVERIFY(named(QStringLiteral("canvasArea"))->height() >= 120);
+    }
+
+    // No canvas: the focus is on the placeholder's button, and moves to the
+    // canvas when that appears.
+    void focusFollowsThePlaceholder() {
+        const auto status = m_daemon.workerStatus;
+        m_daemon.workerStatus = QJsonValue::Null;
+        m_daemon.state = QStringLiteral("server_absent");
+        m_client->refresh();
+        QTRY_VERIFY(!m_page->property("showsCanvas").toBool());
+        QVERIFY(QMetaObject::invokeMethod(m_page, "focusContent"));
+        QTRY_VERIFY(m_window->activeFocusItem() != nullptr
+                    && m_window->activeFocusItem()->property("text").toString() == QStringLiteral("Check Again"));
+        m_daemon.workerStatus = status;
+        m_daemon.state = QStringLiteral("active");
+        m_client->refresh();
+        QTRY_VERIFY(m_page->property("showsCanvas").toBool());
+        QTRY_VERIFY(m_canvasHasFocus());
+    }
+
 private:
+    void drag(QPointF from, QPointF by) {
+        QTest::mousePress(m_window, Qt::LeftButton, Qt::NoModifier, from.toPoint());
+        QTest::mouseMove(m_window, (from + by / 2).toPoint());
+        QTest::mouseMove(m_window, (from + by).toPoint());
+        QTest::mouseRelease(m_window, Qt::LeftButton, Qt::NoModifier, (from + by).toPoint());
+    }
+
     QQuickItem *item(int zone) const {
         return qobject_cast<QQuickItem *>(
             findNamed(m_page, QStringLiteral("placement/%1/%2/0").arg(HubId).arg(zone)));
@@ -462,7 +742,7 @@ private:
         click(target, QPointF(qMin(target->width() / 3, 60.0), target->height() / 2));
     }
 
-    // Opens "Rename channel" from the zone's row, types, presses Return.
+    // Opens "Rename Channel" from the zone's row, types, presses Return.
     void renameZone(int zone, const QString &name) {
         auto *rename = qobject_cast<QQuickItem *>(findNamed(findNamed(m_page, zoneRow(zone)), QStringLiteral("renameButton")));
         QVERIFY(rename != nullptr);
@@ -553,14 +833,51 @@ private:
         auto *popup = target->property("popup").value<QObject *>();
         QVERIFY(popup != nullptr);
         QTRY_VERIFY(popup->property("opened").toBool());
-        // Click the entry, as a user does (the org.kde.desktop popup is a
-        // Menu of MenuItems).
+        // Click the entry, as a user does. The org.kde.desktop popup is a
+        // Menu whose list shows the combo box's own delegate model: the
+        // entries are the list's, the Menu itself has none (itemAt is null).
+        auto *list = popup->property("contentItem").value<QQuickItem *>();
+        QVERIFY(list != nullptr);
         QQuickItem *entry = nullptr;
-        QMetaObject::invokeMethod(popup, "itemAt", Q_RETURN_ARG(QQuickItem *, entry), Q_ARG(int, index));
-        QVERIFY(entry != nullptr);
+        QTRY_VERIFY(QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, entry),
+                                              Q_ARG(int, index)) && entry != nullptr);
         QTRY_VERIFY(entry->isVisible() && entry->height() > 0);
         click(entry, QPointF(entry->width() / 2, entry->height() / 2));
         QTRY_VERIFY(!popup->property("visible").toBool());
+    }
+
+    QQuickItem *named(const QString &name) const {
+        return qobject_cast<QQuickItem *>(findNamed(m_window->contentItem(), name));
+    }
+
+    void key(Qt::Key k, Qt::KeyboardModifiers modifiers = Qt::NoModifier) { QTest::keyClick(m_window, k, modifiers); }
+
+    void focusCanvas() {
+        auto *canvas = named(QStringLiteral("canvasArea"));
+        QVERIFY(canvas != nullptr);
+        canvas->forceActiveFocus();
+        QTRY_VERIFY(m_canvasHasFocus());
+    }
+
+    QString selection() const {
+        const auto device = m_page->property("selectedDevice").toString();
+        return device.isEmpty() ? QString() : QStringLiteral("%1/%2").arg(m_page->property("selectedZone").toInt())
+                                                  .arg(m_page->property("selectedFirst").toInt());
+    }
+
+    // Channel A1 as two strips, Front (LEDs 1-7) and Back (8 to the end).
+    void loadStrips() {
+        auto a = wholeZone(0, QStringLiteral("Channel A1"), 0.1, 0.1, 0.5, 0.06, 90);
+        a.insert(QStringLiteral("label"), QStringLiteral("Front"));
+        a.insert(QStringLiteral("count"), 7);
+        auto b = wholeZone(0, QStringLiteral("Channel A1"), 0.1, 0.4, 0.5, 0.06);
+        b.insert(QStringLiteral("label"), QStringLiteral("Back"));
+        b.insert(QStringLiteral("first"), 7);
+        // Not in list order on purpose.
+        m_daemon.canvas = QJsonArray{wholeZone(1, QStringLiteral("Channel A2"), 0.25, 0.6, 0.4, 0.06), b, a};
+        m_client->loadCanvas();
+        QTRY_VERIFY(stripItem(0, 7) != nullptr);
+        QTRY_VERIFY(findNamed(m_page, stripRow(0, 7)) != nullptr);
     }
 
     QTemporaryDir m_root;
