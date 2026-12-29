@@ -4,12 +4,13 @@ import QtQuick.Controls as Controls
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 
-// Gallery card shared by the Installed and Workshop views. Consumes the
-// CatalogModel roles directly; selection goes through WallpaperSelection so
-// both views present the same details pane.
-Item {
+// Gallery card shared by the Library and Workshop views; a CardGrid
+// delegate. Consumes the CatalogModel roles directly; selection goes through
+// WallpaperSelection so both views present the same details.
+FocusScope {
     id: cardRoot
 
+    required property int index
     required property real cellWidth
     required property real cellHeight
     required property bool workshopView
@@ -32,8 +33,9 @@ Item {
     required property string diagnosticSummary
     required property var requestedPermissions
 
-    // Playlist edit mode (GalleryPage): the card shows a checkbox and a click
-    // adds the wallpaper to, or removes it from, the playlist being edited.
+    // Playlist edit mode (GalleryPage): the card shows a checkbox and
+    // activating it adds the wallpaper to, or removes it from, the playlist
+    // being edited.
     property bool selectionMode: false
     property var playlistMembers: ({})
     readonly property bool inPlaylist: playlistMembers[workshopId] === true
@@ -42,164 +44,141 @@ Item {
         && kind !== "invalid"
     signal playlistToggleRequested(string workshopId, bool extendRange)
 
+    // One state line under the title, most urgent first. Icon and text,
+    // never colour alone (UX_DESIGN.md).
+    readonly property string stateText: workshopState === "downloading"
+            ? (workshopProgress >= 0 ? qsTr("Downloading · %1%").arg(workshopProgress) : qsTr("Downloading"))
+        : workshopState === "subscribed_missing" ? qsTr("Awaiting Steam download")
+        : workshopUpdateAvailable ? qsTr("Update available")
+        : WallpaperSelection.compatibilityNeedsAttention(compatibility)
+            ? WallpaperSelection.compatibilityLabel(compatibility)
+        : diagnosticCount > 0 ? qsTr("%n issue(s)", "", diagnosticCount)
+        : ""
+    readonly property string stateIcon: workshopState === "downloading" ? "download-symbolic"
+        : workshopState === "subscribed_missing" ? "download-later-symbolic"
+        : workshopUpdateAvailable ? "update-low-symbolic"
+        : WallpaperSelection.compatibilityNeedsAttention(compatibility)
+            ? WallpaperSelection.compatibilityIcon(compatibility)
+        : diagnosticCount > 0 ? "data-warning-symbolic"
+        : ""
+
+    // CardGrid contract.
+    function activate(extendRange) {
+        if (selectionMode) {
+            if (playlistSelectable)
+                playlistToggleRequested(workshopId, extendRange)
+            return
+        }
+        WallpaperSelection.select(title, workshopId, kind, compatibility, compatibilityDetail, previewUrl, tags, entryUrl, contentRoot, diagnosticSummary, requestedPermissions)
+    }
+    function secondaryAction() {
+        if (!selectionMode)
+            catalogStats.toggleFavorite(workshopId)
+    }
+
     width: cardRoot.cellWidth
     height: cardRoot.cellHeight
 
-    Controls.AbstractButton {
+    MediaCard {
         id: card
         anchors.fill: parent
         anchors.margins: Kirigami.Units.smallSpacing
-        hoverEnabled: true
-        activeFocusOnTab: true
+        focus: true
+        title: cardRoot.title
+        previewUrl: cardRoot.previewUrl
+        fallbackIcon: WallpaperSelection.kindIcon(cardRoot.kind)
+        selected: cardRoot.selectionMode ? cardRoot.inPlaylist
+                                         : WallpaperSelection.selectedId === cardRoot.workshopId
+        current: cardRoot.GridView.isCurrentItem && cardRoot.GridView.view.activeFocus
+            && cardRoot.GridView.view.keyboardNavigation === true
+
         // Qt 6.11: multi-argument String.arg() throws; chain single-arg calls.
-        Accessible.name: (cardRoot.workshopUpdateAvailable
-                ? qsTr("%1, %2 wallpaper, %3, update available")
-                : qsTr("%1, %2 wallpaper, %3"))
-            .arg(cardRoot.title).arg(cardRoot.kind)
-            .arg(WallpaperSelection.compatibilityLabel(cardRoot.compatibility))
-        Accessible.description: !cardRoot.selectionMode ? ""
-            : !cardRoot.playlistSelectable ? qsTr("Cannot be added to a playlist")
-            : cardRoot.inPlaylist ? qsTr("In the playlist") : qsTr("Not in the playlist")
+        Accessible.name: qsTr("%1, %2").arg(cardRoot.title).arg(WallpaperSelection.kindLabel(cardRoot.kind))
+        Accessible.description: {
+            const parts = [WallpaperSelection.compatibilityLabel(cardRoot.compatibility)]
+            if (cardRoot.stateText !== "" && cardRoot.stateText !== parts[0])
+                parts.push(cardRoot.stateText)
+            if (cardRoot.favorite)
+                parts.push(qsTr("Favorite"))
+            if (cardRoot.selectionMode)
+                parts.push(!cardRoot.playlistSelectable ? qsTr("Cannot be added to a playlist")
+                    : cardRoot.inPlaylist ? qsTr("In the playlist") : qsTr("Not in the playlist"))
+            return parts.join(", ")
+        }
         Accessible.checkable: cardRoot.selectionMode
         Accessible.checked: cardRoot.selectionMode && cardRoot.inPlaylist
-        // Keyboard activation lands here in both modes; pointer clicks in
-        // selection mode go through the overlay below so Shift is known.
-        onClicked: cardRoot.selectionMode
-            ? (cardRoot.playlistSelectable ? cardRoot.playlistToggleRequested(cardRoot.workshopId, false) : undefined)
-            : WallpaperSelection.select(cardRoot.title, cardRoot.workshopId, cardRoot.kind, cardRoot.compatibility, cardRoot.compatibilityDetail, cardRoot.previewUrl, cardRoot.tags, cardRoot.entryUrl, cardRoot.contentRoot, cardRoot.diagnosticSummary, cardRoot.requestedPermissions)
 
-        background: Rectangle {
-            radius: Kirigami.Units.cornerRadius
-            color: card.down || card.checked ? Kirigami.Theme.alternateBackgroundColor
-                 : card.hovered ? Kirigami.Theme.hoverColor
-                 : Kirigami.Theme.backgroundColor
-            border.width: card.activeFocus || (cardRoot.selectionMode && cardRoot.inPlaylist) ? 2 : 1
-            // Kirigami 6.28 no longer provides Theme.separatorColor; tint the
-            // text color instead for the idle 1px card border.
-            border.color: card.activeFocus ? Kirigami.Theme.focusColor
-                : cardRoot.selectionMode && cardRoot.inPlaylist ? Kirigami.Theme.highlightColor
-                : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g,
-                          Kirigami.Theme.textColor.b, 0.2)
+        onClicked: {
+            cardRoot.GridView.view.pointerSelect(cardRoot.index)
+            cardRoot.activate(false)
         }
+        Keys.onSpacePressed: event => cardRoot.activate((event.modifiers & Qt.ShiftModifier) !== 0)
+        Keys.onReturnPressed: event => cardRoot.activate((event.modifiers & Qt.ShiftModifier) !== 0)
+        Keys.onEnterPressed: event => cardRoot.activate((event.modifiers & Qt.ShiftModifier) !== 0)
 
-        contentItem: ColumnLayout {
-            spacing: Kirigami.Units.smallSpacing
-
-            Item {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                Layout.minimumHeight: Kirigami.Units.gridUnit * 6
-
-                Image {
-                    id: previewImage
-                    anchors.fill: parent
-                    source: cardRoot.previewUrl
-                    fillMode: Image.PreserveAspectCrop
-                    asynchronous: true
-                    cache: true
-                    sourceSize.width: 384
-                    sourceSize.height: 216
-                    visible: status === Image.Ready
-                }
-                Kirigami.Icon {
+        overlay: [
+            // Membership marker. Display only: the overlay MouseArea below
+            // takes the click for the whole card.
+            Rectangle {
+                visible: cardRoot.selectionMode
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.margins: Kirigami.Units.smallSpacing
+                width: membershipBox.implicitWidth + Kirigami.Units.smallSpacing
+                height: membershipBox.implicitHeight + Kirigami.Units.smallSpacing
+                radius: Kirigami.Units.cornerRadius
+                color: Kirigami.Theme.backgroundColor
+                Controls.CheckBox {
+                    id: membershipBox
                     anchors.centerIn: parent
-                    width: Kirigami.Units.iconSizes.huge
-                    height: width
-                    source: cardRoot.kind === "video" ? "video-x-generic-symbolic"
-                          : cardRoot.kind === "web" ? "internet-web-browser-symbolic"
-                          : "preferences-desktop-wallpaper-symbolic"
-                    opacity: 0.55
-                    visible: previewImage.status !== Image.Ready
-                }
-                // Membership marker. Display only: the overlay MouseArea
-                // takes the click for the whole card.
-                Rectangle {
-                    visible: cardRoot.selectionMode
-                    anchors.top: parent.top
-                    anchors.left: parent.left
-                    anchors.margins: Kirigami.Units.smallSpacing
-                    width: membershipBox.implicitWidth + Kirigami.Units.smallSpacing
-                    height: membershipBox.implicitHeight + Kirigami.Units.smallSpacing
-                    radius: Kirigami.Units.cornerRadius
-                    color: Kirigami.Theme.backgroundColor
-                    opacity: cardRoot.playlistSelectable ? 0.92 : 0.6
-                    Controls.CheckBox {
-                        id: membershipBox
-                        anchors.centerIn: parent
-                        checked: cardRoot.inPlaylist
-                        enabled: cardRoot.playlistSelectable
-                        focusPolicy: Qt.NoFocus
-                        Accessible.ignored: true
-                    }
-                }
-            }
-
-            Kirigami.Heading {
-                Layout.fillWidth: true
-                level: 4
-                text: cardRoot.title
-                elide: Text.ElideRight
-                maximumLineCount: 1
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-                Kirigami.Icon {
-                    width: Kirigami.Units.iconSizes.small
-                    height: width
-                    source: WallpaperSelection.compatibilityIcon(cardRoot.compatibility)
-                }
-                Controls.Label {
-                    Layout.fillWidth: true
-                    text: WallpaperSelection.compatibilityLabel(cardRoot.compatibility)
-                    elide: Text.ElideRight
-                }
-                Controls.ToolButton {
-                    Layout.alignment: Qt.AlignRight
-                    icon.name: cardRoot.favorite ? "starred-symbolic" : "non-starred-symbolic"
-                    Accessible.name: cardRoot.favorite ? qsTr("Remove from favorites") : qsTr("Add to favorites")
-                    Controls.ToolTip.visible: hovered
-                    Controls.ToolTip.text: Accessible.name
-                    onClicked: {
-                        catalogStats.toggleFavorite(cardRoot.workshopId)
-                    }
-                }
-                Controls.Label {
-                    visible: cardRoot.diagnosticCount > 0
-                    text: qsTr("%1 issue(s)").arg(cardRoot.diagnosticCount)
-                    Accessible.name: text
-                }
-                Controls.Label {
-                    visible: cardRoot.workshopState === "subscribed_missing"
-                    text: qsTr("Awaiting Steam download")
-                    color: Kirigami.Theme.neutralTextColor
-                }
-                Controls.Label {
-                    visible: cardRoot.workshopState === "downloading"
-                    text: cardRoot.workshopProgress >= 0
-                        ? qsTr("Downloading · %1%").arg(cardRoot.workshopProgress)
-                        : qsTr("Downloading")
-                    color: Kirigami.Theme.neutralTextColor
-                }
-                Controls.Label {
-                    visible: cardRoot.workshopView && cardRoot.workshopState === "subscribed_installed"
-                        && !cardRoot.workshopUpdateAvailable
-                    text: qsTr("Installed")
-                    color: Kirigami.Theme.positiveTextColor
-                }
-                // Icon and text, never colour alone (UX_DESIGN.md).
-                Kirigami.Icon {
-                    visible: cardRoot.workshopUpdateAvailable
-                    implicitWidth: Kirigami.Units.iconSizes.small
-                    implicitHeight: Kirigami.Units.iconSizes.small
-                    source: "update-low-symbolic"
+                    checked: cardRoot.inPlaylist
+                    enabled: cardRoot.playlistSelectable
+                    focusPolicy: Qt.NoFocus
                     Accessible.ignored: true
                 }
-                Controls.Label {
-                    visible: cardRoot.workshopUpdateAvailable
-                    text: qsTr("Update available")
-                    color: Kirigami.Theme.neutralTextColor
+            },
+            // Favourite: always shown when set, otherwise on hover or while
+            // the card is the keyboard-current one. Solid backing so it reads
+            // on any artwork. Keyboard: F on the current card.
+            Rectangle {
+                visible: !cardRoot.selectionMode
+                    && (cardRoot.favorite || card.hovered || card.current)
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.margins: Kirigami.Units.smallSpacing
+                width: favoriteButton.implicitWidth
+                height: favoriteButton.implicitHeight
+                radius: Kirigami.Units.cornerRadius
+                color: Kirigami.Theme.backgroundColor
+                IconButton {
+                    id: favoriteButton
+                    anchors.centerIn: parent
+                    focusPolicy: Qt.NoFocus
+                    icon.name: cardRoot.favorite ? "starred-symbolic" : "non-starred-symbolic"
+                    text: cardRoot.favorite ? qsTr("Remove from Favorites (F)") : qsTr("Add to Favorites (F)")
+                    // The card's description already says "Favorite".
+                    Accessible.ignored: true
+                    onClicked: cardRoot.secondaryAction()
                 }
+            }
+        ]
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+            Kirigami.Icon {
+                visible: cardRoot.stateIcon !== ""
+                implicitWidth: Kirigami.Units.iconSizes.small
+                implicitHeight: Kirigami.Units.iconSizes.small
+                source: cardRoot.stateIcon
+                Accessible.ignored: true
+            }
+            SecondaryLabel {
+                Layout.fillWidth: true
+                wrapMode: Text.NoWrap
+                elide: Text.ElideRight
+                text: cardRoot.stateText !== "" ? cardRoot.stateText
+                                                : WallpaperSelection.kindLabel(cardRoot.kind)
             }
         }
     }
@@ -209,7 +188,7 @@ Item {
         visible: enabled
         cursorShape: cardRoot.playlistSelectable ? Qt.PointingHandCursor : Qt.ForbiddenCursor
         onClicked: mouse => {
-            card.forceActiveFocus()
+            cardRoot.GridView.view.pointerSelect(cardRoot.index)
             if (cardRoot.playlistSelectable)
                 cardRoot.playlistToggleRequested(cardRoot.workshopId, (mouse.modifiers & Qt.ShiftModifier) !== 0)
         }

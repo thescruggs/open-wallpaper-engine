@@ -240,17 +240,15 @@ Kirigami.Page {
             ]
         }
 
-        GridView {
+        CardGrid {
             id: grid
             Layout.fillWidth: true
             Layout.fillHeight: true
-            clip: true
             model: remoteCatalog
             cellWidth: Math.max(Kirigami.Units.gridUnit * 13,
                 width / Math.max(1, Math.floor(width / (Kirigami.Units.gridUnit * 13))))
-            cellHeight: Kirigami.Units.gridUnit * 11
-            keyNavigationEnabled: true
-            activeFocusOnTab: true
+            // 16:9 artwork plus the title and one metadata line.
+            cellHeight: cellWidth * 9 / 16 + Kirigami.Units.gridUnit * 3
             leftMargin: Kirigami.Units.largeSpacing
             rightMargin: Kirigami.Units.largeSpacing
             Accessible.name: qsTr("Workshop items")

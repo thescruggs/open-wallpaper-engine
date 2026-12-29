@@ -81,6 +81,10 @@ qt_add_qml_module(kwe-manager
         qml/RemoteItemCard.qml
         qml/WorkshopBrowsePage.qml
         qml/WallpaperCard.qml
+        qml/MediaCard.qml
+        qml/CardGrid.qml
+        qml/SecondaryLabel.qml
+        qml/IconButton.qml
         qml/WallpaperDetail.qml
         qml/UnsubscribeDialog.qml
         qml/WallpaperSelection.qml

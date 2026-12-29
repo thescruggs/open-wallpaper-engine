@@ -16,11 +16,73 @@ cards, actions, form layouts, and settings components:
 Do not visually clone Wallpaper Engine. Preserve familiar concepts and
 workflows while expressing them with native KDE controls and terminology.
 
+## Design philosophy: content first, quiet chrome
+
+Adopted 2026-12-29 (maintainer delegated the decisions; review and plan in
+`docs/backlog/UI_REVIEW.md`). Six rules, in priority order when they
+compete. Every UI change is checked against them.
+
+1. **Everyone can use it.** Every task works by keyboard alone with a
+   visible focus indicator; every control has a name, role and state; text
+   is at least 4.5:1 and meaningful graphics 3:1 in any colour scheme;
+   nothing important is hover-only, tooltip-only or colour-only; text
+   follows the system font size. (WCAG 2.2 AA is the floor.)
+2. **The wallpaper is the interface.** Artwork gets the space and the
+   colour. Chrome is neutral: no permanent notices, no development notes,
+   no boxes around things that space can group. Colour in chrome means
+   something (accent for selection and focus, semantic colours with an icon
+   for status).
+3. **One primary action per view.** It is the only highlighted button and
+   sits next to what it acts on. Other actions are plain; rare or
+   destructive ones live in an overflow menu, and destructive ones are
+   marked and confirmed with verb-labelled buttons.
+4. **Native to Plasma.** Kirigami and Qt Quick Controls components, theme
+   colours, system font, icon theme, `Kirigami.Units` for every size and
+   duration. A control is custom only when no standard one fits, and then it
+   carries the full keyboard and accessibility contract.
+5. **Plain words, one term per concept.** Daemon values never reach a
+   label; `WallpaperSelection.qml` maps them. Errors say what happened and
+   what to do, with raw detail behind Details. KDE HIG capitalisation:
+   Title Case for buttons, tabs, headings, menu items and dialog titles;
+   sentence case for sentences, help text, tooltips, placeholders,
+   checkbox/switch/radio labels and status. Glossary: *Library* (installed
+   wallpapers), *Workshop*, *playlist*, *channel* (an OpenRGB zone),
+   *strip* (part of a split channel), *Favorite*, *Reset* (back to the image
+   wallpaper).
+6. **Space and type carry the hierarchy.** Three text levels: headings
+   (`Kirigami.Heading`), body, and secondary (`SecondaryLabel`: small font,
+   full colour, never opacity). Spacing: `smallSpacing` inside a group,
+   `largeSpacing` between groups and at page edges. Reading text is capped
+   near 36 grid units wide.
+
+Decisions that follow from these (they supersede older text below where the
+two differ):
+
+- **Destinations**: Library, Workshop, Playlists, Lighting (while LED sync
+  is on), Settings. Playlists is its own destination (rule 2: it no longer
+  sits above the artwork). Displays and Activity remain future work.
+- **Navigation**: `Kirigami.NavigationTabBar` above the content on desktop,
+  below it on mobile (rule 4, KDE HIG).
+- **Cards**: artwork, title, one secondary line (most urgent state, else
+  the type). No border at rest; hover and selection are neutral tints; the
+  compatibility state is shown on a card only when it needs attention
+  (anything other than Compatible or Expected to work) and always in the
+  details and the accessible description.
+- **Grids** are one Tab stop (`CardGrid.qml`): arrows move, Return/Space
+  activates, Shift extends a range, F toggles Favorite.
+- **Details** open beside the grid when the window is wide and as their own
+  page when it is narrow, so Apply is always reachable.
+- **Lighting**: an unsplit channel has one name (the channel name); strip
+  names exist only for split channels.
+- **Strings**: `qsTr` with `%n` plurals and a bundled English plural
+  catalogue; a `QTranslator` is installed so translations can be added.
+
 ## Information architecture
 
 Primary destinations:
 
-1. **Library** — installed Workshop and local wallpapers.
+1. **Library** — installed Workshop and local wallpapers (the tab was
+   labelled "Installed" until 2026-12-29).
 2. **Workshop** — browse, filter, subscribe, and monitor downloads.
 3. **Playlists** — create, reorder, schedule, and assign collections.
 4. **Displays** — per-output wallpaper, span/clone/group, and saved profiles.

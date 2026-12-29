@@ -536,17 +536,16 @@ Kirigami.Page {
                 Controls.SplitView.fillWidth: true
                 Controls.SplitView.minimumWidth: Kirigami.Units.gridUnit * 24
 
-                GridView {
+                CardGrid {
                     id: grid
                     anchors.fill: parent
                     anchors.margins: Kirigami.Units.largeSpacing
-                    clip: true
                     model: galleryPage.filterModel
                     cellWidth: Math.max(Kirigami.Units.gridUnit * 13, width / Math.max(1, Math.floor(width / (Kirigami.Units.gridUnit * 13))))
-                    cellHeight: Kirigami.Units.gridUnit * 11
+                    // 16:9 artwork plus the title and one state line.
+                    cellHeight: cellWidth * 9 / 16 + Kirigami.Units.gridUnit * 3
                     reuseItems: true
-                    keyNavigationEnabled: true
-                    activeFocusOnTab: true
+                    Accessible.name: qsTr("Wallpapers")
 
                     delegate: WallpaperCard {
                         // The view initializes the card's required properties
@@ -566,8 +565,8 @@ Kirigami.Page {
                         anchors.centerIn: parent
                         width: Math.min(parent.width - Kirigami.Units.gridUnit * 2, Kirigami.Units.gridUnit * 28)
                         visible: catalogClient.state === CatalogClient.Loading || (catalogClient.state === CatalogClient.Ready && galleryPage.filterModel.count === 0)
-                        text: catalogClient.state === catalogClient.Loading ? qsTr("Scanning installed wallpapers…") : qsTr("No matching wallpapers")
-                        explanation: catalogClient.state === catalogClient.Loading ? qsTr("Workshop metadata is parsed by the isolated service.") : galleryPage.emptyExplanation
+                        text: catalogClient.state === CatalogClient.Loading ? qsTr("Scanning installed wallpapers…") : qsTr("No matching wallpapers")
+                        explanation: catalogClient.state === CatalogClient.Loading ? qsTr("Workshop metadata is parsed by the isolated service.") : galleryPage.emptyExplanation
                         icon.name: catalogClient.state === CatalogClient.Loading ? "view-refresh-symbolic" : "edit-find-symbolic"
                     }
                 }
