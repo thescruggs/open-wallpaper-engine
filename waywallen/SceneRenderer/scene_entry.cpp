@@ -88,12 +88,12 @@ bool env_flag_enabled(const char* name) {
 }
 
 std::string shader_cache_dir() {
-    auto                configured = rstd::env::var("XDG_CACHE_HOME"_str);
+    auto                configured = rstd::env::var("XDG_CACHE_HOME"_str).ok();
     rstd::path::PathBuf path;
     if (configured.is_some() && ! configured->is_empty()) {
         path = rstd::path::PathBuf::from(rstd::move(configured).unwrap_unchecked());
     } else {
-        auto home = rstd::env::var("HOME"_str);
+        auto home = rstd::env::var("HOME"_str).ok();
         if (home.is_none() || home->is_empty()) return {};
         path = rstd::path::PathBuf::from(rstd::move(home).unwrap_unchecked());
         path.push(".cache"_str);
@@ -469,6 +469,7 @@ struct HostState {
     rstd::sync::atomic::Atomic<bool> shutdown { false };
     rstd::sync::atomic::Atomic<bool> paused { false };
     rstd::sync::atomic::Atomic<bool> muted { false };
+    rstd::sync::atomic::Atomic<bool> audio_gate_open { false };
     rstd::sync::atomic::Atomic<bool> settings_enable_audio { true };
     rstd::sync::atomic::Atomic<bool> property_enable_audio { true };
     rstd::sync::atomic::Atomic<bool> audio_response_demand { false };
@@ -516,7 +517,9 @@ void apply_volume_scale(HostState& s, float scale, uint32_t fade_ms) {
 }
 
 float runtime_volume_scale(const HostState& s) {
-    return (effective_audio_enabled(s) && ! s.paused.load(rstd::sync::atomic::Ordering::Acquire) &&
+    const bool audio_gate_open = s.audio_gate_open.load(rstd::sync::atomic::Ordering::Acquire);
+    return (audio_gate_open && effective_audio_enabled(s) &&
+            ! s.paused.load(rstd::sync::atomic::Ordering::Acquire) &&
             ! s.muted.load(rstd::sync::atomic::Ordering::Acquire))
                ? 1.0f
                : 0.0f;
@@ -532,7 +535,8 @@ void set_base_volume(HostState& s, float volume) {
 }
 
 void set_runtime_pause(HostState& s, bool paused, uint32_t fade_ms) {
-    const bool was_paused  = s.paused.exchange(paused, rstd::sync::atomic::Ordering::AcqRel);
+    const bool was_paused = s.paused.exchange(paused, rstd::sync::atomic::Ordering::AcqRel);
+    if (! paused) s.audio_gate_open.store(true, rstd::sync::atomic::Ordering::Release);
     const bool was_audible = effective_audio_enabled(s) && ! was_paused &&
                              ! s.muted.load(rstd::sync::atomic::Ordering::Acquire);
     if (! s.wp) return;
@@ -549,6 +553,7 @@ void set_runtime_pause(HostState& s, bool paused, uint32_t fade_ms) {
 
 void set_runtime_mute(HostState& s, bool muted, uint32_t fade_ms) {
     s.muted.store(muted, rstd::sync::atomic::Ordering::Release);
+    if (! muted) s.audio_gate_open.store(true, rstd::sync::atomic::Ordering::Release);
     apply_runtime_volume_scale(s, fade_ms);
 }
 
@@ -730,6 +735,7 @@ void apply_control(HostState& s, ww_bridge_control_t& msg) {
             s.paused.load(rstd::sync::atomic::Ordering::Acquire))
             s.wp->requestFrame();
         break;
+    case WW_EVT_IN_SET_LOG_LEVEL: ww_renderer_log_set_level(msg.u.set_log_level.level); break;
     default:
         rstd_warn("waywallen-wescene-renderer: unknown control op {}", static_cast<int>(msg.op));
         break;
@@ -761,27 +767,7 @@ void reader_loop(HostState& s) {
 namespace waywallen
 {
 int run(int argc, char** argv) {
-    static rstd::log::EnvLogger _logger;
-    rstd::log::set_logger(_logger);
-    rstd::log::set_max_level(_logger.filter());
-
-    ww_bridge_set_log_callback(
-        [](ww_bridge_log_level_t level, const char* msg, void*) {
-            constexpr rstd::log::Level kMap[4] = {
-                rstd::log::Level::Debug,
-                rstd::log::Level::Info,
-                rstd::log::Level::Warn,
-                rstd::log::Level::Error,
-            };
-            auto              lvl  = kMap[level <= 3u ? level : 3u];
-            auto              args = rstd::fmt::Arguments::make("{}", msg);
-            rstd::log::Record rec {
-                rstd::log::Metadata { lvl, {} },
-                args,
-            };
-            rstd::log::log(rec);
-        },
-        nullptr);
+    ww_renderer_log_init();
 
     Options opts = parse_args(argc, argv);
 
@@ -1016,6 +1002,7 @@ int run(int argc, char** argv) {
     wp_config.fps             = opts.initial_fps;
     wp_config.speed           = opts.initial_playback_rate;
     wp_config.volume          = effective_volume(host);
+    wp_config.volume_scale    = 0.0f;
     wp_config.muted           = ! effective_audio_enabled(host);
     wp.configure(rstd::move(wp_config));
 

@@ -10,6 +10,7 @@ import wescene.scene;
 import wescene.script;
 import wescene.text;
 import wescene.pkg.scene_obj;
+import :scene_stages;
 
 import wescene.pkg.puppet;
 import :particle_runtime;
@@ -26,6 +27,8 @@ export namespace owe
 
 using SceneObjectVar      = wpscene::SceneObject;
 using EffectRenderTargets = HashMap<String, String>;
+
+struct SceneParseContext;
 
 struct PuppetLayerRegistry {
     HashMap<SceneNode*, Arc<PuppetLayer>> by_node;
@@ -47,6 +50,7 @@ enum class GeometryStageRequirement
 {
     None,
     Required,
+    Disabled,
 };
 
 struct MaterialBuildError {
@@ -62,9 +66,8 @@ auto BuildMaterial(fs::VFS&, ShaderCache&, const SceneShaderEnvironment&, const 
                    Scene&, ShaderInfo = {},
                    GeometryStageRequirement = GeometryStageRequirement::None)
     -> Result<MaterialBuild, MaterialBuildError>;
-auto ApplyImageColorBlend(wpscene::Material&, const wpscene::ImageObject&) -> Option<BlendMode>;
+auto ApplyLayerColorBlend(wpscene::Material&, i32 color_blend_mode) -> Option<BlendMode>;
 auto NeutralColorUniforms(ShaderValueMap) -> ShaderValueMap;
-auto CountVisibleImageEffects(std::span<const wpscene::ImageEffect>) -> i32;
 void ParseSpecTexName(std::string&, const wpscene::Material&, const ShaderInfo&, Scene&);
 auto IsLegacyAtmosphereShadowValue(const wpscene::Material&, std::string_view) -> bool;
 void RegisterMaterialBindings(Scene&, const std::shared_ptr<SceneMaterial>&,
@@ -74,7 +77,7 @@ void RegisterLayerPreviousBindings(Scene&, SceneMaterial&, const wpscene::Materi
                                    ref<str> composite_target);
 void ApplyTextureBinds(wpscene::Material&, std::span<const wpscene::MaterialPassBindItem>,
                        const EffectRenderTargets&);
-void LoadConstvalue(SceneMaterial&, const wpscene::Material&, const ShaderInfo&,
+void LoadConstvalue(SceneParseContext&, SceneMaterial&, const wpscene::Material&, const ShaderInfo&,
                     SceneShaderValueAnimationMap* = nullptr);
 
 using DirectDrawQuad = array<array<float, 2>, 4>;
@@ -82,8 +85,9 @@ void GenCardMesh(SceneMesh&, array<float, 2>, array<float, 2> = { 1.0f, 1.0f },
                  const Eigen::Vector3f& = Eigen::Vector3f::Zero());
 auto ReadDirectDrawQuad(const wpscene::Material&) -> Option<DirectDrawQuad>;
 void GenDirectDrawQuadMesh(SceneMesh&, float, const DirectDrawQuad&);
-void SetParticleMesh(SceneMesh&, u32, bool);
-void SetRopeParticleMesh(SceneMesh&, const wpscene::Particle&, u32, bool, bool);
+void SetParticleMesh(SceneMesh&, u32, bool, bool geometry_shader_supported);
+void SetRopeParticleMesh(SceneMesh&, const wpscene::Particle&, u32, bool, bool,
+                         bool geometry_shader_supported);
 
 struct SceneUniformConfigDraft {
     Arc<SceneNode>         node;
@@ -127,6 +131,7 @@ struct SceneParseContext {
     ShaderValueMap         global_base_uniforms;
     SceneShaderEnvironment shader_environment;
     GeometryShaderLimits   geometry_shader_limits;
+    bool                   geometry_shader_supported { true };
     Option<Arc<SceneNode>> effect_camera_node;
     Option<Arc<SceneNode>> global_camera_node;
     Option<Arc<SceneNode>> global_perspective_camera_node;
@@ -150,6 +155,7 @@ struct SceneParseContext {
     };
     Vec<TextUniformConfigDraft>          text_uniform_configs;
     Vec<ParticleTrailUniformConfigDraft> particle_trail_uniform_configs;
+    SceneAnimationBindingScope           animation_bindings;
 
     struct NodeRef {
         u32                                            parent_id { 0 };
@@ -172,13 +178,26 @@ struct SceneParseContext {
     i32                             next_synthetic_object_id { -1 };
     Vec<owe::script::FieldScript*>  registered_asset_scripts;
     HashMap<String, Arc<SceneNode>> dynamic_model_prototypes;
-    struct DynamicImagePrototype {
-        Arc<SceneNode>         node;
-        UniformNodeConfigDraft uniform_config;
+    bool                            capture_material_script_templates { false };
+    struct MaterialFieldScriptTemplate {
+        u32               material_slot { 0 };
+        String            source;
+        String            sha;
+        script::FieldKind kind { script::FieldKind::Unknown };
+        Json              properties;
+        Json              initial_value;
+        String            property;
+        String            uniform_name;
     };
-    HashMap<String, DynamicImagePrototype>   dynamic_image_prototypes;
-    HashMap<String, wpscene::ParticleObject> dynamic_particle_prototypes;
-    wavsen::audio::SoundManager*             sound_manager { nullptr };
+    struct DynamicImagePrototype {
+        Arc<SceneNode>                   node;
+        UniformNodeConfigDraft           uniform_config;
+        Vec<MaterialFieldScriptTemplate> material_scripts;
+    };
+    HashMap<const SceneMaterial*, Vec<MaterialFieldScriptTemplate>> material_script_templates;
+    HashMap<String, DynamicImagePrototype>                          dynamic_image_prototypes;
+    HashMap<String, wpscene::ParticleObject>                        dynamic_particle_prototypes;
+    wavsen::audio::SoundManager*                                    sound_manager { nullptr };
 
     HashMap<i32, String> system_media_image_fallbacks;
     HashSet<i32>         linked_source_ids;
@@ -191,6 +210,9 @@ struct SceneParseContext {
 };
 
 void SetUniformConfig(SceneParseContext&, const Arc<SceneNode>&, UniformNodeConfigDraft);
+void ApplyParallaxUniformConfig(SceneParseContext&, const Arc<SceneNode>&,
+                                const wpscene::ParallaxDepthBinding& parallax, i32 object_id,
+                                bool propagate_to_children = true);
 auto FindUniformConfig(const SceneParseContext&, const SceneNode&) -> const UniformNodeConfigDraft*;
 void RegisterNodeRef(SceneParseContext&, i32, SceneParseContext::NodeRef);
 
@@ -198,7 +220,9 @@ bool SceneWritesLayerText(slice<SceneObjectVar>);
 bool SceneHasScripts(slice<SceneObjectVar>);
 auto LoadJsonFile(fs::VFS&, const std::string&) -> Option<Json>;
 bool AppendLayerCompositePassthroughEffect(fs::VFS&, wpscene::ImageObject&);
-auto MakePuppetLayer(Arc<Puppet>, std::span<PuppetLayer::AnimationLayer>) -> Arc<PuppetLayer>;
+auto MakePuppetLayer(Arc<Puppet>, slice<wpscene::PuppetAnimationLayer>) -> Arc<PuppetLayer>;
+void WirePuppetAnimationScripts(SceneParseContext&, SceneNode*, Arc<PuppetLayer>,
+                                slice<wpscene::PuppetAnimationLayer>);
 void RegisterPuppetLayer(SceneParseContext&, SceneNode*, Arc<PuppetLayer>);
 void MarkHiddenLinkSource(SceneParseContext&, i32);
 auto ToSceneUserVisibilityBinding(const wpscene::VisibleUserBinding&) -> SceneUserVisibilityBinding;
@@ -216,6 +240,8 @@ auto ScriptValueAsVec3(const script::ScriptValue&, const Eigen::Vector3f&)
 void WireFieldScripts(SceneParseContext&, const Arc<SceneNode>&, const wpscene::FieldBindings&,
                       std::function<void(const script::ScriptValue&)> = {},
                       std::function<void(const script::ScriptValue&)> = {});
+void WireImageEffectVisibilityScript(SceneParseContext&, SceneNode*, const wpscene::ImageEffect&,
+                                     SceneEffectId);
 void WireCameraShakeScripts(SceneParseContext&, const wpscene::FieldBindings&);
 void WireCameraFieldScripts(SceneParseContext&, const Arc<SceneNode>&, const Arc<SceneCamera>&,
                             const Arc<SceneCameraPath>&, const wpscene::FieldBindings&,
@@ -223,6 +249,7 @@ void WireCameraFieldScripts(SceneParseContext&, const Arc<SceneNode>&, const Arc
 void WireMaterialShaderValueScripts(SceneParseContext&, const Arc<SceneNode>&,
                                     const std::shared_ptr<SceneMaterial>&, const wpscene::Material&,
                                     const ShaderInfo&);
+auto ScriptValueAsShaderValue(const script::ScriptValue&) -> Option<ShaderValue>;
 auto UsesUnitFinalQuad(const wpscene::Material&) -> bool;
 auto HasSolidCompositeContext(const SceneParseContext&, const wpscene::ImageObject&) -> bool;
 auto CanCompositeFinalEffectMaterial(std::string_view, const ShaderInfo&, bool) -> bool;
@@ -236,6 +263,7 @@ struct ParticleObjectParseServices {
     Arc<ShaderCache>       shader_cache;
     SceneShaderEnvironment shader_environment;
     GeometryShaderLimits   geometry_shader_limits;
+    bool                   geometry_shader_supported { true };
     ShaderValueMap         global_base_uniforms;
     Arc<ParticleRuntime>   particle_runtime;
     i32                    ortho_w { 0 };
@@ -252,6 +280,9 @@ struct ParticleObjectParseOutput {
 auto BuildParticleObject(ParticleObjectParseServices&, wpscene::ParticleObject&)
     -> ParticleObjectParseOutput;
 auto CloneRegisteredNode(Scene&, ref<SceneNode>, ref<str>) -> Arc<SceneNode>;
+void InstantiateDynamicMaterialScripts(script::ScriptScene&, Scene&,
+                                       const SceneParseContext::DynamicImagePrototype&,
+                                       const Arc<SceneNode>&);
 auto WorkshopAssetPath(const script::LayerAssetReference&) -> Option<String>;
 auto InstantiateRegisteredAsset(SceneParseContext&, SceneNode*, const script::LayerAssetReference&)
     -> Option<Arc<SceneNode>>;
@@ -274,9 +305,24 @@ struct ExpandedSceneObjects {
 auto ExpandSceneObjects(ref<wpscene::SceneDocument>, mut_ref<fs::VFS>, Option<ref<rstd::json::Map>>)
     -> ExpandedSceneObjects;
 
-void AssignNodeFieldAnimations(SceneNode&, const wpscene::FieldBindings&);
+void PrepareAnimationBindings(SceneParseContext&, const wpscene::FieldBindings&);
+void PrepareAnimationBindings(SceneParseContext&, const wpscene::ContainerObject&);
+void PrepareAnimationBindings(SceneParseContext&, const wpscene::ImageObject&);
+void PrepareAnimationBindings(SceneParseContext&, const wpscene::ShapeObject&);
+void PrepareAnimationBindings(SceneParseContext&, const wpscene::ParticleObject&);
+void PrepareAnimationBindings(SceneParseContext&, const wpscene::SoundObject&);
+void PrepareAnimationBindings(SceneParseContext&, const wpscene::LightObject&);
+void PrepareAnimationBindings(SceneParseContext&, const wpscene::TextObject&);
+void PrepareAnimationBindings(SceneParseContext&, const wpscene::ModelObject&);
+void PrepareAnimationBindings(SceneParseContext&, const wpscene::CameraObject&);
+auto ResolveAnimationTrack(const SceneParseContext&, const wpscene::FieldBindingSpec&)
+    -> SceneAnimationTrack;
+void AssignNodeFieldAnimations(SceneParseContext&, SceneNode&, const wpscene::FieldBindings&);
+void AssignCameraFieldAnimations(SceneParseContext&, SceneNode&, SceneCameraPath&,
+                                 const wpscene::FieldBindings&);
+void LoadCameraObjectPath(SceneParseContext&, const wpscene::CameraObject&, SceneCameraPath&);
 auto ToSceneAnimationCurve(const wpscene::AnimCurve&) -> SceneAnimationCurve;
-void AssignAnimationCurve(SceneAnimationCurve&, const wpscene::FieldBindings&, ref<str>);
+auto ToSceneAnimationTrack(const wpscene::AnimCurve&) -> SceneAnimationTrack;
 void LoadRootCameraPaths(SceneParseContext&, const wpscene::SceneMetadata&);
 
 struct ProcessOpts {
@@ -295,10 +341,11 @@ struct ProcessOpts {
 
 SceneParseContext BuildContext(fs::VFS&, ref<str> scene_id, const wpscene::SceneMetadata&,
                                array<i32, 2>                ortho_extent,
-                               Option<ref<rstd::json::Map>> user_properties    = None(),
-                               Option<rstd::path::PathBuf>  shader_cache_dir   = None(),
-                               GeometryShaderLimits         geometry_limits    = {},
-                               bool                         directional_shadow = false);
+                               Option<ref<rstd::json::Map>> user_properties           = None(),
+                               Option<rstd::path::PathBuf>  shader_cache_dir          = None(),
+                               GeometryShaderLimits         geometry_limits           = {},
+                               bool                         directional_shadow        = false,
+                               bool                         geometry_shader_supported = true);
 
 void IndexSceneDocument(SceneParseContext&, ref<wpscene::SceneDocument>, slice<SceneObjectVar>);
 void ProcessContainers(SceneParseContext&, mut_ref<SceneObjectVar[]>);

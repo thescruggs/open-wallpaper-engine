@@ -61,6 +61,7 @@ public:
     OsrRenderHandler& operator=(const OsrRenderHandler&) = delete;
 
     void SetViewSize(int width, int height);
+    void SetDeviceScaleFactor(float scale);
     void SetAcceleratedPaintCallback(AcceleratedPaintCallback cb) { accel_cb_ = std::move(cb); }
     void SetCpuPaintCallback(CpuPaintCallback cb) { cpu_cb_ = std::move(cb); }
 
@@ -87,6 +88,7 @@ private:
     std::mutex               mu_;
     int                      view_w_ { 1280 };
     int                      view_h_ { 720 };
+    float                    device_scale_factor_ { 1.0f };
     AcceleratedPaintCallback accel_cb_;
     CpuPaintCallback         cpu_cb_;
     CefRefCount              ref_count_;
@@ -97,13 +99,15 @@ class ClientHandler : public CefClient,
                       public CefLoadHandler,
                       public CefDisplayHandler {
 public:
-    explicit ClientHandler(owe::Json user_props, CefRefPtr<OsrRenderHandler> render_handler);
+    explicit ClientHandler(owe::Json user_props, CefRefPtr<OsrRenderHandler> render_handler,
+                           bool initially_muted);
 
     ClientHandler(const ClientHandler&)            = delete;
     ClientHandler& operator=(const ClientHandler&) = delete;
 
     void                  SetCloseCallback(std::function<void()> cb);
     void                  SetAudioDemandCallback(std::function<void(bool)> cb);
+    void                  SetAudioMuted(bool muted);
     CefRefPtr<CefBrowser> GetBrowser() const { return browser_; }
 
     CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
@@ -143,6 +147,7 @@ private:
     std::function<void(bool)>   audio_demand_cb_;
     int                         audio_context_generation_ { 0 };
     bool                        audio_demand_ { false };
+    bool                        audio_muted_ { false };
     std::atomic<bool>           property_injected_ { false };
     CefRefCount                 ref_count_;
 };

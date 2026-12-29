@@ -3,6 +3,7 @@ module;
 export module wescene.pkg.puppet;
 import eigen;
 import wescene.core;
+import wescene.scene;
 import rstd;
 
 using namespace rstd::prelude;
@@ -36,10 +37,12 @@ public:
     struct Bone {
         String name;
         // hexpat MDLS Bone.sim_type: 0=static, 1=physics target, 3=IK chain.
-        int32_t         sim_type { 0 };
-        Eigen::Affine3f local_bind { Eigen::Affine3f::Identity() };
-        uint32_t        bind_parent { NO_PARENT };
-        uint32_t        anim_parent { NO_PARENT };
+        int32_t                 sim_type { 0 };
+        int32_t                 draw_order { 0 };
+        Eigen::Affine3f         local_bind { Eigen::Affine3f::Identity() };
+        Option<Eigen::Affine3f> animation_reference;
+        uint32_t                bind_parent { NO_PARENT };
+        uint32_t                anim_parent { NO_PARENT };
         // Original on-file parent index. MDLV21 flattens bind_parent for
         // skinning while keeping anim_parent on this chain.
         uint32_t file_parent { NO_PARENT };
@@ -108,11 +111,13 @@ public:
         uint32_t       bone_index { 0 };
         int32_t        unk { 0 }; // hexpat BoneTrack.unk
         Vec<BoneFrame> frames;
+
+        bool HasTransformSamples() const { return (unk & 1) == 0 && ! frames.is_empty(); }
     };
 
-    // mdla>=3 per-anim translation/root-motion payload. trans_flag==1 uses
-    // extra_track + main_track; trans_flag==0 can store main_track followed by
-    // zero-delimited same-sized tail tracks.
+    // MDLA >= 3 animation payload. Scalar main/tail tracks contain the texture-channel
+    // blend curves consumed by puppettexturechannels; alternate wider tracks and the
+    // optional prefix remain preserved until their semantics are identified.
     struct AnimTrans {
         Vec<float>      extra_track;
         Vec<float>      main_track;
@@ -120,8 +125,8 @@ public:
     };
 
     // Per-bone, per-frame curve (anim.length + 1 samples). Reused by both the
-    // mdla>=3 blend_curves block (0..1 weights) and mdla==6 scalar_curves
-    // (typically constant per curve).
+    // mdla>=3 blend_curves block and mdla==6 scalar_curves
+    // (draw order values).
     struct BoneFrameCurve {
         Vec<float> values;
     };
@@ -138,8 +143,15 @@ public:
         Vec<AnimV4Curve> curves;
     };
 
-    // Trailing event list — present on every animation regardless of mdla
-    // version. `event_json` is the WE editor's keyframe payload.
+    struct AnimSourceClip {
+        rstd::uint16_t source_animation_index { 0 };
+        rstd::uint32_t start_frame { 0 };
+        rstd::uint32_t end_frame { 0 };
+        rstd::uint32_t frame_offset { 0 };
+        rstd::int32_t  motion_root_bone { -1 };
+    };
+
+    // Trailing event list. `event_json` is the WE editor's keyframe payload.
     struct AnimEvent {
         uint32_t time_value;
         String   event_json;
@@ -148,6 +160,7 @@ public:
     struct Animation {
         rstd::int32_t  id;
         rstd::uint32_t unk_after_id { 0 };
+        rstd::uint32_t flags { 0 };
         double         fps;
         rstd::int32_t  length;
         PlayMode       mode;
@@ -157,7 +170,7 @@ public:
 
         // mdla>=3 trans block (presence gated by trans_flag).
         Option<AnimTrans> trans;
-        // mdla>=3 per-bone blend curves (size == bone_tracks.size() when present).
+        // MDLA >=3 per-bone scalar data, not TRS weights; retained for interpretation.
         Vec<BoneFrameCurve> blend_curves;
         // mdla>=4 timed events.
         Vec<AnimV4Event> v4_events;
@@ -165,8 +178,10 @@ public:
         array<float, 3> aabb_min {};
         array<float, 3> aabb_max {};
         bool            has_aabb { false };
-        // mdla==6 per-bone scalar curves (same shape as blend_curves).
+        // MDLA v6 per-bone draw order curves, sampled independently of TRS.
         Vec<BoneFrameCurve> scalar_curves;
+        // Source animation and frame range for editor-created clips.
+        Option<AnimSourceClip> source_clip;
         // Trailing event list (all mdla versions).
         Vec<AnimEvent> events;
 
@@ -227,19 +242,14 @@ public:
     // parent chain and pivot scale/rotation around the centroid; MDLV22+
     // uses standard chain LBS. Set at parse time from `header.mdlv`.
     bool world_anchored_bones { false };
+    bool additive_uses_first_frame { false };
 
-    slice<Eigen::Affine3f>  genFrame(PuppetLayer&, double time) noexcept;
     void                    prepared();
     Option<usize>           attachmentIndex(ref<str> name) const noexcept;
     Option<Eigen::Affine3f> attachmentBindTransform(usize index) const noexcept;
-
-private:
-    Vec<Eigen::Affine3f> m_final_affines;
 };
 
 class PuppetLayer {
-    friend class Puppet;
-
 public:
     explicit PuppetLayer(Arc<Puppet>);
     ~PuppetLayer();
@@ -264,10 +274,22 @@ public:
 
     void prepared(slice<AnimationLayer>);
 
+    // Borrowed until this instance is evaluated, prepared, or destroyed again.
     slice<Eigen::Affine3f>  genFrame(double time) noexcept;
     uint32_t                boneIndex(ref<str> name) const noexcept;
     Option<Eigen::Affine3f> boneTransform(uint32_t index, double time) noexcept;
     Option<Eigen::Affine3f> attachmentTransform(usize index, double time) noexcept;
+    auto AnimationPlaybacks() const noexcept -> slice<Arc<SceneAnimationPlayback>>;
+    auto AnimationPlayback(i32 layer_id) const -> Option<Arc<SceneAnimationPlayback>>;
+    void SetAnimationVisible(i32 layer_id, bool visible);
+    auto TextureChannelBlendMap(double time) noexcept -> slice<float>;
+
+    struct PartOrder {
+        u32 bone;
+        i32 offset;
+    };
+    auto DrawOrder(slice<PartOrder>) const -> Vec<usize>;
+    bool HasDrawOrderAnimation() const;
 
     void updateInterpolation(double time) noexcept;
 
@@ -275,18 +297,20 @@ private:
     struct Layer {
         AnimationLayer                       anim_layer;
         const Puppet::Animation*             anim { nullptr };
+        Option<Arc<SceneAnimationPlayback>>  playback;
+        bool                                 legacy_absolute_base { false };
         Puppet::Animation::InterpolationInfo interp_info {};
+
+        bool IsAdditiveTransform() const { return anim_layer.additive && ! legacy_absolute_base; }
 
         operator bool() const noexcept { return anim != nullptr; };
     };
 
-    // Absolute scene elapsed time of the last advance. Guards against
-    // multi-pass nodes (e.g. puppet with mask pre-pass + clipped-main)
-    // advancing animation N× per frame.
-    double m_last_elapsed { -1.0 };
-
-    Vec<Layer>  m_layers;
-    Arc<Puppet> m_puppet;
+    Vec<Layer>                       m_layers;
+    Vec<Arc<SceneAnimationPlayback>> m_playbacks;
+    Vec<float>                       m_texture_channel_blend_map;
+    Vec<Eigen::Affine3f>             m_final_affines;
+    Arc<Puppet>                      m_puppet;
 };
 
 } // namespace owe

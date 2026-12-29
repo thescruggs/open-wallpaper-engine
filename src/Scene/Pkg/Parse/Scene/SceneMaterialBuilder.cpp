@@ -49,16 +49,15 @@ BlendMode ParseBlendMode(std::string_view str) {
     return bm;
 }
 
-Option<BlendMode> ApplyImageColorBlend(wpscene::Material&          material,
-                                       const wpscene::ImageObject& image) {
-    if (image.colorBlendMode == i32()) return None<BlendMode>();
+Option<BlendMode> ApplyLayerColorBlend(wpscene::Material& material, i32 color_blend_mode) {
+    if (color_blend_mode == i32()) return None<BlendMode>();
 
-    if (image.colorBlendMode == i32(31)) {
+    if (color_blend_mode == i32(31)) {
         material.combos.erase(rstd::cppstd::to_string(WE_CB_BLENDMODE));
         material.blending = "additive";
         return Some(BlendMode::Additive);
     }
-    material.combos[rstd::cppstd::to_string(WE_CB_BLENDMODE)] = image.colorBlendMode;
+    material.combos[rstd::cppstd::to_string(WE_CB_BLENDMODE)] = color_blend_mode;
     return None<BlendMode>();
 }
 
@@ -71,15 +70,15 @@ ShaderValueMap NeutralColorUniforms(ShaderValueMap values) {
     return values;
 }
 
-i32 CountVisibleImageEffects(std::span<const wpscene::ImageEffect> effects) {
-    i32 count {};
-    for (const auto& effect : effects) {
-        if (effect.visible || ! effect.visible_user.empty()) count += i32(1);
-    }
-    return count;
-}
-
 bool ParseEnabled(std::string_view str) { return str == "enabled"; }
+
+Option<bool> ParseAlphaWrite(std::string_view str) {
+    if (str == "enabled") return Some(true);
+    if (str == "disabled") return Some(false);
+    if (str == "default" || str.empty()) return None<bool>();
+    rstd_error("unknown alphawriting: {}", str);
+    return None<bool>();
+}
 
 CullMode ParseCullMode(std::string_view str) {
     if (str == "back" || str == "normal") return CullMode::Back;
@@ -139,14 +138,6 @@ SceneShaderTextureCompileInfo ToSceneShaderTextureCompileInfo(const ShaderTexInf
         .enabled    = info.enabled,
         .components = info.composEnabled,
     };
-}
-
-owe::Map<std::string, std::string> MaterialCombosToShaderCombos(const wpscene::Material& material) {
-    owe::Map<std::string, std::string> combos;
-    for (const auto& [key, value] : material.combos) {
-        combos[key] = std::to_string(value.to_primitive());
-    }
-    return combos;
 }
 
 bool IsLegacyAtmosphereMaterial(const wpscene::Material& material) {
@@ -236,16 +227,15 @@ std::vector<SceneShaderDefaultTexture> ToSceneShaderDefaultTextures(const Shader
     return out;
 }
 
-SceneShaderVariantDesc
-MakeSceneShaderVariantDesc(std::string_view scene_id, const wpscene::Material& material,
-                           const ShaderInfo& info, std::span<const ShaderUnit> units,
-                           std::span<const std::string>   source_keys,
-                           std::span<const std::string>   stage_sources,
-                           std::span<const ShaderTexInfo> texinfos, bool geometry_shader_enabled) {
+SceneShaderVariantDesc MakeSceneShaderVariantDesc(
+    std::string_view scene_id, const wpscene::Material& material, const ShaderInfo& info,
+    const Combos& input_combos, std::span<const ShaderUnit> units,
+    std::span<const std::string> source_keys, std::span<const std::string> stage_sources,
+    std::span<const ShaderTexInfo> texinfos, bool geometry_shader_enabled) {
     SceneShaderVariantDesc desc;
     desc.scene_id                = std::string(scene_id);
     desc.shader_name             = material.shader;
-    desc.input_combos            = MaterialCombosToShaderCombos(material);
+    desc.input_combos            = input_combos;
     desc.resolved_combos         = info.combos;
     desc.uniform_aliases         = info.alias;
     desc.default_uniforms        = info.svs;
@@ -307,6 +297,9 @@ auto BuildMaterial(fs::VFS& vfs, ShaderCache& shader_cache,
     };
     add_shader_unit(ShaderType::VERTEX, shaderPath + ".vert");
     bool has_geometry_stage = geometry_stage == GeometryStageRequirement::Required;
+    if (geometry_stage == GeometryStageRequirement::Disabled) {
+        shader_info_ref.combos[rstd::cppstd::to_string(WE_CB_GS_ENABLED)] = "0";
+    }
     if (has_geometry_stage) {
         std::string geom_path = shaderPath + ".geom";
         if (vfs.metadata(fs::ToPath(geom_path)).is_err()) {
@@ -459,8 +452,8 @@ auto BuildMaterial(fs::VFS& vfs, ShaderCache& shader_cache,
                         };
                     }
                     materialShader.constValues[rstd::cppstd::to_string(G_RENDERVAR1)] =
-                        std::array { f1.xAxis[0],
-                                     f1.yAxis[1],
+                        std::array { f1.xAxis[usize()],
+                                     f1.yAxis[usize(1)],
                                      static_cast<float>(texh.spriteAnim.numFrames().to_primitive()),
                                      f1.rate };
                 }
@@ -480,10 +473,13 @@ auto BuildMaterial(fs::VFS& vfs, ShaderCache& shader_cache,
         }
     }
 
+    auto input_combos          = shader_info_ref.combos;
+    shader_info_ref.combos     = ShaderParser::ResolveShaderCombos(shader_info_ref, input_combos);
     auto scene_id              = as_string_view(scene.SceneId());
     auto variant_desc          = MakeSceneShaderVariantDesc(scene_id,
                                                             wpmat,
                                                             shader_info_ref,
+                                                            input_combos,
                                                             sd_units,
                                                             sd_source_keys,
                                                             sd_original_sources,
@@ -506,6 +502,7 @@ auto BuildMaterial(fs::VFS& vfs, ShaderCache& shader_cache,
     shader->descriptor_sets  = variant_desc.descriptor_sets;
 
     material.blenmode    = blend_mode;
+    material.alpha_write = ParseAlphaWrite(wpmat.alphawriting);
     material.depth_test  = ParseEnabled(wpmat.depthtest);
     material.depth_write = ParseEnabled(wpmat.depthwrite);
     material.cull_mode   = ParseCullMode(wpmat.cullmode);
@@ -548,13 +545,32 @@ bool IsLayerCompositeShader(std::string_view shader) {
            shader == "genericimage4" || shader == "passthrough";
 }
 
-std::string ResolveShaderMaterialKey(const ShaderInfo& info, const std::string& material_key) {
+std::string ResolveShaderMaterialKey(const ShaderInfo& info, const wpscene::Material& material,
+                                     std::string_view material_key) {
     if (auto it = info.alias.find(material_key); it != info.alias.end()) return it->second;
 
+    auto folded_key = String::make(as_str(material_key).unwrap());
+    folded_key->make_ascii_lowercase();
+    std::string resolved;
     for (const auto& el : info.alias) {
-        if (el.second.size() > 2 && el.second.substr(2) == material_key) return el.second;
+        auto alias = String::make(as_str(el.first).unwrap());
+        alias->make_ascii_lowercase();
+        auto uniform =
+            el.second.size() > 2
+                ? String::make(
+                      as_str(el.second).unwrap().get(usize(2), usize(el.second.size())).unwrap())
+                : String {};
+        uniform->make_ascii_lowercase();
+        if (alias.as_str() != folded_key.as_str() && uniform.as_str() != folded_key.as_str())
+            continue;
+        if (! resolved.empty() && resolved != el.second) return {};
+        resolved = el.second;
     }
-    return {};
+    // A legacy spelling must not overwrite an explicitly authored shader material key.
+    for (const auto& [alias, uniform] : info.alias) {
+        if (uniform == resolved && material.constantshadervalues.contains(alias)) return {};
+    }
+    return resolved;
 }
 
 bool IsShaderPositionUniform(const ShaderInfo& info, const std::string& glname) {
@@ -639,8 +655,7 @@ void NormalizeEffectPositionCurve(SceneAnimationCurve& curve) {
 // mesh-owned allocation. Wires up:
 //   (1) Direct-route u_* whose shader annotation's `material` field is the
 //       wallpaper-level project.json key (the legacy convention).
-//   (2) Instance-bound effect-internal keys from
-//       `wpmat.constantshadervalues_user`, mapped through `info.alias` to
+//   (2) Instance-bound effect-internal keys mapped through `info.alias` to
 //       the GLSL uniform name.
 //   (3) Legacy material `usershadervalues` bindings: project key to shader
 //       material key.
@@ -666,11 +681,14 @@ void RegisterShaderUserVarIndexImpl(Scene* pScene, const std::shared_ptr<SceneMa
     for (const auto& rec : info.user_var_staging) {
         pScene->RegisterShaderUserBinding(rec.material.clone(), stable_mat, rec.name.clone());
     }
-    for (const auto& [effect_key, wallpaper_key] : wpmat.constantshadervalues_user) {
+    for (const auto& field_binding : wpmat.constantshadervalues_bindings.Entries()) {
+        if (field_binding.user.is_none()) continue;
+        const auto effect_key    = rstd::cppstd::as_string_view(field_binding.field.as_str());
+        const auto wallpaper_key = rstd::cppstd::as_string_view(field_binding.user->as_str());
         // Resolve effect-internal key → GLSL uniform name via alias.
         // LoadConstvalue's fallback search (alias entry whose value, after
         // dropping the leading "u_", matches the key) is honored here too.
-        std::string glname = ResolveShaderMaterialKey(info, effect_key);
+        std::string glname = ResolveShaderMaterialKey(info, wpmat, effect_key);
         if (glname.empty()) {
             rstd_warn("user binding '{}' → no shader uniform with material='{}'",
                       wallpaper_key,
@@ -682,7 +700,7 @@ void RegisterShaderUserVarIndexImpl(Scene* pScene, const std::shared_ptr<SceneMa
                                           String::make(as_str(glname).unwrap()));
     }
     for (const auto& [wallpaper_key, material_key] : wpmat.user_shader_values) {
-        std::string glname = ResolveShaderMaterialKey(info, material_key);
+        std::string glname = ResolveShaderMaterialKey(info, wpmat, material_key);
         if (glname.empty()) {
             rstd_warn("user shader value '{}' -> no shader uniform with material='{}'",
                       wallpaper_key,
@@ -839,7 +857,7 @@ std::string ResolveMaterialTextureSlot(const SceneParseContext& context,
 bool CanUseImageAsSystemMediaFallback(const wpscene::ImageObject& image) {
     if (! image.puppet.empty()) return false;
     if (image.fullscreen || image.config.passthrough) return false;
-    return CountVisibleImageEffects(image.effects) == i32();
+    return image.effects.empty();
 }
 
 std::string ResolveLinkedImageFallback(const SceneParseContext& context, std::string_view texture) {
@@ -893,17 +911,18 @@ void IndexSystemMediaImageFallbacks(SceneParseContext& context, slice<SceneObjec
     }
 }
 
-void LoadConstvalueImpl(SceneMaterial& material, const wpscene::Material& wpmat,
-                        const ShaderInfo&             info,
+void LoadConstvalueImpl(SceneParseContext& context, SceneMaterial& material,
+                        const wpscene::Material& wpmat, const ShaderInfo& info,
                         SceneShaderValueAnimationMap* final_quad_shader_values) {
     // load glname from alias and load to constvalue
     for (const auto& cs : wpmat.constantshadervalues) {
         const auto&               name   = cs.first;
         const std::vector<float>& value  = cs.second;
-        std::string               glname = ResolveShaderMaterialKey(info, name);
+        std::string               glname = ResolveShaderMaterialKey(info, wpmat, name);
         if (glname.empty()) {
             if (IsLegacyAtmosphereShadowValue(wpmat, name)) continue;
-            if (wpmat.constantshadervalues_animations.contains(name)) {
+            if (wpmat.constantshadervalues_bindings.HasAnimation(
+                    rstd::cppstd::as_str(name).unwrap())) {
                 rstd_warn("animated shader value '{}' has no uniform in '{}'", name, wpmat.shader);
             } else {
                 rstd_debug(
@@ -923,16 +942,21 @@ void LoadConstvalueImpl(SceneMaterial& material, const wpscene::Material& wpmat,
             material.SetShaderValue(
                 glname,
                 ShaderValue(std::span<const float>(const_value.data(), const_value.size())));
-            if (auto it = wpmat.constantshadervalues_animations.find(name);
-                it != wpmat.constantshadervalues_animations.end()) {
-                auto curve = Arc<SceneAnimationCurve>::make(ToSceneAnimationCurve(it->second));
-                if (final_quad_value) final_quad_value->curve = Some(curve.clone());
+            auto binding =
+                wpmat.constantshadervalues_bindings.Get(rstd::cppstd::as_str(name).unwrap());
+            if (binding.is_some() && (**binding).animation.is_some()) {
+                const auto& authored = *(**binding).animation;
+                auto        track    = ResolveAnimationTrack(context, **binding);
+                if (final_quad_value)
+                    final_quad_value->track = Some(Arc<SceneAnimationTrack>::make(track.Share()));
                 if (normalize_position) {
-                    curve = Arc<SceneAnimationCurve>::make(ToSceneAnimationCurve(it->second));
+                    auto curve = Arc<SceneAnimationCurve>::make(ToSceneAnimationCurve(authored));
                     NormalizeEffectPositionCurve(*curve);
+                    track.curve = rstd::move(curve);
                 }
                 material.SetShaderValueAnimation(
-                    String::make(rstd::cppstd::as_str(glname).unwrap()), rstd::move(curve));
+                    String::make(rstd::cppstd::as_str(glname).unwrap()),
+                    Arc<SceneAnimationTrack>::make(rstd::move(track)));
             }
             if (final_quad_value && final_quad_shader_values) {
                 (void)final_quad_shader_values->insert(
@@ -980,22 +1004,51 @@ auto ScriptValueAsShaderValue(const script::ScriptValue& value) -> Option<Shader
 void WireMaterialShaderValueScripts(SceneParseContext& context, const Arc<SceneNode>& owner,
                                     const std::shared_ptr<SceneMaterial>& material,
                                     const wpscene::Material& wpmat, const ShaderInfo& info) {
-    if (! material || wpmat.constantshadervalues_bindings.scripts.empty()) return;
-    auto& scripts = EnsureScriptScene(context);
-    for (const auto& [material_key, binding] : wpmat.constantshadervalues_bindings.scripts) {
-        auto value = wpmat.constantshadervalues.find(material_key);
+    if (! material) return;
+    material->RegisterAnimations(*owner);
+    for (const auto& field_binding : wpmat.constantshadervalues_bindings.Entries()) {
+        auto material_key = rstd::cppstd::to_string(field_binding.field.as_str());
+        auto uniform_name = ResolveShaderMaterialKey(info, wpmat, material_key);
+        if (uniform_name.empty()) continue;
+        auto animation =
+            material->ShaderValueAnimation(rstd::cppstd::as_str(uniform_name).unwrap());
+        if (field_binding.script.is_none()) continue;
+
+        const auto& binding = *field_binding.script;
+        auto        value   = wpmat.constantshadervalues.find(material_key);
         if (value == wpmat.constantshadervalues.end()) continue;
         auto kind = ShaderValueScriptKind(usize(value->second.size()));
         if (kind == script::FieldKind::Unknown) continue;
-        auto uniform_name = ResolveShaderMaterialKey(info, material_key);
-        if (uniform_name.empty()) continue;
 
+        auto& scripts      = EnsureScriptScene(context);
         auto  sha          = utils::genSha1(std::span<const char>(binding.source));
         auto* field_script = scripts.runtime().MakeFieldScript(
-            binding.source, sha, kind, binding.properties, binding.initial_value, owner.as_ptr());
+            binding.source,
+            sha,
+            kind,
+            field_binding.ScriptProperties(),
+            binding.initial_value,
+            script::ScriptBindingContext::ForMaterial(owner.as_ptr(),
+                                                      material.get(),
+                                                      field_binding.field.as_str(),
+                                                      rstd::move(animation)));
         if (! field_script) continue;
         SetScriptInitializationOrder(context, *field_script, owner.as_ptr());
         TrackRegisteredAssets(context, field_script);
+        if (context.capture_material_script_templates) {
+            if (! context.material_script_templates.contains_key(material.get()))
+                (void)context.material_script_templates.insert(material.get(), {});
+            auto templates = context.material_script_templates.get_mut(material.get()).unwrap();
+            templates->push(SceneParseContext::MaterialFieldScriptTemplate {
+                .source        = String::make(rstd::cppstd::as_str(binding.source).unwrap()),
+                .sha           = String::make(rstd::cppstd::as_str(sha).unwrap()),
+                .kind          = kind,
+                .properties    = field_binding.ScriptProperties().clone(),
+                .initial_value = binding.initial_value.clone(),
+                .property      = field_binding.field.clone(),
+                .uniform_name  = String::make(rstd::cppstd::as_str(uniform_name).unwrap()),
+            });
+        }
         auto* scene = context.scene.get();
         scripts.AddActuator({
             field_script,
@@ -1038,10 +1091,10 @@ void ApplyTextureBinds(wpscene::Material&                             material,
     ApplyTextureBindsImpl(material, bindings, render_targets);
 }
 
-void LoadConstvalue(SceneMaterial& material, const wpscene::Material& authored,
-                    const ShaderInfo&             shader_info,
+void LoadConstvalue(SceneParseContext& context, SceneMaterial& material,
+                    const wpscene::Material& authored, const ShaderInfo& shader_info,
                     SceneShaderValueAnimationMap* final_quad_shader_values) {
-    LoadConstvalueImpl(material, authored, shader_info, final_quad_shader_values);
+    LoadConstvalueImpl(context, material, authored, shader_info, final_quad_shader_values);
 }
 
 } // namespace owe

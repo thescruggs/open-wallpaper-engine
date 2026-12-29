@@ -28,7 +28,7 @@ struct ParticleControlpoint {
     Eigen::Vector3d             base_offset { 0.0, 0.0, 0.0 };
     Eigen::Vector3d             offset { 0.0, 0.0, 0.0 };
     Eigen::Matrix3d             rotation { Eigen::Matrix3d::Identity() };
-    Option<SceneAnimationCurve> angle_curve;
+    Option<SceneAnimationTrack> angle_track;
 };
 
 struct ParticleSimulationControlpoint {
@@ -391,6 +391,7 @@ struct ParticleAnimationSpec {
 struct ParticlePlaybackState {
     rstd::sync::atomic::Atomic<bool> playing { true };
     rstd::sync::atomic::Atomic<u32>  reset_sequence {};
+    rstd::sync::atomic::Atomic<u32>  pending_emit_count {};
 };
 
 class ParticleSubSystem;
@@ -486,8 +487,13 @@ public:
     void SetInstanceModifiers(ParticleInstanceModifiers value) {
         m_instance_modifiers = Some(rstd::move(value));
     }
-    void SetControlpointAngleCurve(usize index, SceneAnimationCurve curve) {
-        m_controlpoints[index].angle_curve = Some(rstd::move(curve));
+    void SetControlpointAngleTrack(usize index, SceneAnimationTrack track) {
+        if (m_owner_node != nullptr) {
+            auto property = std::string("controlpointangle") + std::to_string(index.to_primitive());
+            m_owner_node->BindFieldAnimation(String::make(rstd::cppstd::as_str(property).unwrap()),
+                                             track.playback.clone());
+        }
+        m_controlpoints[index].angle_track = Some(rstd::move(track));
     }
     void SetOwnerNode(SceneNode* node) noexcept { m_owner_node = node; }
     void SetPlaybackState(Arc<ParticlePlaybackState> state) {
@@ -519,6 +525,7 @@ public:
     auto RopeSequenceCount() const noexcept -> Option<u32> { return m_rope_sequence_count; }
     void SetRopeSequenceCount(u32 value) noexcept { m_rope_sequence_count = Some(value); }
     auto AnimationSpec() const noexcept -> ParticleAnimationSpec { return m_animation_spec; }
+    auto TakePendingEmitCount() noexcept -> u32;
     auto RenderPosition(usize instance_index, const Eigen::Vector3f& position) const
         -> Eigen::Vector3f;
     auto Mesh() noexcept -> SceneMesh& { return *m_mesh; }

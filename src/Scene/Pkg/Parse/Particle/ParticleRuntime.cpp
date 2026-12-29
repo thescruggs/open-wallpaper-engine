@@ -427,6 +427,12 @@ auto ParticleSubSystem::System() noexcept -> particle::ParticleSystem& {
     return *m_system->get();
 }
 
+auto ParticleSubSystem::TakePendingEmitCount() noexcept -> u32 {
+    if (m_playback_state.is_none()) return u32();
+    return (*m_playback_state)
+        ->pending_emit_count.exchange(u32(), rstd::sync::atomic::Ordering::AcqRel);
+}
+
 auto ParticleSubSystem::QueryNewInstance() -> Option<ParticleInstanceRef> {
     if (Random::get(0.0, 1.0) > m_probability.to_primitive()) return None();
 
@@ -600,7 +606,6 @@ void ParticleSubSystem::UpdateFrameInput(f64 frame_time) {
 }
 
 void ParticleSubSystem::UpdateControlpoints(ParticleInstanceRef current) {
-    auto runtime = m_scene.Runtime().Frame().elapsed.to_primitive();
     for (usize index {}; index < m_controlpoints.len(); ++index) {
         auto&           controlpoint = m_controlpoints[index];
         Eigen::Vector3f angles { Eigen::Vector3f::Zero() };
@@ -622,8 +627,9 @@ void ParticleSubSystem::UpdateControlpoints(ParticleInstanceRef current) {
             angles = Eigen::Vector3f { (*m_instance_modifiers).ControlpointAngle(index).data() };
         }
         if (controlpoint.link_mouse) controlpoint.offset += m_frame.mouse_local;
-        if (controlpoint.angle_curve)
-            angles = controlpoint.angle_curve->EvaluateVec3(angles, runtime);
+        if (controlpoint.angle_track) {
+            angles = controlpoint.angle_track->EvaluateVec3(angles);
+        }
         controlpoint.rotation = ControlpointRotation(angles);
     }
 

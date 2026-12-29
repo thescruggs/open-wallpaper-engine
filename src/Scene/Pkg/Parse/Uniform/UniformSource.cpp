@@ -194,24 +194,33 @@ auto BindEntries(mut_ref<dyn<UniformBindingSink>>            sink,
 
 } // namespace
 
-void UniformNodeConfigDraft::SetParallaxContract(array<float, 2> depth, i32 owner) {
-    object_id      = owner;
-    parallax_depth = depth;
+void UniformNodeConfigDraft::SetParallaxContract(wpscene::ParallaxDepthBinding binding, i32 owner,
+                                                 bool propagate_to_children) {
+    object_id                      = owner;
+    parallax                       = rstd::move(binding);
+    propagate_parallax_to_children = propagate_to_children;
 }
 
 auto UniformNodeConfigDraft::Clone() const -> UniformNodeConfigDraft {
     UniformNodeConfigDraft result {
-        .configured              = configured,
-        .object_id               = object_id,
-        .parallax_depth          = parallax_depth,
-        .ride_parent_parallax    = ride_parent_parallax,
-        .use_camera_eye_position = use_camera_eye_position,
-        .eye_position_override   = eye_position_override,
-        .vertices_in_world_space = vertices_in_world_space,
+        .configured                     = configured,
+        .object_id                      = object_id,
+        .parallax                       = parallax,
+        .propagate_parallax_to_children = propagate_parallax_to_children,
+        .ride_parent_parallax           = ride_parent_parallax,
+        .use_camera_eye_position        = use_camera_eye_position,
+        .eye_position_override          = eye_position_override,
+        .vertices_in_world_space        = vertices_in_world_space,
         .effect_projection_node =
             effect_projection_node.is_some() ? Some((*effect_projection_node).clone()) : None(),
         .effect_projection_size = effect_projection_size,
     };
+    return result;
+}
+
+auto UniformNodeConfigDraft::CloneForRuntimeLayer(i32 owner) const -> UniformNodeConfigDraft {
+    auto result      = Clone();
+    result.object_id = owner;
     return result;
 }
 
@@ -230,10 +239,12 @@ auto UniformCameraResolver::Resolve(const SceneNode& node) const -> Option<mut_r
 }
 
 void UniformSceneState::SetNodeState(SceneNodeId id, Arc<UniformNodeState> state) {
+    RegisterNodeParallaxContract(*state->node, state->object_id, state->parallax);
     (void)m_nodes_by_address.insert(rstd::addressof(*state->node), state.clone());
     if (state->object_id != i32()) {
         if (auto current = m_object_parallax_depths.get(state->object_id); current.is_some()) {
-            state->parallax_depth = **current;
+            state->parallax.depth    = { (**current)[usize()], (**current)[usize(1)] };
+            state->parallax.authored = true;
         }
         auto owners = m_nodes_by_object.get_mut(state->object_id);
         if (owners.is_none()) {
@@ -241,8 +252,25 @@ void UniformSceneState::SetNodeState(SceneNodeId id, Arc<UniformNodeState> state
             owners = m_nodes_by_object.get_mut(state->object_id);
         }
         (*owners)->push(state.clone());
+    } else if (auto current = m_node_parallax_depths.get(state->node.as_ptr()); current.is_some()) {
+        state->parallax.depth    = { (**current)[usize()], (**current)[usize(1)] };
+        state->parallax.authored = true;
     }
     (void)m_nodes.insert(Key(id), rstd::move(state));
+}
+
+void UniformSceneState::RegisterNodeParallaxContract(const SceneNode& node, i32 object_id,
+                                                     const wpscene::ParallaxDepthBinding& binding) {
+    (void)m_parallax_owners.insert(rstd::addressof(node), object_id);
+    if (! binding.authored) return;
+    const array<float, 2> depth { binding.depth[0], binding.depth[1] };
+    if (object_id != i32()) {
+        if (! m_object_parallax_depths.contains_key(object_id))
+            (void)m_object_parallax_depths.insert(object_id, depth);
+        return;
+    }
+    if (! m_node_parallax_depths.contains_key(rstd::addressof(node)))
+        (void)m_node_parallax_depths.insert(rstd::addressof(node), depth);
 }
 
 bool UniformSceneState::SetEffectProjectionSize(SceneNodeId id, rstd::array<float, 2> size) {
@@ -264,9 +292,27 @@ bool UniformSceneState::SetObjectParallaxDepth(i32 object_id, array<float, 2> de
     // A logical layer may own a world node, private effect writers, and a detached final writer.
     // Updating the owner group atomically keeps every pass on the same depth revision.
     for (usize index {}; index < (*states)->len(); ++index) {
-        (**states)[index]->parallax_depth = depth;
+        (**states)[index]->parallax.depth    = { depth[usize()], depth[usize(1)] };
+        (**states)[index]->parallax.authored = true;
     }
     return true;
+}
+
+bool UniformSceneState::SetNodeParallaxDepth(const SceneNode& node, array<float, 2> depth) {
+    auto owner = m_parallax_owners.get(rstd::addressof(node));
+    if (owner.is_some() && **owner != i32()) return SetObjectParallaxDepth(**owner, depth);
+
+    if (auto current = m_node_parallax_depths.get_mut(rstd::addressof(node)); current.is_some()) {
+        **current = depth;
+    } else {
+        (void)m_node_parallax_depths.insert(rstd::addressof(node), depth);
+    }
+    auto state = m_nodes_by_address.get(rstd::addressof(node));
+    if (state.is_some()) {
+        (**state)->parallax.depth    = { depth[usize()], depth[usize(1)] };
+        (**state)->parallax.authored = true;
+    }
+    return owner.is_some() || state.is_some();
 }
 
 bool UniformSceneState::ApplyObjectParallaxDepth(i32 object_id, const Json& property) {
@@ -277,6 +323,21 @@ bool UniformSceneState::ApplyObjectParallaxDepth(i32 object_id, const Json& prop
     auto scalar = UserScalar(property);
     if (scalar.is_none()) return false;
     return SetObjectParallaxDepth(object_id, { *scalar, *scalar });
+}
+
+auto UniformSceneState::NodeParallaxDepth(const SceneNode& node) const -> Option<array<float, 2>> {
+    auto owner = m_parallax_owners.get(rstd::addressof(node));
+    if (owner.is_some() && **owner != i32()) {
+        auto depth = m_object_parallax_depths.get(**owner);
+        if (depth.is_some())
+            return Some(array<float, 2> { (**depth)[usize()], (**depth)[usize(1)] });
+    }
+    auto depth = m_node_parallax_depths.get(rstd::addressof(node));
+    if (depth.is_some()) return Some(array<float, 2> { (**depth)[usize()], (**depth)[usize(1)] });
+    auto state = m_nodes_by_address.get(rstd::addressof(node));
+    return state.is_some() ? Some(array<float, 2> { (**state)->parallax.depth[0],
+                                                    (**state)->parallax.depth[1] })
+                           : None();
 }
 
 auto UniformSceneState::FindNodeState(const SceneNode* node) const -> const UniformNodeState* {
@@ -324,13 +385,17 @@ auto UniformSceneState::LogicalParallaxState(const UniformNodeState& state) cons
         }
     }
 
-    // Child layers share the unparented ancestor's parallaxDepth.
-    auto remaining = m_nodes.len();
-    while (current != nullptr && remaining != usize()) {
-        auto* next = ParentParallaxState(*current);
-        if (next == nullptr) break;
+    // An authored ancestor owns parallax for the composed subtree. Descendant layers still carry
+    // their bindings so they remain valid when propagation is disabled or the hierarchy changes.
+    const UniformNodeState* cursor    = current;
+    auto                    remaining = m_nodes.len();
+    while (remaining != usize()) {
+        auto* parent = ParentParallaxState(*cursor);
+        if (parent == nullptr) break;
         --remaining;
-        current = next;
+        if (! parent->propagate_parallax_to_children) break;
+        cursor = parent;
+        if (parent->parallax.authored) current = parent;
     }
     return current;
 }
@@ -348,16 +413,27 @@ auto UniformSceneState::ComputeParallaxOffset(const UniformNodeState& state,
                                               SceneRenderViewKind     view) const
     -> rstd::array<float, 2> {
     const auto* source = LogicalParallaxState(state);
+
+    array<float, 2> depth_values;
+    if (source->parallax.authored) {
+        depth_values = { source->parallax.depth[0], source->parallax.depth[1] };
+        if (wpscene::IsZeroParallaxDepth(depth_values)) return { 0.0f, 0.0f };
+    } else if (m_orthographic_implicit_parallax) {
+        depth_values = { wpscene::kImplicitOrthographicParallaxDepth[0],
+                         wpscene::kImplicitOrthographicParallaxDepth[1] };
+    } else {
+        return { 0.0f, 0.0f };
+    }
+
     source->node->UpdateTrans();
-    const array<float, 2> depth_values = source->parallax_depth;
-    const Vector3f node_position       = source->node->ModelTrans().block<3, 1>(0, 3).cast<float>();
+    const Vector3f node_position = source->node->ModelTrans().block<3, 1>(0, 3).cast<float>();
     const Vector2f depth { depth_values[usize(0)], depth_values[usize(1)] };
     const auto     ortho_values = Ortho();
     const Vector2f ortho { ortho_values[usize(0)], ortho_values[usize(1)] };
     const Vector2f pointer(Inputs().pointer.data());
     const Vector2f pointer_offset = Scaling(1.0f, -1.0f) * (Vector2f { 0.5f, 0.5f } - pointer);
     const Vector2f mouse = pointer_offset.cwiseProduct(ortho) * CameraParallax().mouse_influence;
-    const auto     camera_position = camera.GetPosition(view).cast<float>();
+    const Vector3f camera_position = camera.GetPosition(view).cast<float>();
     const Vector2f offset =
         (node_position.head<2>() - camera_position.head<2>() + mouse).cwiseProduct(depth) *
         CameraParallax().amount;
@@ -498,7 +574,7 @@ auto TransformUniformSource::Evaluate(ref<dyn<UniformUpdateContext>> context,
     if (m_node->eye_position_override.is_some()) {
         writer.Write(Output::EyePosition, *m_node->eye_position_override);
     } else if (m_node->use_camera_eye_position || camera.IsPerspective()) {
-        const auto position = camera.GetPosition(render_view).cast<float>();
+        const Vector3f position = camera.GetPosition(render_view).cast<float>();
         writer.Write(Output::EyePosition,
                      rstd::array<float, 3> { position.x(), position.y(), position.z() });
     }
@@ -507,10 +583,10 @@ auto TransformUniformSource::Evaluate(ref<dyn<UniformUpdateContext>> context,
         Matrix4d model = m_node->vertices_in_world_space ? Matrix4d::Identity() : node.ModelTrans();
         const auto& parallax = m_state->CameraParallax();
         auto        attached = camera.GetAttachedNode();
-        const bool  own_image_effect =
-            attached.is_some() && (*attached)->HasLayer() && *attached == m_node->node.as_ptr();
+        // A layer camera renders the complete local surface; its outer draw owns parallax.
+        const bool layer_camera = attached.is_some() && (*attached)->HasLayer();
         const bool apply_model_parallax =
-            node.Camera() != "effect" && parallax.enable && ! own_image_effect;
+            node.Camera() != "effect" && parallax.enable && ! layer_camera;
         array<float, 2> shift {};
         if (apply_model_parallax) {
             shift = m_state->ComputeParallaxOffset(*m_node, camera, render_view);
@@ -835,7 +911,7 @@ auto ShadowUniformSource::Evaluate(ref<dyn<UniformUpdateContext>>,
     auto* light_node = m_light->node();
     if (light_node == nullptr) return writer.Finish();
     light_node->UpdateTrans();
-    const auto      light_frame = light_node->ModelTrans().block<3, 3>(0, 0);
+    const Matrix3d  light_frame = light_node->ModelTrans().block<3, 3>(0, 0);
     Eigen::Vector3d view_x      = light_frame.col(2);
     Eigen::Vector3d view_y      = light_frame.col(1);
     Eigen::Vector3d view_z      = light_frame.col(0);
@@ -985,10 +1061,15 @@ auto ParticleTrailUniformSource::Evaluate(ref<dyn<UniformUpdateContext>>,
 
 auto PuppetUniformSource::Describe(mut_ref<dyn<UniformBindingSink>> sink) const
     -> Result<empty, UniformError> {
+    auto bones = Bind(sink,
+                      PuppetUniformOutput::Bones,
+                      G_BONES,
+                      UniformValueShape::MatrixArray(u32(4), u32(4), usize(1), usize(256)));
+    if (bones.is_err()) return Err(rstd::move(bones).unwrap_err_unchecked());
     return Bind(sink,
-                UniformOutputId { .value = u32() },
-                G_BONES,
-                UniformValueShape::MatrixArray(u32(4), u32(4), usize(1), usize(256)));
+                PuppetUniformOutput::BlendMap,
+                G_BLENDMAP,
+                UniformValueShape::FloatRange(u32(4), u32(1024)));
 }
 
 auto PuppetUniformSource::Version(ref<dyn<UniformUpdateContext>> context) const -> u64 {
@@ -998,16 +1079,25 @@ auto PuppetUniformSource::Version(ref<dyn<UniformUpdateContext>> context) const 
 auto PuppetUniformSource::Evaluate(ref<dyn<UniformUpdateContext>> context,
                                    mut_ref<dyn<UniformValueSink>> sink) const
     -> Result<empty, UniformError> {
-    const auto output = UniformOutputId { .value = u32() };
-    if (! sink->Wants(output)) return Ok(empty {});
-    auto matrices = m_layer->genFrame(context->Frame()->elapsed.to_primitive());
-    if (matrices.is_empty()) return Ok(empty {});
-    auto value = UniformValue::fromMatrixArray(matrices[usize()].data(),
-                                               u32(4),
-                                               u32(4),
-                                               matrices.len(),
-                                               UniformMatrixStorage::ColumnMajor);
-    return sink->Write(output, value.View());
+    UniformWriter writer(sink);
+    const double  time = context->Frame()->elapsed.to_primitive();
+    if (writer.Wants(PuppetUniformOutput::Bones)) {
+        auto matrices = m_layer->genFrame(time);
+        if (! matrices.is_empty()) {
+            auto value = UniformValue::fromMatrixArray(matrices[usize()].data(),
+                                                       u32(4),
+                                                       u32(4),
+                                                       matrices.len(),
+                                                       UniformMatrixStorage::ColumnMajor);
+            writer.Write(PuppetUniformOutput::Bones, value);
+        }
+    }
+    if (writer.Wants(PuppetUniformOutput::BlendMap)) {
+        auto blend_map = m_layer->TextureChannelBlendMap(time);
+        if (! blend_map.is_empty())
+            writer.Write(PuppetUniformOutput::BlendMap, UniformValue::fromZeroExtended(blend_map));
+    }
+    return writer.Finish();
 }
 
 } // namespace owe

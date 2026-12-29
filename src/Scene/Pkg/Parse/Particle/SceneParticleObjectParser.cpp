@@ -201,10 +201,19 @@ struct ParticleNodeControl {
     }
     void Pause() { playback->playing.store(false, rstd::sync::atomic::Ordering::Release); }
     bool IsPlaying() const { return playback->playing.load(rstd::sync::atomic::Ordering::Acquire); }
+    void Emit(u32 count) const {
+        auto pending = playback->pending_emit_count.load(rstd::sync::atomic::Ordering::Relaxed);
+        while (! playback->pending_emit_count.compare_exchange_weak(
+            pending,
+            pending.saturating_add(count),
+            rstd::sync::atomic::Ordering::Release,
+            rstd::sync::atomic::Ordering::Relaxed)) {
+        }
+    }
 };
 
-void LoadControlPoint(ParticleSubSystem& system, const wpscene::Particle& particle,
-                      ParticleInstanceModifiers modifiers) {
+void LoadControlPoint(SceneParseContext& context, ParticleSubSystem& system,
+                      const wpscene::Particle& particle, ParticleInstanceModifiers modifiers) {
     auto points = system.ControlpointsMut();
     auto count  = rstd::cmp::min(points.len(), usize(particle.controlpoints.size()));
     for (usize index {}; index < count; ++index) {
@@ -223,10 +232,10 @@ void LoadControlPoint(ParticleSubSystem& system, const wpscene::Particle& partic
     const auto& field_bindings = modifiers.ControlpointFieldBindings();
     if (! field_bindings) return;
     for (usize index {}; index < points.len(); ++index) {
-        auto field = std::string("controlpointangle") + std::to_string(index.to_primitive());
-        auto curve = field_bindings->animations.find(field);
-        if (curve != field_bindings->animations.end())
-            system.SetControlpointAngleCurve(index, ToSceneAnimationCurve(curve->second));
+        auto field   = std::string("controlpointangle") + std::to_string(index.to_primitive());
+        auto binding = field_bindings->Get(rstd::cppstd::as_str(field).unwrap());
+        if (binding.is_some() && (**binding).animation.is_some())
+            system.SetControlpointAngleTrack(index, ResolveAnimationTrack(context, **binding));
     }
 }
 void LoadInitializer(ParticleSubSystem& system, const wpscene::Particle& particle,
@@ -402,8 +411,7 @@ void BuildParticleObjectNode(ParticleObjectParseServices& services,
     UniformNodeConfigDraft svData;
 
     if (! is_child) {
-        svData.SetParallaxContract({ wppartobj.parallaxDepth[0], wppartobj.parallaxDepth[1] },
-                                   wppartobj.id);
+        svData.SetParallaxContract(wppartobj.parallax, wppartobj.id);
     }
     svData.use_camera_eye_position = particle_obj.flags[wpscene::Particle::FlagEnum::perspective];
     svData.vertices_in_world_space = particle_obj.flags[wpscene::Particle::FlagEnum::wordspace];
@@ -459,13 +467,15 @@ void BuildParticleObjectNode(ParticleObjectParseServices& services,
 
     bool mat_ok = false;
     try {
-        auto material_result = BuildMaterial(vfs,
-                                             *services.shader_cache,
-                                             services.shader_environment,
-                                             particle_obj.material,
-                                             *services.scene,
-                                             rstd::move(shaderInfo),
-                                             GeometryStageRequirement::Required);
+        auto material_result =
+            BuildMaterial(vfs,
+                          *services.shader_cache,
+                          services.shader_environment,
+                          particle_obj.material,
+                          *services.scene,
+                          rstd::move(shaderInfo),
+                          services.geometry_shader_supported ? GeometryStageRequirement::Required
+                                                             : GeometryStageRequirement::Disabled);
         if (material_result.is_ok()) {
             auto material_build = rstd::move(material_result).unwrap_unchecked();
             material            = rstd::move(material_build.material);
@@ -479,7 +489,7 @@ void BuildParticleObjectNode(ParticleObjectParseServices& services,
         rstd_error("load particleobj '{}' material faild", wppartobj.name);
         return;
     }
-    LoadConstvalue(material, particle_obj.material, shaderInfo);
+    LoadConstvalue(*services.construction_context, material, particle_obj.material, shaderInfo);
     auto  spMesh             = std::make_shared<SceneMesh>(true);
     auto& mesh               = *spMesh;
     auto  sequencemultiplier = particle_obj.sequencemultiplier;
@@ -543,9 +553,14 @@ void BuildParticleObjectNode(ParticleObjectParseServices& services,
                 }
                 mesh_maxcount = *capacity;
             }
-            SetRopeParticleMesh(mesh, particle_obj, mesh_maxcount, thick_format, render_rope_trail);
+            SetRopeParticleMesh(mesh,
+                                particle_obj,
+                                mesh_maxcount,
+                                thick_format,
+                                render_rope_trail,
+                                services.geometry_shader_supported);
         } else {
-            SetParticleMesh(mesh, mesh_maxcount, thick_format);
+            SetParticleMesh(mesh, mesh_maxcount, thick_format, services.geometry_shader_supported);
         }
     }
 
@@ -556,7 +571,7 @@ void BuildParticleObjectNode(ParticleObjectParseServices& services,
     LoadEmitter(*particleSub, particle_obj, modifiers);
     LoadInitializer(*particleSub, particle_obj, modifiers.Clone());
     LoadOperator(*particleSub, particle_obj, modifiers.Clone());
-    LoadControlPoint(*particleSub, particle_obj, modifiers.Clone());
+    LoadControlPoint(*services.construction_context, *particleSub, particle_obj, modifiers.Clone());
     particleSub->Finalize();
 
     // Register every {user:"<key>", value:...} binding on instanceoverride
@@ -615,7 +630,8 @@ void BuildParticleObjectNode(ParticleObjectParseServices& services,
             .state    = override_state.clone(),
             .playback = playback_state.clone(),
         }));
-        AssignNodeFieldAnimations(*spNode.as_ptr(), wppartobj.field_bindings);
+        AssignNodeFieldAnimations(
+            *services.construction_context, *spNode.as_ptr(), wppartobj.field_bindings);
     }
     if (services.construction_context != nullptr)
         WireFieldScripts(*services.construction_context, spNode, wppartobj.field_bindings);
@@ -641,16 +657,17 @@ void ParseParticleObjImpl(SceneParseContext& context, wpscene::ParticleObject& p
     }
 
     ParticleObjectParseServices services {
-        .scene                  = context.scene.get(),
-        .vfs                    = context.vfs,
-        .shader_cache           = context.shader_cache.clone(),
-        .shader_environment     = context.shader_environment,
-        .geometry_shader_limits = context.geometry_shader_limits,
-        .global_base_uniforms   = context.global_base_uniforms,
-        .particle_runtime       = (*context.particle_runtime).clone(),
-        .ortho_w                = context.ortho_w,
-        .ortho_h                = context.ortho_h,
-        .construction_context   = &context,
+        .scene                     = context.scene.get(),
+        .vfs                       = context.vfs,
+        .shader_cache              = context.shader_cache.clone(),
+        .shader_environment        = context.shader_environment,
+        .geometry_shader_limits    = context.geometry_shader_limits,
+        .geometry_shader_supported = context.geometry_shader_supported,
+        .global_base_uniforms      = context.global_base_uniforms,
+        .particle_runtime          = (*context.particle_runtime).clone(),
+        .ortho_w                   = context.ortho_w,
+        .ortho_h                   = context.ortho_h,
+        .construction_context      = &context,
     };
     auto output = BuildParticleObject(services, particle);
     if (output.root.is_none()) return;
@@ -668,6 +685,7 @@ void ParseParticleObjImpl(SceneParseContext& context, wpscene::ParticleObject& p
 }
 
 void ParseParticleObj(SceneParseContext& context, wpscene::ParticleObject& particle) {
+    PrepareAnimationBindings(context, particle);
     ParseParticleObjImpl(context, particle);
 }
 

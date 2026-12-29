@@ -106,6 +106,7 @@ void ParseCamera(SceneParseContext& context, const wpscene::SceneMetadata& sc) {
 }
 
 void ParseCameraObj(SceneParseContext& context, wpscene::CameraObject& cam) {
+    PrepareAnimationBindings(context, cam);
     auto& scene           = *context.scene;
     bool  use_perspective = false;
     auto  perspective     = scene.Camera("global_perspective"_str);
@@ -176,10 +177,8 @@ void ParseCameraObj(SceneParseContext& context, wpscene::CameraObject& cam) {
     path->enabled             = cam.visible;
     if (! cam.visible_user.empty())
         path->visible_user_binding = ToSceneUserVisibilityBinding(cam.visible_user);
-    AssignAnimationCurve(path->origin_curve, cam.field_bindings, "origin"_str);
-    AssignAnimationCurve(path->rotation_curve, cam.field_bindings, "angles"_str);
-    AssignAnimationCurve(path->zoom_curve, cam.field_bindings, "zoom"_str);
-    AssignAnimationCurve(path->fov_curve, cam.field_bindings, "fov"_str);
+    AssignCameraFieldAnimations(context, *node, *path, cam.field_bindings);
+    LoadCameraObjectPath(context, cam, *path);
     scene.RegisterCameraPath(path.clone());
     if (! cam.visible_user_key.empty()) {
         scene.RegisterCameraPathUserBinding(
@@ -214,6 +213,7 @@ void InitContext(SceneParseContext& context, fs::VFS& vfs, const wpscene::SceneM
     context.ortho_w            = ortho_extent[usize()];
     context.ortho_h            = ortho_extent[usize(1)];
     context.orthographic_scene = sc.general.isOrtho;
+    context.uniform_state->SetOrthographicImplicitParallax(sc.general.isOrtho);
 
     {
         auto& gb                                   = context.global_base_uniforms;
@@ -313,12 +313,13 @@ void ParseSoundObjImpl(SceneParseContext& context, wpscene::SoundObject& obj,
     node->SetSoundControl(rstd::move(control));
     node->SetVolume(obj.volume);
 
-    AssignNodeFieldAnimations(*node.as_ptr(), obj.field_bindings);
+    AssignNodeFieldAnimations(context, *node.as_ptr(), obj.field_bindings);
     WireFieldScripts(context, node, obj.field_bindings);
     RegisterNodeRef(context, obj.id, SceneParseContext::NodeRef { obj.parent, Some(node.clone()) });
 }
 
 void ParseLightObj(SceneParseContext& context, wpscene::LightObject& light_obj) {
+    PrepareAnimationBindings(context, light_obj);
     auto node = Arc<SceneNode>::make(Vector3f(light_obj.origin.data()),
                                      Vector3f(light_obj.scale.data()),
                                      Vector3f(light_obj.angles.data()),
@@ -357,7 +358,7 @@ void ParseLightObj(SceneParseContext& context, wpscene::LightObject& light_obj) 
         light->setVisibleUserBinding(ToSceneUserVisibilityBinding(light_obj.visible_user));
     }
 
-    AssignNodeFieldAnimations(*node.as_ptr(), light_obj.field_bindings);
+    AssignNodeFieldAnimations(context, *node.as_ptr(), light_obj.field_bindings);
     WireFieldScripts(context, node, light_obj.field_bindings);
     RegisterNodeRef(
         context, light_obj.id, SceneParseContext::NodeRef { light_obj.parent, Some(node.clone()) });
@@ -391,8 +392,7 @@ void ParseModelObjImpl(SceneParseContext& context, wpscene::ModelObject& model_o
     auto mesh = std::make_shared<SceneMesh>();
 
     UniformNodeConfigDraft svData;
-    svData.SetParallaxContract({ model_obj.parallaxDepth[0], model_obj.parallaxDepth[1] },
-                               model_obj.id);
+    svData.SetParallaxContract(model_obj.parallax, model_obj.id);
     svData.use_camera_eye_position = true;
     if (context.orthographic_scene) {
         svData.eye_position_override = Some(array<float, 3> {
@@ -404,8 +404,7 @@ void ParseModelObjImpl(SceneParseContext& context, wpscene::ModelObject& model_o
     Option<Arc<PuppetLayer>> model_puppet_layer;
     if (mdl.puppet.is_some() && ! (*mdl.puppet)->bones.is_empty()) {
         model_puppet_layer =
-            Some(MakePuppetLayer((*mdl.puppet).clone(),
-                                 std::span<PuppetLayer::AnimationLayer>(model_obj.puppet_layers)));
+            Some(MakePuppetLayer((*mdl.puppet).clone(), model_obj.puppet_layers.as_slice()));
         RegisterPuppetLayer(context, node.as_ptr(), (*model_puppet_layer).clone());
     }
 
@@ -449,7 +448,7 @@ void ParseModelObjImpl(SceneParseContext& context, wpscene::ModelObject& model_o
         auto material_build = rstd::move(material_result).unwrap_unchecked();
         scene_mat           = rstd::move(material_build.material);
         shader_info         = rstd::move(material_build.shader_info);
-        LoadConstvalue(scene_mat, *wpmat, shader_info);
+        LoadConstvalue(context, scene_mat, *wpmat, shader_info);
 
         if (node->shadow.cast) {
             wpscene::Material shadow_material;
@@ -489,7 +488,8 @@ void ParseModelObjImpl(SceneParseContext& context, wpscene::ModelObject& model_o
                 shadow_build.material.depth_compare = CompareOp::Greater;
                 shadow_build.material.depth_bias    = true;
                 shadow_build.material.depth_bias_slope = -4.0f;
-                LoadConstvalue(shadow_build.material, shadow_material, shadow_build.shader_info);
+                LoadConstvalue(
+                    context, shadow_build.material, shadow_material, shadow_build.shader_info);
                 context.scene->ResolveMaterialTextureSources(shadow_build.material);
                 scene_mat.shadow_variant =
                     std::make_shared<SceneMaterial>(rstd::move(shadow_build.material));
@@ -512,6 +512,8 @@ void ParseModelObjImpl(SceneParseContext& context, wpscene::ModelObject& model_o
         MdlParser::GenMeshFromMdl(
             submesh, mdl_mesh, { texcoord_scale[usize()], texcoord_scale[usize(1)] });
         submesh.material_slot = material_slot;
+        if (model_puppet_layer.is_some())
+            MdlParser::BindDrawOrder(submesh, mdl_mesh, (*model_puppet_layer).clone());
     }
 
     if (mesh->Submeshes().empty()) {
@@ -521,8 +523,13 @@ void ParseModelObjImpl(SceneParseContext& context, wpscene::ModelObject& model_o
 
     node->AddMesh(mesh);
     SetUniformConfig(context, node, rstd::move(svData));
-    AssignNodeFieldAnimations(*node.as_ptr(), model_obj.field_bindings);
+    AssignNodeFieldAnimations(context, *node.as_ptr(), model_obj.field_bindings);
     WireFieldScripts(context, node, model_obj.field_bindings);
+    if (model_puppet_layer.is_some())
+        WirePuppetAnimationScripts(context,
+                                   node.as_ptr(),
+                                   (*model_puppet_layer).clone(),
+                                   model_obj.puppet_layers.as_slice());
     if (model_obj.skin == u32()) {
         (void)context.dynamic_model_prototypes.insert(
             String::make(rstd::cppstd::as_str(model_obj.model).unwrap()), node.clone());
@@ -545,10 +552,12 @@ namespace owe
 
 void ParseSoundObj(SceneParseContext& context, wpscene::SoundObject& sound,
                    wavsen::audio::SoundManager& manager) {
+    PrepareAnimationBindings(context, sound);
     ParseSoundObjImpl(context, sound, manager);
 }
 
 void ParseModelObj(SceneParseContext& context, wpscene::ModelObject& model) {
+    PrepareAnimationBindings(context, model);
     ParseModelObjImpl(context, model);
 }
 
@@ -572,14 +581,17 @@ SceneParseContext BuildContext(fs::VFS& vfs, ref<str> scene_id, const wpscene::S
                                array<i32, 2>                ortho_extent,
                                Option<ref<rstd::json::Map>> user_properties,
                                Option<rstd::path::PathBuf>  shader_cache_dir,
-                               GeometryShaderLimits geometry_limits, bool directional_shadow) {
+                               GeometryShaderLimits geometry_limits, bool directional_shadow,
+                               bool geometry_shader_supported) {
     SceneParseContext context;
+    PrepareAnimationBindings(context, sc.general.field_bindings);
     InitContext(context, vfs, sc, ortho_extent);
     ParseCamera(context, sc);
-    context.pkg_version            = sc.pkg_version;
-    context.user_properties        = user_properties;
-    context.shader_cache           = Arc<ShaderCache>::make(rstd::move(shader_cache_dir));
-    context.geometry_shader_limits = geometry_limits;
+    context.pkg_version               = sc.pkg_version;
+    context.user_properties           = user_properties;
+    context.shader_cache              = Arc<ShaderCache>::make(rstd::move(shader_cache_dir));
+    context.geometry_shader_limits    = geometry_limits;
+    context.geometry_shader_supported = geometry_shader_supported;
     context.shader_environment.directional_shadow =
         directional_shadow && sc.general.lightconfig.directionalshadow > u32();
 
@@ -643,17 +655,20 @@ SceneParseContext BuildContext(fs::VFS& vfs, ref<str> scene_id, const wpscene::S
 }
 
 void ParseContainerObj(SceneParseContext& context, const wpscene::ContainerObject& obj) {
+    PrepareAnimationBindings(context, obj);
     auto node  = Arc<SceneNode>::make(Vector3f(obj.origin.data()),
                                       Vector3f(obj.scale.data()),
                                       Vector3f(obj.angles.data()),
                                       obj.name);
     node->ID() = i32(obj.id);
-    UniformNodeConfigDraft uniform_config;
-    uniform_config.SetParallaxContract({ obj.parallax_depth[0], obj.parallax_depth[1] }, obj.id);
-    SetUniformConfig(context, node, rstd::move(uniform_config));
+    if (obj.parallax.authored || obj.disable_propagation ||
+        ! wpscene::IsZeroParallaxDepth(obj.parallax.depth)) {
+        ApplyParallaxUniformConfig(context, node, obj.parallax, obj.id, ! obj.disable_propagation);
+    }
     if (! obj.visible) (void)context.scene->SetNodeVisible(*node, false);
     if (! obj.visible_user.empty())
         node->SetVisibleUserBinding(ToSceneUserVisibilityBinding(obj.visible_user));
+    AssignNodeFieldAnimations(context, *node, obj.field_bindings);
     WireFieldScripts(context, node, obj.field_bindings);
     RegisterNodeRef(context,
                     obj.id,

@@ -23,80 +23,33 @@ members = [
 default-members = ["viewer/SceneViewer", "viewer/WebViewer"]
 
 [workspace.package]
-version = "0.2.8"
+version = "0.2.10"
 
-[workspace.dependencies.owe-core]
-path = "src/Core"
-
-[workspace.dependencies.owe-audio]
-path = "src/Audio"
-
-[workspace.dependencies.owe-types]
-path = "src/Scene/types"
-
-[workspace.dependencies.owe-utils]
-path = "src/Scene/Utils"
-
-[workspace.dependencies.owe-vulkan]
-path = "src/Vulkan"
-
-[workspace.dependencies.owe-scene]
-path = "src/Scene"
-
-[workspace.dependencies.owe-web]
-path = "src/Web"
-
-[workspace.dependencies.owe-viewer-common]
-path = "viewer/Common"
-
-[workspace.dependencies.owe-waywallen-producer]
-path = "waywallen/Producer"
-
-[workspace.dependencies.owe-waywallen-scene-renderer]
-path = "waywallen/SceneRenderer"
-
-[workspace.dependencies.owe-waywallen-web-renderer]
-path = "waywallen/WebRenderer"
-
-[workspace.dependencies.owe-kwe-common]
-path = "kwe/Common"
-
-[workspace.dependencies.owe-kwe-scene-renderer]
-path = "kwe/SceneRenderer"
-
-[workspace.dependencies.owe-kwe-web-renderer]
-path = "kwe/WebRenderer"
-
-[workspace.dependencies.rstd-std]
-git = "https://github.com/litocpp/rstd.git"
-
-[workspace.dependencies.rstd-cppstd]
-git = "https://github.com/litocpp/rstd.git"
-
-[workspace.dependencies.rstd-json]
-git = "https://github.com/litocpp/rstd.git"
-
-[workspace.dependencies.rstd-log]
-git = "https://github.com/litocpp/rstd.git"
-
-[workspace.dependencies.rstd-argparse]
-git = "https://github.com/litocpp/rstd.git"
-
-[workspace.dependencies.rstd-bench]
-git = "https://github.com/litocpp/rstd.git"
-
-[workspace.dependencies.rstd-test]
-git = "https://github.com/litocpp/rstd.git"
-
-[workspace.dependencies.wavsen]
-git = "https://github.com/hypengw/wavsen.git"
-
-[workspace.dependencies.vvk]
-git = "https://github.com/litocpp/vvk.git"
-
-[workspace.dependencies.spirv-reflect]
-git = "https://github.com/hypengw/SPIRV-Reflect.git"
-branch = "toml"
+[workspace.dependencies]
+owe-core = { path = "src/Core" }
+owe-audio = { path = "src/Audio" }
+owe-types = { path = "src/Scene/types" }
+owe-utils = { path = "src/Scene/Utils" }
+owe-vulkan = { path = "src/Vulkan" }
+owe-scene = { path = "src/Scene" }
+owe-web = { path = "src/Web" }
+owe-viewer-common = { path = "viewer/Common" }
+owe-waywallen-producer = { path = "waywallen/Producer" }
+owe-waywallen-scene-renderer = { path = "waywallen/SceneRenderer" }
+owe-waywallen-web-renderer = { path = "waywallen/WebRenderer" }
+owe-kwe-common = { path = "kwe/Common" }
+owe-kwe-scene-renderer = { path = "kwe/SceneRenderer" }
+owe-kwe-web-renderer = { path = "kwe/WebRenderer" }
+rstd-std = { version = "0.1.0" }
+rstd-cppstd = { version = "0.1.0" }
+rstd-json = { version = "0.1.0" }
+rstd-log = { version = "0.1.0" }
+rstd-argparse = { version = "0.1.0" }
+rstd-bench = { version = "0.1.0" }
+rstd-test = { version = "0.1.0" }
+wavsen = { git = "https://github.com/hypengw/wavsen.git" }
+vvk = { git = "https://github.com/litocpp/vvk.git" }
+spirv-reflect = { git = "https://github.com/hypengw/SPIRV-Reflect.git", branch = "toml" }
 
 [workspace.external-dependencies.pkg-config.glfw]
 module = "glfw3"
@@ -162,7 +115,20 @@ sha256 = "6d43607675e47ed6bfa40d1cfce136d04e7720529f8f1c4435d4ba1dcd1839b2"
 archive = "https://cef-builds.spotifycdn.com/cef_binary_149.0.4%2Bg2f1bfd8%2Bchromium-149.0.7827.156_linuxarm64_minimal.tar.bz2"
 sha256 = "8909a79689eec7b23ed80084b69766952d44e00f9a345832951b32903f8a80a0"
 
+[workspace.external-sources.cef-macos.archives.x86_64]
+archive = "https://cef-builds.spotifycdn.com/cef_binary_149.0.4%2Bg2f1bfd8%2Bchromium-149.0.7827.156_macosx64_minimal.tar.bz2"
+sha256 = "75639ff6181a63194b1aae1c69ad1aa7fc2033dcc92b11554c57844c86f4e4bb"
+
+[workspace.external-sources.cef-macos.archives.aarch64]
+archive = "https://cef-builds.spotifycdn.com/cef_binary_149.0.4%2Bg2f1bfd8%2Bchromium-149.0.7827.156_macosarm64_minimal.tar.bz2"
+sha256 = "7eb30795aa583de17ce59ce38a420ef776a9f0412f9fe0e90306bf3dc94b0b62"
+
 [workspace.external-dependencies.cmake.cef]
 package = "CEF"
 source = "cef"
+adapter = "src/Web/cmake/CEF.cmake"
+
+[workspace.external-dependencies.cmake.cef-macos]
+package = "CEF"
+source = "cef-macos"
 adapter = "src/Web/cmake/CEF.cmake"

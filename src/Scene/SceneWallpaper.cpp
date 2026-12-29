@@ -547,8 +547,8 @@ void SceneRenderController::onDraw() {
         // The runtime is a no-op when no ScriptScene is installed.
         {
             owe::script::FrameInputs fi;
-            fi.frametime   = static_cast<float>(m_scene->Runtime().Frame().delta.to_primitive() *
-                                                m_speed.to_primitive());
+            fi.frametime =
+                static_cast<float>(frame_timer.TargetFrameTime() * m_speed.to_primitive());
             fi.runtime     = static_cast<float>(m_scene->Runtime().Frame().elapsed.to_primitive());
             fi.time_of_day = LocalTimeOfDay();
             auto ortho     = m_scene->Ortho();
@@ -633,6 +633,9 @@ void SceneRenderController::rebuildRenderGraph(vulkan::RenderGraphResourceRetent
                                                bool                                 evict_meshes,
                                                SceneLoadBenchRecorderView           load_bench) {
     if (! m_scene || ! renderInited()) return;
+    // Program replacement must not expose the gap between equivalent binding owners.
+    [[maybe_unused]] auto audio_demand_reconciliation =
+        m_scene->AudioDemandMut()->BeginReconciliation();
     if (m_rg.is_some()) m_render->clearLastRenderGraph(retention);
     if (evict_meshes) m_render->evictUnusedMeshes();
     m_render->configureRenderTargets(*m_scene);
@@ -1100,7 +1103,7 @@ void SceneRuntimeController::on(MainMsg::Configure_payload&& m) {
     m_user_properties = NormalizeUserProperties(m_config.user_properties);
     on(MainMsg::SetFps_payload { u32(m_config.fps) });
     on(MainMsg::SetVolume_payload { f32(m_config.volume) });
-    on(MainMsg::SetVolumeScale_payload { f32(1.0f) });
+    on(MainMsg::SetVolumeScale_payload { f32(m_config.volume_scale) });
     on(MainMsg::SetMuted_payload { m_config.muted });
     on(MainMsg::SetFillMode_payload { m_config.fill_mode });
     on(MainMsg::SetSpeed_payload { f32(m_config.speed) });
@@ -1362,7 +1365,8 @@ void SceneRuntimeController::loadScene() {
                 .shader_cache_dir = rstd::move(shader_cache_dir),
                 .capabilities =
                     SceneParseCapabilities {
-                        .directional_shadow = m_render_capabilities->directional_shadow(),
+                        .directional_shadow        = m_render_capabilities->directional_shadow(),
+                        .geometry_shader_supported = m_render_capabilities->geometry_shader,
                         .max_geometry_output_vertices =
                             u32(m_render_capabilities->max_geometry_output_vertices),
                         .max_geometry_total_output_components =

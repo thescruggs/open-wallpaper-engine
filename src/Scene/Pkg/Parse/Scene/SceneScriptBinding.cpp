@@ -61,8 +61,8 @@ bool SourceWritesLayerText(std::string_view src) {
 }
 
 bool FieldBindingsWriteLayerText(const wpscene::FieldBindings& fb) {
-    for (const auto& [_, sb] : fb.scripts) {
-        if (SourceWritesLayerText(sb.source)) return true;
+    for (const auto& binding : fb.Entries()) {
+        if (binding.script.is_some() && SourceWritesLayerText(binding.script->source)) return true;
     }
     return false;
 }
@@ -91,7 +91,18 @@ bool SceneWritesLayerText(slice<SceneObjectVar> scene_objs) {
 
 bool SceneHasScripts(slice<SceneObjectVar> scene_objs) {
     for (usize index {}; index < scene_objs.len(); ++index) {
-        if (! SceneObjectFieldBindings(scene_objs[index]).scripts.empty()) return true;
+        for (const auto& binding : SceneObjectFieldBindings(scene_objs[index]).Entries()) {
+            if (binding.script.is_some()) return true;
+        }
+        const auto&                          object = scene_objs[index];
+        slice<wpscene::PuppetAnimationLayer> layers;
+        if (object.is_Image()) layers = object.as_Image().value.puppet_layers.as_slice();
+        if (object.is_Model()) layers = object.as_Model().value.puppet_layers.as_slice();
+        for (const auto& layer : layers) {
+            for (const auto& binding : layer.field_bindings.Entries()) {
+                if (binding.script.is_some()) return true;
+            }
+        }
     }
     return false;
 }
@@ -112,16 +123,18 @@ bool AppendLayerCompositePassthroughEffect(fs::VFS& vfs, wpscene::ImageObject& i
     return true;
 }
 
-Arc<PuppetLayer> MakePuppetLayer(Arc<Puppet>                            puppet,
-                                 std::span<PuppetLayer::AnimationLayer> layers) {
-    auto out = Arc<PuppetLayer>::make(rstd::move(puppet));
-    out->prepared(
-        slice<PuppetLayer::AnimationLayer>::from_raw_parts(layers.data(), usize(layers.size())));
+Arc<PuppetLayer> MakePuppetLayer(Arc<Puppet> puppet, slice<wpscene::PuppetAnimationLayer> layers) {
+    auto                             out = Arc<PuppetLayer>::make(rstd::move(puppet));
+    Vec<PuppetLayer::AnimationLayer> playback_layers;
+    for (const auto& layer : layers) playback_layers.push(layer.playback.Clone());
+    out->prepared(playback_layers.as_slice());
     return out;
 }
 
 void RegisterPuppetLayer(SceneParseContext& context, SceneNode* node, Arc<PuppetLayer> layer) {
     if (! node) return;
+    for (const auto& playback : layer->AnimationPlaybacks())
+        node->RegisterAnimation(playback.clone());
     (void)context.puppet_layers->by_node.insert(node, rstd::move(layer));
 }
 
@@ -272,6 +285,37 @@ Option<float> ScriptValueAsFloat(const script::ScriptValue& value) {
     return None();
 }
 
+void WirePuppetAnimationScripts(SceneParseContext& context, SceneNode* node,
+                                Arc<PuppetLayer>                     puppet,
+                                slice<wpscene::PuppetAnimationLayer> layers) {
+    for (const auto& layer : layers) {
+        auto binding = layer.field_bindings.Get("visible"_str);
+        if (binding.is_none() || (**binding).script.is_none()) continue;
+        auto playback = puppet->AnimationPlayback(i32(layer.playback.layer_id));
+        if (playback.is_none()) continue;
+        const auto& spec    = **binding;
+        const auto& source  = *spec.script;
+        auto&       scripts = EnsureScriptScene(context);
+        auto*       field   = scripts.runtime().MakeFieldScript(
+            source.source,
+            utils::genSha1(std::span<const char>(source.source)),
+            script::FieldKind::Bool,
+            spec.ScriptProperties(),
+            source.initial_value,
+            script::ScriptBindingContext::ForAnimationLayer(
+                node, spec.field.as_str(), rstd::move(*playback)));
+        if (! field) continue;
+        SetScriptInitializationOrder(context, *field, node);
+        TrackRegisteredAssets(context, field);
+        auto owner = CopyableArcHold(puppet.clone());
+        scripts.AddActuator(
+            { field, [owner, id = i32(layer.playback.layer_id)](const script::ScriptValue& value) {
+                 if (auto visible = ScriptValueAsFloat(value); visible.is_some())
+                     owner.value->SetAnimationVisible(id, *visible >= 0.5f);
+             } });
+    }
+}
+
 Option<array<float, 2>> ScriptValueAsVec2(const script::ScriptValue& value) {
     auto* vector = std::get_if<script::Vec2Value>(&value);
     if (vector == nullptr) return None();
@@ -294,44 +338,6 @@ Option<Vector3f> ScriptValueAsVec3(const script::ScriptValue& value, const Vecto
     } else
         return None();
     return Some(next);
-}
-
-bool IsFractionSliderProperty(const SceneParseContext& context, const Json& binding) {
-    if (context.user_properties.is_none() || ! binding.is_object()) return false;
-    auto user = binding.get("user"_str);
-    if (user.is_none()) return false;
-    auto key = (*user)->as_str();
-    if (key.is_none()) return false;
-    auto prop = (*context.user_properties)->get(*key);
-    if (prop.is_none() || ! (*prop)->is_object()) return false;
-    auto type = (*prop)->get("type"_str);
-    if (type.is_none()) return false;
-    auto type_string = (*type)->as_str();
-    if (type_string.is_none() || rstd::cppstd::as_string_view(*type_string) != "slider")
-        return false;
-    auto fraction = (*prop)->get("fraction"_str);
-    return fraction.is_some() && (*fraction)->as_bool().unwrap_or(false);
-}
-
-Json ScriptPropertiesForField(const SceneParseContext& context, std::string_view field,
-                              const wpscene::ScriptBinding& binding) {
-    Json props = binding.properties.clone();
-    if (field != "scale" || binding.source.find("/10000") == std::string::npos ||
-        ! props.is_object())
-        return props;
-
-    auto object = props.as_object_mut();
-    (*object)->iter_mut().for_each([&](auto entry) {
-        auto [entry_key, entry_value] = entry;
-        auto& item                    = *entry_value;
-        if (IsFractionSliderProperty(context, item)) {
-            auto item_object = item.as_object_mut();
-            (*item_object)
-                ->insert(::alloc::string::String::make("__scriptValueScale"_str),
-                         rstd::into<Json>(f64(50.0)));
-        }
-    });
-    return props;
 }
 
 Json ScriptInitialValueForField(std::string_view field, const Json& value) {
@@ -385,24 +391,26 @@ void WireFieldScripts(SceneParseContext& context, const Arc<SceneNode>& node_sp,
                       std::function<void(const script::ScriptValue&)> scale_apply) {
     SceneNode* node = node_sp.as_ptr();
 
-    auto parallax_user = fb.users.find("parallaxDepth");
-    if (parallax_user != fb.users.end() && node->ID() != i32() &&
+    auto parallax_binding = fb.Get("parallaxDepth"_str);
+    if (parallax_binding.is_some() && (**parallax_binding).user.is_some() && node->ID() != i32() &&
         ! context.parallax_depth_user_binding_ids.contains(node->ID())) {
         context.parallax_depth_user_binding_ids.insert(node->ID());
         auto state = CopyableArcHold(context.uniform_state.clone());
         context.scene->RegisterUserPropertyBinding(
-            String::make(as_str(parallax_user->second).unwrap()),
+            (**parallax_binding).user->clone(),
             Box<dyn<FnMut<void(ref<Json>)>>>::make(
                 [state, object_id = node->ID()](ref<Json> property) mutable {
                     (void)state.value->ApplyObjectParallaxDepth(object_id, *property);
                 }));
     }
-    if (fb.scripts.empty()) return;
     auto& ss = EnsureScriptScene(context);
     auto& rt = ss.runtime();
 
-    for (const auto& [field, sb] : fb.scripts) {
-        script::NodeTransformTarget tgt = script::NodeTransformTarget::Translate;
+    for (const auto& binding : fb.Entries()) {
+        if (binding.script.is_none()) continue;
+        const auto&                 sb    = *binding.script;
+        auto                        field = rstd::cppstd::as_string_view(binding.field.as_str());
+        script::NodeTransformTarget tgt   = script::NodeTransformTarget::Translate;
         script::FieldKind           kind;
         bool                        has_actuator = true;
         bool                        is_alpha     = false;
@@ -441,9 +449,17 @@ void WireFieldScripts(SceneParseContext& context, const Arc<SceneNode>& node_sp,
             continue;
         }
         std::string sha           = utils::genSha1(std::span<const char>(sb.source));
-        auto        props         = ScriptPropertiesForField(context, field, sb);
         auto        initial_value = ScriptInitialValueForField(field, sb.initial_value);
-        auto*       fs = rt.MakeFieldScript(sb.source, sha, kind, props, initial_value, node);
+        Option<Arc<SceneAnimationPlayback>> animation;
+        if (binding.animation.is_some())
+            animation = Some(ResolveAnimationTrack(context, binding).playback.clone());
+        auto* fs = rt.MakeFieldScript(sb.source,
+                                      sha,
+                                      kind,
+                                      binding.ScriptProperties(),
+                                      initial_value,
+                                      script::ScriptBindingContext::ForLayer(
+                                          node, binding.field.as_str(), rstd::move(animation)));
         if (! fs) continue;
         SetScriptInitializationOrder(context, *fs, node);
         TrackRegisteredAssets(context, fs);
@@ -471,14 +487,55 @@ void WireFieldScripts(SceneParseContext& context, const Arc<SceneNode>& node_sp,
     }
 }
 
-void WireCameraShakeScripts(SceneParseContext& context, const wpscene::FieldBindings& fb) {
-    if (fb.scripts.empty()) return;
+// An effect's `visible` can be driven by a script, the same way a layer's
+// can. The effect is already registered with the scene, so the actuator
+// only has to flip its runtime visibility; the render graph rebuild is
+// handled by Scene::SetImageEffectRuntimeVisible.
+void WireImageEffectVisibilityScript(SceneParseContext& context, SceneNode* node,
+                                     const wpscene::ImageEffect& effect, SceneEffectId effect_id) {
+    const auto* binding = effect.visible_binding();
+    if (binding == nullptr || binding->script.is_none() || ! effect_id.Valid()) return;
+    const auto& sb = *binding->script;
 
+    auto&                               ss  = EnsureScriptScene(context);
+    auto&                               rt  = ss.runtime();
+    std::string                         sha = utils::genSha1(std::span<const char>(sb.source));
+    Option<Arc<SceneAnimationPlayback>> animation;
+    if (binding->animation.is_some()) {
+        auto track = ResolveAnimationTrack(context, *binding);
+        node->RegisterAnimation(track.playback.clone());
+        animation = Some(rstd::move(track.playback));
+    }
+    auto* fs =
+        rt.MakeFieldScript(sb.source,
+                           sha,
+                           script::FieldKind::Bool,
+                           binding->ScriptProperties(),
+                           sb.initial_value,
+                           script::ScriptBindingContext::ForEffect(
+                               node, { .id = effect_id }, "visible"_str, rstd::move(animation)));
+    if (! fs) return;
+    SetScriptInitializationOrder(context, *fs, node);
+    TrackRegisteredAssets(context, fs);
+
+    auto* scene = context.scene.get();
+    ss.AddActuator({ fs, [scene, effect_id](const script::ScriptValue& value) {
+                        auto flag = ScriptValueAsFloat(value);
+                        if (! flag) return;
+                        (void)scene->SetImageEffectRuntimeVisible({ .id = effect_id },
+                                                                  *flag >= 0.5f);
+                    } });
+}
+
+void WireCameraShakeScripts(SceneParseContext& context, const wpscene::FieldBindings& fb) {
     auto& ss = EnsureScriptScene(context);
     auto& rt = ss.runtime();
 
-    for (const auto& [field, sb] : fb.scripts) {
-        script::FieldKind kind = script::FieldKind::Scalar;
+    for (const auto& binding : fb.Entries()) {
+        if (binding.script.is_none()) continue;
+        const auto&       sb    = *binding.script;
+        auto              field = rstd::cppstd::as_string_view(binding.field.as_str());
+        script::FieldKind kind  = script::FieldKind::Scalar;
         if (field == "camerashake") {
             kind = script::FieldKind::Bool;
         } else if (field != "camerashakeamplitude" && field != "camerashakespeed" &&
@@ -486,23 +543,37 @@ void WireCameraShakeScripts(SceneParseContext& context, const wpscene::FieldBind
             continue;
         }
 
-        std::string sha = utils::genSha1(std::span<const char>(sb.source));
-        auto*       fs  = rt.MakeFieldScript(sb.source, sha, kind, sb.properties, sb.initial_value);
+        std::string                         sha = utils::genSha1(std::span<const char>(sb.source));
+        Option<Arc<SceneAnimationPlayback>> animation;
+        if (binding.animation.is_some()) {
+            auto track = ResolveAnimationTrack(context, binding);
+            if (context.global_camera_node.is_some())
+                (**context.global_camera_node).RegisterAnimation(track.playback.clone());
+            animation = Some(rstd::move(track.playback));
+        }
+        auto* fs = rt.MakeFieldScript(sb.source,
+                                      sha,
+                                      kind,
+                                      binding.ScriptProperties(),
+                                      sb.initial_value,
+                                      script::ScriptBindingContext::ForLayer(
+                                          nullptr, binding.field.as_str(), rstd::move(animation)));
         if (! fs) continue;
         TrackRegisteredAssets(context, fs);
 
         auto state = mut_ref<UniformSceneState>::from_raw_parts(context.uniform_state.as_ptr());
-        ss.AddActuator({ fs, [state, field](const script::ScriptValue& value) mutable {
+        auto field_name = rstd::cppstd::to_string(binding.field.as_str());
+        ss.AddActuator({ fs, [state, field_name](const script::ScriptValue& value) mutable {
                             auto scalar = ScriptValueAsFloat(value);
                             if (! scalar) return;
                             auto& shake = state->CameraShake();
-                            if (field == "camerashake")
+                            if (field_name == "camerashake")
                                 shake.enable = *scalar >= 0.5f;
-                            else if (field == "camerashakeamplitude")
+                            else if (field_name == "camerashakeamplitude")
                                 shake.amplitude = *scalar;
-                            else if (field == "camerashakespeed")
+                            else if (field_name == "camerashakespeed")
                                 shake.speed = *scalar;
-                            else if (field == "camerashakeroughness")
+                            else if (field_name == "camerashakeroughness")
                                 shake.roughness = *scalar;
                         } });
     }
@@ -513,12 +584,14 @@ void WireCameraFieldScripts(SceneParseContext& context, const Arc<SceneNode>& no
                             const wpscene::FieldBindings& fb, const Vector3f& translate_bias,
                             const Vector3f& rotation_bias) {
     SceneNode* node = node_sp.as_ptr();
-    if (fb.scripts.empty()) return;
-    auto& ss = EnsureScriptScene(context);
-    auto& rt = ss.runtime();
+    auto&      ss   = EnsureScriptScene(context);
+    auto&      rt   = ss.runtime();
 
-    for (const auto& [field, sb] : fb.scripts) {
-        script::FieldKind kind = script::FieldKind::Vec3;
+    for (const auto& binding : fb.Entries()) {
+        if (binding.script.is_none()) continue;
+        const auto&       sb    = *binding.script;
+        auto              field = rstd::cppstd::as_string_view(binding.field.as_str());
+        script::FieldKind kind  = script::FieldKind::Vec3;
         if (field == "visible") {
             kind = script::FieldKind::Bool;
         } else if (field != "origin" && field != "angles") {
@@ -527,7 +600,14 @@ void WireCameraFieldScripts(SceneParseContext& context, const Arc<SceneNode>& no
 
         std::string sha           = utils::genSha1(std::span<const char>(sb.source));
         auto        initial_value = ScriptInitialValueForField(field, sb.initial_value);
-        auto* fs = rt.MakeFieldScript(sb.source, sha, kind, sb.properties, initial_value, node);
+        auto*       fs            = rt.MakeFieldScript(
+            sb.source,
+            sha,
+            kind,
+            binding.ScriptProperties(),
+            initial_value,
+            script::ScriptBindingContext::ForLayer(
+                node, binding.field.as_str(), node->FieldAnimation(binding.field.as_str())));
         if (! fs) continue;
         SetScriptInitializationOrder(context, *fs, node);
         TrackRegisteredAssets(context, fs);

@@ -67,8 +67,8 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
 
     bool       isPassthrough      = wpimgobj.config.passthrough;
     const bool alpha_can_change   = ! wpimgobj.alpha_user_key.empty() ||
-                                    wpimgobj.field_bindings.animations.count("alpha") != 0 ||
-                                    wpimgobj.field_bindings.scripts.count("alpha") != 0;
+                                    wpimgobj.field_bindings.HasAnimation("alpha"_str) ||
+                                    wpimgobj.field_bindings.HasScript("alpha"_str);
     const auto geometry_size      = wpimgobj.size;
     const auto effect_target_size = ImageEffectTargetSize(context, wpimgobj);
 
@@ -112,7 +112,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         }
     }
 
-    const bool has_author_effect = CountVisibleImageEffects(wpimgobj.effects) > i32();
+    const bool has_author_effect = ! wpimgobj.effects.empty();
     // A solid layer's flat material only produces its source color; a final compositor owns
     // BLENDMODE and the previous-framebuffer input.
     const bool layer_material_is_final =
@@ -131,7 +131,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         }
         colorMat.FromJson(*json);
         colorMat.combos[rstd::cppstd::to_string(WE_CB_BONECOUNT)] = i32(1);
-        color_blend_attachment_override = ApplyImageColorBlend(colorMat, wpimgobj);
+        color_blend_attachment_override = ApplyLayerColorBlend(colorMat, wpimgobj.colorBlendMode);
         colorEffect.materials.push_back(std::move(colorMat));
         wpimgobj.effects.push_back(std::move(colorEffect));
     }
@@ -140,7 +140,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         AppendLayerCompositePassthroughEffect(vfs, wpimgobj);
     }
 
-    bool hasEffect = CountVisibleImageEffects(wpimgobj.effects) > i32() || is_linked_source;
+    bool hasEffect = ! wpimgobj.effects.empty() || is_linked_source;
 
     // No-effect fullscreen / compose layers contribute nothing on their own
     // (they just sample `_rt_default` and write it back). Mark as elidable
@@ -182,7 +182,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
     Option<Arc<PuppetLayer>> image_puppet_layer;
     if (puppet.is_some() && has_bones) {
         image_puppet_layer =
-            Some(MakePuppetLayer((*(*puppet)->puppet).clone(), wpimgobj.puppet_layers));
+            Some(MakePuppetLayer((*(*puppet)->puppet).clone(), wpimgobj.puppet_layers.as_slice()));
         RegisterPuppetLayer(context, spImgNode.as_ptr(), (*image_puppet_layer).clone());
     }
 
@@ -217,11 +217,11 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         i32(wpimgobj.perspective ? 0 : 1);
     image_wpmat.combos[rstd::cppstd::to_string(OWE_CB_IMAGE_LAYER)] = i32(1);
     wpscene::Material image_user_texture_fallback                   = image_wpmat.clone();
-    if (color_blend_uses_layer_material && ! hasEffect) ApplyImageColorBlend(image_wpmat, wpimgobj);
+    if (color_blend_uses_layer_material && ! hasEffect)
+        ApplyLayerColorBlend(image_wpmat, wpimgobj.colorBlendMode);
     ApplyUserTextureBindings(context, image_wpmat);
     {
-        svData.SetParallaxContract({ wpimgobj.parallaxDepth[0], wpimgobj.parallaxDepth[1] },
-                                   wpimgobj.id);
+        svData.SetParallaxContract(wpimgobj.parallax, wpimgobj.id, ! wpimgobj.disablepropagation);
         if (! hasEffect && puppet.is_some() && has_bones) {
             MdlParser::AddPuppetShaderInfo(shaderInfo, **puppet);
         }
@@ -250,7 +250,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         auto material_build = rstd::move(material_result).unwrap_unchecked();
         material            = rstd::move(material_build.material);
         shaderInfo          = rstd::move(material_build.shader_info);
-        LoadConstvalue(material, image_wpmat, shaderInfo);
+        LoadConstvalue(context, material, image_wpmat, shaderInfo);
     }
 
     // Whether the layer's base texture is point-sampled (noInterpolation).
@@ -265,9 +265,10 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
 
     // mesh
     SceneMesh             effct_final_mesh {};
-    auto                  spMesh                  = std::make_shared<SceneMesh>();
-    auto&                 mesh                    = *spMesh;
-    const array<float, 2> mapRate                 = Texture0UvScale(material, wpimgobj.nopadding);
+    auto                  spMesh  = std::make_shared<SceneMesh>();
+    auto&                 mesh    = *spMesh;
+    const array<float, 2> mapRate = Texture0UvScale(material, wpimgobj.nopadding);
+    const bool            source_uses_framebuffer_space = hasEffect && wpimgobj.composite_layer;
     const Vector3f        source_alignment_offset = hasEffect ? Vector3f::Zero() : alignment_offset;
     auto                  add_puppet_mask_submeshes = [&](SceneMesh& target, u32 first_mask_slot) {
         if (! puppet_has_masks || primary_puppet_mesh == nullptr) return;
@@ -330,9 +331,8 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 mesh, { geometry_size[0], geometry_size[1] }, mapRate, source_alignment_offset);
             if (primary_puppet_mesh != nullptr) {
                 effct_final_mesh.Submeshes().emplace_back();
-                MdlParser::GenMeshFromMdl(effct_final_mesh.Submeshes().back(),
-                                          *primary_puppet_mesh,
-                                          { mapRate[usize()], mapRate[usize(1)] });
+                MdlParser::GenMeshFromMdl(
+                    effct_final_mesh.Submeshes().back(), *primary_puppet_mesh, { 1.0f, 1.0f });
             }
             if (has_bones) add_puppet_mask_submeshes(effct_final_mesh, u32(1));
 
@@ -342,7 +342,8 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 puppet_mat.textures[0]          = "";
                 MdlParser::AddPuppetMatInfo(puppet_mat, **puppet);
                 if (color_blend_uses_layer_material)
-                    color_blend_attachment_override = ApplyImageColorBlend(puppet_mat, wpimgobj);
+                    color_blend_attachment_override =
+                        ApplyLayerColorBlend(puppet_mat, wpimgobj.colorBlendMode);
                 puppet_effect.materials.push_back(std::move(puppet_mat));
                 wpimgobj.effects.push_back(std::move(puppet_effect));
             }
@@ -358,6 +359,10 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         }
     }
     if (puppet.is_none()) {
+        if (source_uses_framebuffer_space) {
+            mesh.SetGeometryTransform(
+                Affine3d(Translation3d(alignment_offset.cast<double>())).matrix());
+        }
         GenCardMesh(mesh, { geometry_size[0], geometry_size[1] }, mapRate, source_alignment_offset);
         if (parse_geometry.final_mesh.is_some()) {
             effct_final_mesh.ChangeMeshDataFrom(**parse_geometry.final_mesh);
@@ -418,7 +423,8 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         auto supplemental_build  = rstd::move(supplemental_result).unwrap_unchecked();
         supplemental_material    = rstd::move(supplemental_build.material);
         supplemental_shader_info = rstd::move(supplemental_build.shader_info);
-        LoadConstvalue(supplemental_material, *supplemental_wpmat, supplemental_shader_info);
+        LoadConstvalue(
+            context, supplemental_material, *supplemental_wpmat, supplemental_shader_info);
 
         const auto supplemental_uv_scale = Texture0UvScale(supplemental_material);
         const auto supplemental_slot     = rstd::as_cast<u32>(usize(mesh.MaterialSlots().size()));
@@ -441,7 +447,11 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         MdlParser::GenMeshFromMdl(
             supplemental_submesh,
             *supplemental_mesh,
-            { supplemental_uv_scale[usize()], supplemental_uv_scale[usize(1)] });
+            { supplemental_uv_scale[usize()], supplemental_uv_scale[usize(1)] },
+            hasEffect ? array<float, 3> { effect_target_size[usize()] * -0.5f,
+                                          effect_target_size[usize(1)] * -0.5f,
+                                          0.0f }
+                      : array<float, 3> {});
         supplemental_submesh.material_slot   = supplemental_slot;
         supplemental_submesh.preserve_output = true;
     }
@@ -553,7 +563,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 auto clip_build = rstd::move(clip_result).unwrap_unchecked();
                 clip_scene_mat  = rstd::move(clip_build.material);
                 clip_shaderInfo = rstd::move(clip_build.shader_info);
-                LoadConstvalue(clip_scene_mat, clip_wpmat, clip_shaderInfo);
+                LoadConstvalue(context, clip_scene_mat, clip_wpmat, clip_shaderInfo);
                 const auto clip_slot = rstd::as_cast<u32>(usize(mesh.MaterialSlots().size()));
                 mesh.AddMaterial(std::move(clip_scene_mat));
                 track_image_property_material(mesh.MaterialSlots().back());
@@ -568,6 +578,11 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         }
     }
 
+    if (image_puppet_layer.is_some() && primary_puppet_mesh != nullptr) {
+        auto& ordered_mesh = hasEffect ? effct_final_mesh : mesh;
+        for (auto& submesh : ordered_mesh.Submeshes())
+            MdlParser::BindDrawOrder(submesh, *primary_puppet_mesh, (*image_puppet_layer).clone());
+    }
     spImgNode->AddMesh(spMesh);
 
     SetUniformConfig(context, spImgNode, rstd::move(svData));
@@ -645,6 +660,11 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 .clear_on_first_write = true,
                 .preserve_on_write    = wpimgobj.composite_layer,
             };
+            if (wpimgobj.composite_layer) {
+                const auto clear_alpha = image_wpmat.combos.find("CLEARALPHA");
+                if (clear_alpha == image_wpmat.combos.end() || clear_alpha->second != i32(1))
+                    target.blend_alpha_write = Some(false);
+            }
             if (wpimgobj.fullscreen) {
                 target.bind = { .enable = true, .screen = true };
             }
@@ -663,9 +683,6 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         const bool passthrough_can_composite_final =
             isPassthrough || ! parse_geometry.requires_source_draw;
         for (const auto& wpeffobj : wpimgobj.effects) {
-            if (! wpeffobj.visible && wpeffobj.visible_user.empty()) {
-                continue;
-            }
             std::shared_ptr<SceneImageEffect> imgEffect = std::make_shared<SceneImageEffect>();
             imgEffect->name                             = wpeffobj.name;
             imgEffect->runtime_visible                  = wpeffobj.visible;
@@ -674,6 +691,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 imgEffect->visible_user_binding =
                     ToSceneUserVisibilityBinding(wpeffobj.visible_user);
             }
+            WireImageEffectVisibilityScript(context, spImgNode.as_ptr(), wpeffobj, effect_id);
 
             const std::string inRT { effect_composite };
 
@@ -808,8 +826,8 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                     ShaderValue::fromMatrix(Eigen::Matrix4f::Identity());
                 SceneMaterial          material;
                 UniformNodeConfigDraft svData;
-                svData.SetParallaxContract({ wpimgobj.parallaxDepth[0], wpimgobj.parallaxDepth[1] },
-                                           wpimgobj.id);
+                svData.SetParallaxContract(
+                    wpimgobj.parallax, wpimgobj.id, ! wpimgobj.disablepropagation);
                 SceneShaderValueAnimationMap final_quad_shader_values;
                 auto effect_result = BuildMaterial(vfs,
                                                    *context.shader_cache,
@@ -826,7 +844,8 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 wpEffShaderInfo   = rstd::move(effect_build.shader_info);
 
                 // load glname from alias and load to constvalue
-                LoadConstvalue(material, wpmat, wpEffShaderInfo, &final_quad_shader_values);
+                LoadConstvalue(
+                    context, material, wpmat, wpEffShaderInfo, &final_quad_shader_values);
                 auto spMesh = std::make_shared<SceneMesh>();
                 {
                     svData.effect_projection_node = Some(spImgNode.clone());
@@ -835,7 +854,10 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                                                           effect_extent[usize(1)]) };
                     if (puppet.is_some() && wpmat.use_puppet) {
                         auto effect_puppet_layer =
-                            MakePuppetLayer((*(*puppet)->puppet).clone(), wpimgobj.puppet_layers);
+                            image_puppet_layer.is_some()
+                                ? (*image_puppet_layer).clone()
+                                : MakePuppetLayer((*(*puppet)->puppet).clone(),
+                                                  wpimgobj.puppet_layers.as_slice());
                         RegisterPuppetLayer(
                             context, spEffNode.as_ptr(), rstd::move(effect_puppet_layer));
                     }
@@ -892,7 +914,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                             auto mask_build = rstd::move(mask_result).unwrap_unchecked();
                             mask_material   = rstd::move(mask_build.material);
                             mask_shaderInfo = rstd::move(mask_build.shader_info);
-                            LoadConstvalue(mask_material, mask_wpmat, mask_shaderInfo);
+                            LoadConstvalue(context, mask_material, mask_wpmat, mask_shaderInfo);
                             RegisterLayerPreviousBindings(*context.scene,
                                                           mask_material,
                                                           mask_wpmat,
@@ -923,7 +945,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                             auto clip_build = rstd::move(clip_result).unwrap_unchecked();
                             clip_material   = rstd::move(clip_build.material);
                             clip_shaderInfo = rstd::move(clip_build.shader_info);
-                            LoadConstvalue(clip_material, clip_wpmat, clip_shaderInfo);
+                            LoadConstvalue(context, clip_material, clip_wpmat, clip_shaderInfo);
                             RegisterLayerPreviousBindings(*context.scene,
                                                           clip_material,
                                                           clip_wpmat,
@@ -981,7 +1003,12 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 SceneMaterial          material;
                 UniformNodeConfigDraft uniform_config;
                 uniform_config.SetParallaxContract(
-                    { wpimgobj.parallaxDepth[0], wpimgobj.parallaxDepth[1] }, wpimgobj.id);
+                    wpimgobj.parallax, wpimgobj.id, ! wpimgobj.disablepropagation);
+                uniform_config.effect_projection_node = Some(spImgNode.clone());
+                uniform_config.effect_projection_size = {
+                    rstd::as_cast<float>(effect_extent[usize()]),
+                    rstd::as_cast<float>(effect_extent[usize(1)])
+                };
                 auto material_result = BuildMaterial(vfs,
                                                      *context.shader_cache,
                                                      context.shader_environment,
@@ -995,7 +1022,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 auto material_build = rstd::move(material_result).unwrap_unchecked();
                 material            = rstd::move(material_build.material);
                 shader_info         = rstd::move(material_build.shader_info);
-                LoadConstvalue(material, passthrough_mat, shader_info);
+                LoadConstvalue(context, material, passthrough_mat, shader_info);
                 auto mesh = std::make_shared<SceneMesh>();
                 mesh->AddMaterial(std::move(material));
                 RegisterMaterialBindings(
@@ -1060,7 +1087,12 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                     SceneMaterial          finalMaterial;
                     UniformNodeConfigDraft finalSvData;
                     finalSvData.SetParallaxContract(
-                        { wpimgobj.parallaxDepth[0], wpimgobj.parallaxDepth[1] }, wpimgobj.id);
+                        wpimgobj.parallax, wpimgobj.id, ! wpimgobj.disablepropagation);
+                    finalSvData.effect_projection_node = Some(spImgNode.clone());
+                    finalSvData.effect_projection_size = {
+                        rstd::as_cast<float>(effect_extent[usize()]),
+                        rstd::as_cast<float>(effect_extent[usize(1)])
+                    };
                     auto final_result = BuildMaterial(vfs,
                                                       *context.shader_cache,
                                                       context.shader_environment,
@@ -1071,7 +1103,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                         auto final_build  = rstd::move(final_result).unwrap_unchecked();
                         finalMaterial     = rstd::move(final_build.material);
                         wpFinalShaderInfo = rstd::move(final_build.shader_info);
-                        LoadConstvalue(finalMaterial, passthrough_mat, wpFinalShaderInfo);
+                        LoadConstvalue(context, finalMaterial, passthrough_mat, wpFinalShaderInfo);
                         auto spFinalMesh = std::make_shared<SceneMesh>();
                         spFinalMesh->AddMaterial(std::move(finalMaterial));
                         RegisterMaterialBindings(*context.scene,
@@ -1100,26 +1132,41 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
     const Matrix4d alignment_base_transform =
         image_effect_layer ? image_effect_layer->FinalMesh().GeometryTransform()
                            : spImgNode->GeometryTransform();
+    const Matrix4d source_alignment_base_transform = spMesh->GeometryTransform();
     RegisterImageAlignmentBinding(
         context,
         spImgNode.as_ptr(),
         rstd::cppstd::as_str(wpimgobj.alignment).unwrap(),
-        SceneParseContext::ImageAlignmentSetter::make(
-            [image_effect_layer, alignment_base_transform, alignment_offset, geometry_size](
-                SceneNode* node, ref<str> alignment) {
-                const Vector3f delta =
-                    AlignmentOffset(alignment, { geometry_size[0], geometry_size[1] }) -
-                    alignment_offset;
-                Matrix4d transform = alignment_base_transform *
-                                     Affine3d(Translation3d(delta.cast<double>())).matrix();
-                if (image_effect_layer)
-                    image_effect_layer->FinalMesh().SetGeometryTransform(rstd::move(transform));
-                else if (node)
-                    node->SetGeometryTransform(rstd::move(transform));
-            }));
+        SceneParseContext::ImageAlignmentSetter::make([image_effect_layer,
+                                                       source_uses_framebuffer_space,
+                                                       source_mesh = spMesh,
+                                                       alignment_base_transform,
+                                                       source_alignment_base_transform,
+                                                       alignment_offset,
+                                                       geometry_size](
+                                                          SceneNode* node, ref<str> alignment) {
+            const Vector3f delta =
+                AlignmentOffset(alignment, { geometry_size[0], geometry_size[1] }) -
+                alignment_offset;
+            const Matrix4d alignment_delta = Affine3d(Translation3d(delta.cast<double>())).matrix();
+            Matrix4d       transform       = alignment_base_transform * alignment_delta;
+            if (image_effect_layer)
+                image_effect_layer->FinalMesh().SetGeometryTransform(rstd::move(transform));
+            else if (node)
+                node->SetGeometryTransform(rstd::move(transform));
+            if (source_uses_framebuffer_space) {
+                source_mesh->SetGeometryTransform(source_alignment_base_transform *
+                                                  alignment_delta);
+            }
+        }));
 
-    AssignNodeFieldAnimations(*spImgNode.as_ptr(), wpimgobj.field_bindings);
+    AssignNodeFieldAnimations(context, *spImgNode.as_ptr(), wpimgobj.field_bindings);
     WireFieldScripts(context, spImgNode, wpimgobj.field_bindings);
+    if (image_puppet_layer.is_some())
+        WirePuppetAnimationScripts(context,
+                                   spImgNode.as_ptr(),
+                                   (*image_puppet_layer).clone(),
+                                   wpimgobj.puppet_layers.as_slice());
     if (! wpimgobj.color_user_key.empty()) {
         context.scene->RegisterImageColorUserBinding(
             String::make(as_str(wpimgobj.color_user_key).unwrap()),
@@ -1146,6 +1193,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
 }
 
 void ParseShapeObj(SceneParseContext& context, wpscene::ShapeObject& shape_obj) {
+    PrepareAnimationBindings(context, shape_obj);
     if (shape_obj.shape != "quad") {
         rstd_error("unsupported shape '{}' for '{}'", shape_obj.shape, shape_obj.name);
         return;
@@ -1154,7 +1202,6 @@ void ParseShapeObj(SceneParseContext& context, wpscene::ShapeObject& shape_obj) 
     const wpscene::ImageEffect* first_effect { nullptr };
     const wpscene::ImageEffect* last_effect { nullptr };
     for (const auto& effect : shape_obj.effects) {
-        if (! effect.visible && effect.visible_user.empty()) continue;
         if (first_effect == nullptr) first_effect = &effect;
         last_effect = &effect;
     }
@@ -1191,23 +1238,22 @@ void ParseShapeObj(SceneParseContext& context, wpscene::ShapeObject& shape_obj) 
     image.visible  = shape_obj.visible;
     image.material = last_effect->materials.back().clone();
     image.material.MergePass(last_effect->passes.back());
-    image.material.blending     = "additive";
-    image.effects               = rstd::move(shape_obj.effects);
-    image.nopadding             = true;
-    image.locktransforms        = shape_obj.locktransforms;
-    image.muteineditor          = shape_obj.muteineditor;
-    image.nointerpolation       = shape_obj.nointerpolation;
-    image.reflected             = shape_obj.reflected;
-    image.castshadow            = shape_obj.castshadow;
-    image.disablepropagation    = shape_obj.disablepropagation;
-    image.parent                = shape_obj.parent;
-    image.attachment            = rstd::move(shape_obj.attachment);
-    image.dependencies          = rstd::move(shape_obj.dependencies);
-    image.field_bindings        = rstd::move(shape_obj.field_bindings);
-    image.visible_user          = rstd::move(shape_obj.visible_user);
-    image.visible_user_key      = rstd::move(shape_obj.visible_user_key);
-    image.parallaxDepth         = shape_obj.parallaxDepth;
-    image.parallaxDepthAuthored = shape_obj.parallaxDepthAuthored;
+    image.material.blending  = "additive";
+    image.effects            = rstd::move(shape_obj.effects);
+    image.nopadding          = true;
+    image.locktransforms     = shape_obj.locktransforms;
+    image.muteineditor       = shape_obj.muteineditor;
+    image.nointerpolation    = shape_obj.nointerpolation;
+    image.reflected          = shape_obj.reflected;
+    image.castshadow         = shape_obj.castshadow;
+    image.disablepropagation = shape_obj.disablepropagation;
+    image.parent             = shape_obj.parent;
+    image.attachment         = rstd::move(shape_obj.attachment);
+    image.dependencies       = rstd::move(shape_obj.dependencies);
+    image.field_bindings     = rstd::move(shape_obj.field_bindings);
+    image.visible_user       = rstd::move(shape_obj.visible_user);
+    image.visible_user_key   = rstd::move(shape_obj.visible_user_key);
+    image.parallax           = shape_obj.parallax;
     ParseImageObjImpl(context,
                       image,
                       ImageParseGeometry {
@@ -1217,6 +1263,7 @@ void ParseShapeObj(SceneParseContext& context, wpscene::ShapeObject& shape_obj) 
 }
 
 void ParseImageObj(SceneParseContext& context, wpscene::ImageObject& image) {
+    PrepareAnimationBindings(context, image);
     ParseImageObjImpl(context, image);
 }
 

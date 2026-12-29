@@ -128,6 +128,38 @@ struct PropDescriptor {
 
 class FieldScript;
 
+enum class ScriptPropertyObjectKind
+{
+    Layer,
+    Effect,
+    Material,
+    AnimationLayer,
+};
+
+struct ScriptBindingContext {
+    owe::SceneNode*                          layer { nullptr };
+    ScriptPropertyObjectKind                 object_kind { ScriptPropertyObjectKind::Layer };
+    String                                   property;
+    Option<Arc<owe::SceneAnimationPlayback>> animation;
+    Option<owe::SceneImageEffectRef>         effect;
+    owe::SceneMaterial*                      material { nullptr };
+
+    ScriptBindingContext() = default;
+    ScriptBindingContext(owe::SceneNode* value): layer(value) {}
+    ScriptBindingContext(mut_ptr<owe::SceneNode> value): layer(value.as_raw_ptr()) {}
+
+    static auto ForLayer(owe::SceneNode*, ref<str>,
+                         Option<Arc<owe::SceneAnimationPlayback>> = None()) -> ScriptBindingContext;
+    static auto ForAnimationLayer(owe::SceneNode*, ref<str>, Arc<owe::SceneAnimationPlayback>)
+        -> ScriptBindingContext;
+    static auto ForEffect(owe::SceneNode*, owe::SceneImageEffectRef, ref<str>,
+                          Option<Arc<owe::SceneAnimationPlayback>> = None())
+        -> ScriptBindingContext;
+    static auto ForMaterial(owe::SceneNode*, owe::SceneMaterial*, ref<str>,
+                            Option<Arc<owe::SceneAnimationPlayback>> = None())
+        -> ScriptBindingContext;
+};
+
 struct LayerAssetReference {
     ref<str>         path;
     Option<ref<str>> workshop_id;
@@ -148,7 +180,7 @@ public:
     // stub (the JS-side default created at bootstrap).
     FieldScript* MakeFieldScript(std::string_view source, std::string_view script_sha,
                                  FieldKind field_kind, const Json& properties_config,
-                                 const Json& initial_value, owe::SceneNode* node = nullptr);
+                                 const Json& initial_value, ScriptBindingContext context = {});
 
     // Pending scripts initialize in ascending owner order when SetSceneRoot
     // completes scene assembly. Equal orders retain creation order.
@@ -191,7 +223,7 @@ public:
     // Drive every alive FieldScript once. Invokes their cached `update`
     // export and stores the coerced return into FieldScript::last_value().
     // Exceptions are caught and logged once per script_sha.
-    void TickAll();
+    void TickAll(slice<owe::SceneAnimationEventDispatch> animation_events = {});
 
     // Walk every live FieldScript created by this runtime. Caller-provided
     // function gets a non-owning pointer; the renderer uses this to push
@@ -215,6 +247,10 @@ public:
     using NodeOriginSetter = Arc<dyn<FnMut<void(Vec3Value)>>>;
     void RegisterNodeOriginAccessors(owe::SceneNode* node, NodeOriginGetter getter,
                                      NodeOriginSetter setter);
+    using NodeParallaxDepthGetter = Arc<dyn<FnMut<Option<Vec2Value>(owe::SceneNode*)>>>;
+    using NodeParallaxDepthSetter = Arc<dyn<FnMut<void(owe::SceneNode*, Vec2Value)>>>;
+    void SetNodeParallaxDepthAccessors(NodeParallaxDepthGetter getter,
+                                       NodeParallaxDepthSetter setter);
     using ImageAlignmentSetter = Arc<dyn<FnMut<void(owe::SceneNode*, ref<str>)>>>;
     void RegisterImageAlignmentSetter(owe::SceneNode* node, ref<str> alignment,
                                       ImageAlignmentSetter setter);
@@ -301,7 +337,7 @@ public:
     // Push the host's per-frame state, drive every FieldScript, drain
     // results into actuators. Call once per frame, before the renderer
     // begins drawing.
-    void Tick(const FrameInputs& fi);
+    void Tick(const FrameInputs& fi, slice<owe::SceneAnimationEventDispatch> animation_events = {});
 
     struct Impl;
     std::unique_ptr<Impl> m_impl;

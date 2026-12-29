@@ -4,6 +4,7 @@ import rstd.cppstd;
 import rstd;
 import eigen;
 import wescene.json;
+import wescene.pkg.parse;
 import wescene.types;
 import wescene.scene;
 import wescene.script;
@@ -75,6 +76,7 @@ struct ParticleControlProbe {
     }
     void Pause() { state->playing = false; }
     bool IsPlaying() const { return state->playing; }
+    void Emit(u32) const {}
 };
 
 struct SoundControlState {
@@ -617,6 +619,78 @@ TEST(ScriptNodeSoftMutation, ImageAlignmentDispatchesRegisteredSetter) {
     EXPECT_EQ(LastScalar(fs), 1.0);
 }
 
+TEST(ScriptNodeSoftMutation, ParallaxDepthDispatchesRegisteredAccessors) {
+    owe::SceneNode  node;
+    JsRuntime       rt;
+    Vec2Value       depth { .x = 1.0, .y = 1.0 };
+    owe::SceneNode* target { nullptr };
+    rt.SetNodeParallaxDepthAccessors(
+        JsRuntime::NodeParallaxDepthGetter::make([&depth](owe::SceneNode*) -> Option<Vec2Value> {
+            return Some(depth);
+        }),
+        JsRuntime::NodeParallaxDepthSetter::make(
+            [&depth, &target](owe::SceneNode* node, Vec2Value value) {
+                target = node;
+                depth  = value;
+            }));
+
+    auto* fs = rt.MakeFieldScript(
+        R"JS(
+            thisLayer.parallaxDepth = new Vec2(0.25, 0.75);
+            export function update() {
+                return thisLayer.parallaxDepth.x + thisLayer.parallaxDepth.y;
+            }
+        )JS",
+        "test/parallax_depth_write",
+        FieldKind::Scalar,
+        owe::MakeObject(),
+        owe::IntoJson(0),
+        &node);
+    ASSERT_NE(fs, nullptr);
+
+    EXPECT_EQ(target, &node);
+    EXPECT_DOUBLE_EQ(depth.x, 0.25);
+    EXPECT_DOUBLE_EQ(depth.y, 0.75);
+    rt.TickAll();
+    EXPECT_EQ(LastScalar(fs), 1.0);
+}
+
+TEST(ScriptNodeSoftMutation, RuntimeLayersKeepIndependentPendingParallaxDepth) {
+    auto state  = Arc<owe::UniformSceneState>::make(Arc<owe::AudioResponseDemand>::make());
+    auto first  = Arc<owe::SceneNode>::make();
+    auto writer = Arc<owe::SceneNode>::make();
+    auto second = Arc<owe::SceneNode>::make();
+    state->RegisterNodeParallaxContract(
+        *first, i32(-1), owe::wpscene::ParallaxDepthBinding { { 1.0f, 1.0f }, true });
+    state->RegisterNodeParallaxContract(
+        *writer, i32(-1), owe::wpscene::ParallaxDepthBinding { { 1.0f, 1.0f }, true });
+    state->RegisterNodeParallaxContract(
+        *second, i32(-2), owe::wpscene::ParallaxDepthBinding { { 1.0f, 1.0f }, true });
+    EXPECT_TRUE(state->SetNodeParallaxDepth(*first, { 0.0f, 0.0f }));
+
+    auto first_depth  = state->NodeParallaxDepth(*first);
+    auto writer_depth = state->NodeParallaxDepth(*writer);
+    auto second_depth = state->NodeParallaxDepth(*second);
+    ASSERT_TRUE(first_depth.is_some());
+    ASSERT_TRUE(writer_depth.is_some());
+    ASSERT_TRUE(second_depth.is_some());
+    EXPECT_FLOAT_EQ((*first_depth)[usize()], 0.0f);
+    EXPECT_FLOAT_EQ((*first_depth)[usize(1)], 0.0f);
+    EXPECT_FLOAT_EQ((*writer_depth)[usize()], 0.0f);
+    EXPECT_FLOAT_EQ((*writer_depth)[usize(1)], 0.0f);
+    EXPECT_FLOAT_EQ((*second_depth)[usize()], 1.0f);
+    EXPECT_FLOAT_EQ((*second_depth)[usize(1)], 1.0f);
+
+    auto camera =
+        Arc<owe::SceneCamera>::make(owe::SceneCamera::MakeOrthographic(1920, 1080, -1.0, 1.0));
+    auto cameras           = Arc<owe::UniformCameraResolver>::make(rstd::move(camera));
+    auto first_state       = Arc<owe::UniformNodeState>::make(first.clone(), cameras.clone());
+    first_state->object_id = i32(-1);
+    state->SetNodeState({ .index = u32(1), .generation = u32(1) }, first_state.clone());
+    EXPECT_FLOAT_EQ(first_state->parallax.depth[0], 0.0f);
+    EXPECT_FLOAT_EQ(first_state->parallax.depth[1], 0.0f);
+}
+
 TEST(ScriptNodeSoftMutation, ImageAlignmentBindingClonesForDynamicLayer) {
     owe::SceneNode  source;
     owe::SceneNode  clone;
@@ -914,6 +988,61 @@ TEST(ScriptCursor, ClickAndDownUpInside) {
     rt.SetFrameInputs(fi);
     rt.TickAll();
     EXPECT_EQ(std::get<ScalarValue>(fs->last_value()).v, 1'010'101);
+}
+
+TEST(ScriptCursor, ClickRestartsNamedAnimationLayer) {
+    owe::SceneNode node;
+    node.SetTranslate({ 500.0f, 500.0f, 0.0f });
+    node.SetSize({ 200.0f, 200.0f });
+
+    auto clip     = Arc<owe::SceneAnimationClip>::make(owe::SceneAnimationClipSpec {
+        .name = String::make("Arona Drool"_str),
+        .mode = String::make("single"_str),
+        .fps  = 30.0f,
+        .end  = i32(60),
+    });
+    auto playback = Arc<owe::SceneAnimationPlayback>::make(rstd::move(clip));
+    node.RegisterAnimation(playback.clone());
+
+    JsRuntime rt;
+    rt.SetFrameInputs(MakeFi());
+    auto* fs = rt.MakeFieldScript(
+        R"JS(
+            let animation;
+            export function init(value) {
+                animation = thisLayer.getAnimationLayer("Arona Drool");
+                animation.pause();
+                return value;
+            }
+            export function cursorClick() {
+                animation.stop();
+                animation.play();
+            }
+            export function update() {
+                return animation.getFrame() + (animation.isPlaying() ? 1000 : 0);
+            }
+        )JS",
+        "test/cursor_animation_layer",
+        FieldKind::Scalar,
+        owe::MakeObject(),
+        owe::IntoJson(0),
+        &node);
+    ASSERT_NE(fs, nullptr);
+    rt.SetSceneRoot(&node);
+    EXPECT_FALSE(playback->IsPlaying());
+    playback->SetFrame(i32(17));
+
+    auto fi                  = MakeFi();
+    fi.cursor_in_window      = true;
+    fi.cursor_x              = 500.0f / 1920.0f;
+    fi.cursor_y              = 500.0f / 1080.0f;
+    fi.mouse_buttons_pressed = 1u << 0;
+    rt.SetFrameInputs(fi);
+    rt.TickAll();
+
+    EXPECT_TRUE(playback->IsPlaying());
+    EXPECT_EQ(playback->Frame(), i32());
+    EXPECT_EQ(LastScalar(fs), 1000.0);
 }
 
 TEST(ScriptCursor, ClickOutsideIsIgnored) {
@@ -1988,6 +2117,57 @@ TEST(ScriptScene, CreateLayerRoutesConfigurationAndLayerCloneToFactory) {
     EXPECT_DOUBLE_EQ(LastScalar(fs), 2.0);
 }
 
+TEST(ScriptScene, CreateLayerRestoresTheCallingFieldScriptBinding) {
+    auto root  = Arc<owe::SceneNode>::make();
+    auto owner = Arc<owe::SceneNode>::make(Eigen::Vector3f { 344.0f, 328.0f, 0.0f },
+                                           Eigen::Vector3f::Ones(),
+                                           Eigen::Vector3f::Zero(),
+                                           "owner");
+    root->AppendChild(owner.clone());
+
+    Vec<Arc<owe::SceneNode>> created;
+    JsRuntime                rt;
+    rt.SetLayerFactory(JsRuntime::LayerFactory::make(
+        [&root, &created, &rt](owe::SceneNode*,
+                               LayerAssetReference) -> Option<Arc<owe::SceneNode>> {
+            auto node = Arc<owe::SceneNode>::make();
+            root->AppendChild(node.clone());
+            created.push(node.clone());
+            auto* nested = rt.MakeFieldScript(R"JS(export function init() {})JS",
+                                              "test/create_layer_nested_binding",
+                                              FieldKind::Scalar,
+                                              owe::MakeObject(),
+                                              owe::IntoJson(0),
+                                              node.as_ptr());
+            EXPECT_NE(nested, nullptr);
+            return Some(rstd::move(node));
+        }));
+    auto* script = rt.MakeFieldScript(
+        R"JS(
+            let created = false;
+            export function update() {
+                if (!created) {
+                    thisScene.createLayer('models/bar.json');
+                    created = true;
+                }
+                return thisLayer.origin.x;
+            }
+        )JS",
+        "test/create_layer_restores_binding",
+        FieldKind::Scalar,
+        owe::MakeObject(),
+        owe::IntoJson(0),
+        owner.as_ptr());
+    ASSERT_NE(script, nullptr);
+
+    rt.SetSceneRoot(root.as_ptr());
+    rt.TickAll();
+    rt.ClearLayerFactory();
+
+    ASSERT_EQ(created.len(), usize(1));
+    EXPECT_DOUBLE_EQ(LastScalar(script), 344.0);
+}
+
 TEST(ScriptScene, CreatedLayersCanBeSortedBeforeAnExistingLayer) {
     owe::Scene scene;
     auto       ring = Arc<owe::SceneNode>::make(
@@ -2444,6 +2624,340 @@ TEST(ScriptUserProperty, ScriptedOriginLandsAtCenter) {
     const auto& v = std::get<Vec3Value>(fs->last_value());
     EXPECT_NEAR(v.x, 1920.0, 0.5);
     EXPECT_NEAR(v.y, 1080.0, 0.5);
+}
+
+TEST(ScriptAnimation, AnimatedRotationPassThroughStaysSynchronized) {
+    owe::Scene scene;
+    auto       node  = Arc<owe::SceneNode>::make();
+    auto       peer  = Arc<owe::SceneNode>::make();
+    auto       curve = Arc<owe::SceneAnimationCurve>::make();
+    curve->c1.push({ .frame = i32(), .value = 0.0f });
+    curve->c1.push({ .frame = i32(1), .value = 2.0f * rstd::f32::consts::PI.to_primitive() });
+    auto clip          = Arc<owe::SceneAnimationClip>::make(owe::SceneAnimationClipSpec {
+        .name = String::make("spin"_str),
+        .mode = String::make("loop"_str),
+        .fps  = 0.1f,
+        .end  = i32(1),
+    });
+    auto playback      = Arc<owe::SceneAnimationPlayback>::make(clip.clone());
+    auto peer_playback = Arc<owe::SceneAnimationPlayback>::make(clip.clone());
+    node->SetRotationAnimation({ .curve = curve.clone(), .playback = playback.clone() });
+    peer->SetRotationAnimation({ .curve = curve.clone(), .playback = peer_playback.clone() });
+    scene.RootMut()->AppendChild(node.clone());
+    scene.RootMut()->AppendChild(peer.clone());
+    JsRuntime rt;
+    auto*     fs = rt.MakeFieldScript(
+        "export function update(value) { return value; }",
+        "test/animated_rotation_passthrough",
+        FieldKind::Vec3,
+        owe::MakeObject(),
+        owe::IntoJson("0 0 0"),
+        ScriptBindingContext::ForLayer(node.as_ptr(), "angles"_str, Some(playback.clone())));
+    ASSERT_NE(fs, nullptr);
+    auto apply = MakeNodeTransformApply(node.clone(), NodeTransformTarget::Rotation);
+    for (double delta : { 0.0, 2.5, 2.5, 2.5 }) {
+        scene.Runtime().Advance(rstd::f64(delta));
+        scene.TickNodeFieldAnimations();
+        rt.TickAll();
+        apply(fs->last_value());
+        EXPECT_TRUE(node->Rotation().isApprox(peer->Rotation(), 0.00001f));
+    }
+    playback->Pause();
+    peer_playback->Pause();
+    scene.Runtime().Advance(rstd::f64(1.0));
+    scene.TickNodeFieldAnimations();
+    rt.TickAll();
+    apply(fs->last_value());
+    EXPECT_TRUE(node->Rotation().isApprox(peer->Rotation(), 0.00001f));
+    playback->Stop();
+    peer_playback->Stop();
+    scene.TickNodeFieldAnimations();
+    rt.TickAll();
+    apply(fs->last_value());
+    EXPECT_TRUE(node->Rotation().isZero(0.00001f));
+    playback->Play();
+    peer_playback->Play();
+    scene.Runtime().Advance(rstd::f64(1.0));
+    scene.TickNodeFieldAnimations();
+    rt.TickAll();
+    apply(fs->last_value());
+    EXPECT_TRUE(node->Rotation().isApprox(peer->Rotation(), 0.00001f));
+    EXPECT_GT(node->Rotation().y(), 0.0f);
+}
+
+TEST(ScriptAnimation, AnimatedValueRefreshPrecedesEventOverrides) {
+    auto node  = Arc<owe::SceneNode>::make();
+    auto curve = Arc<owe::SceneAnimationCurve>::make();
+    curve->c0.push({ .frame = i32(), .value = 0.25f });
+    auto clip     = Arc<owe::SceneAnimationClip>::make(owe::SceneAnimationClipSpec {
+        .fps = 1.0f,
+        .end = i32(1),
+    });
+    auto playback = Arc<owe::SceneAnimationPlayback>::make(rstd::move(clip));
+    node->SetAlphaAnimation({ .curve = rstd::move(curve), .playback = playback.clone() });
+    JsRuntime rt;
+    auto*     fs = rt.MakeFieldScript(
+        "export function animationEvent(event, value) { return value + 0.5; } "
+        "export function update(value) { return value; }",
+        "test/animated_value_event",
+        FieldKind::Scalar,
+        owe::MakeObject(),
+        owe::IntoJson(0),
+        ScriptBindingContext::ForLayer(node.as_ptr(), "alpha"_str, Some(playback.clone())));
+    ASSERT_NE(fs, nullptr);
+    Vec<owe::SceneAnimationEventDispatch> events;
+    node->TickFieldAnimations(0.0, events);
+    events.push({ .node = node.as_ptr(), .event = { .name = String::make("beat"_str) } });
+    rt.TickAll(events.as_slice());
+    EXPECT_DOUBLE_EQ(LastScalar(fs), 0.75);
+    MakeNodeAlphaApply(node.clone())(fs->last_value());
+    events.clear();
+    node->TickFieldAnimations(0.5, events);
+    rt.TickAll();
+    EXPECT_DOUBLE_EQ(LastScalar(fs), 0.25);
+}
+
+TEST(SceneAnimationPlayback, SharedFieldBindingsAdvanceOnceAndPreserveEventOrder) {
+    owe::Scene scene;
+    auto       node = Arc<owe::SceneNode>::make();
+
+    Vec<owe::SceneAnimationEvent> authored_events;
+    authored_events.push(
+        { .frame = i32(2), .order = usize(1), .name = String::make("second"_str) });
+    authored_events.push({ .frame = i32(2), .order = usize(), .name = String::make("first"_str) });
+    auto clip = Arc<owe::SceneAnimationClip>::make(owe::SceneAnimationClipSpec {
+        .events = rstd::move(authored_events),
+        .mode   = String::make("loop"_str),
+        .fps    = 10.0f,
+        .end    = i32(10),
+    });
+
+    auto playback = Arc<owe::SceneAnimationPlayback>::make(rstd::move(clip), true);
+    node->BindFieldAnimation(String::make("origin"_str), playback.clone());
+    node->BindFieldAnimation(String::make("alpha"_str), playback.clone());
+    auto peer = Arc<owe::SceneNode>::make();
+    peer->BindFieldAnimation(String::make("amount"_str), playback.clone());
+    scene.RootMut()->AppendChild(node.clone());
+    scene.RootMut()->AppendChild(peer.clone());
+
+    scene.Runtime().Advance(rstd::f64(0.2));
+    scene.TickNodeFieldAnimations();
+    EXPECT_TRUE(scene.ConsumeAnimationEvents().is_empty());
+    EXPECT_EQ(playback->Frame(), i32());
+
+    playback->Play();
+    scene.Runtime().Advance(rstd::f64(0.2));
+    scene.TickNodeFieldAnimations();
+    auto events = scene.ConsumeAnimationEvents();
+    ASSERT_EQ(events.len(), usize(2));
+    EXPECT_EQ(events[usize()].event.name, "first"_str);
+    EXPECT_EQ(events[usize()].event.frame, i32(2));
+    EXPECT_EQ(events[usize(1)].event.name, "second"_str);
+    EXPECT_EQ(events[usize(1)].event.frame, i32(2));
+    EXPECT_EQ(playback->Frame(), i32(2));
+
+    playback->Pause();
+    scene.Runtime().Advance(rstd::f64(0.3));
+    scene.TickNodeFieldAnimations();
+    EXPECT_EQ(playback->Frame(), i32(2));
+
+    playback->SetFrame(i32(4));
+    playback->SetRate(2.0f);
+    playback->Play();
+    scene.Runtime().Advance(rstd::f64(0.1));
+    scene.TickNodeFieldAnimations();
+    EXPECT_EQ(playback->Frame(), i32(6));
+
+    playback->SetFrame(i32(10));
+    scene.Runtime().Advance(rstd::f64(0.1));
+    scene.TickNodeFieldAnimations();
+    EXPECT_EQ(playback->Frame(), i32(2));
+}
+
+TEST(ScriptAnimation, BroadcastsMarkersAndControlsSharedPlayback) {
+    owe::SceneNode layer;
+    owe::SceneNode other_layer;
+
+    auto clip     = Arc<owe::SceneAnimationClip>::make(owe::SceneAnimationClipSpec {
+        .name = String::make("main"_str),
+        .mode = String::make("loop"_str),
+        .fps  = 6.0f,
+        .end  = i32(12),
+    });
+    auto playback = Arc<owe::SceneAnimationPlayback>::make(rstd::move(clip));
+
+    auto secondary_clip = Arc<owe::SceneAnimationClip>::make(owe::SceneAnimationClipSpec {
+        .name = String::make("secondary"_str),
+        .mode = String::make("loop"_str),
+        .fps  = 8.0f,
+        .end  = i32(16),
+    });
+    auto secondary      = Arc<owe::SceneAnimationPlayback>::make(rstd::move(secondary_clip));
+    layer.BindFieldAnimation(String::make("scale"_str), secondary.clone());
+    layer.BindFieldAnimation(String::make("origin"_str), playback.clone());
+
+    JsRuntime rt;
+    auto*     controller = rt.MakeFieldScript(
+        R"JS(
+            const animation = thisObject.getAnimation();
+            const secondary = thisLayer.getAnimation("secondary");
+            export function animationEvent(event, value) {
+                return event.name === "beat" ? value + event.frame : -1000;
+            }
+            export function update(value) {
+                animation.setFrame(4);
+                animation.rate = 2;
+                animation.pause();
+                secondary.setFrame(3);
+                secondary.pause();
+                const metadata = animation.name === "main" && animation.fps === 6 &&
+                    animation.frameCount === 12 && animation.duration === 2 &&
+                    secondary.name === "secondary" ? 100 : 0;
+                return value + animation.getFrame() + animation.rate + secondary.getFrame() + metadata;
+            }
+        )JS",
+        "test/animation_controller",
+        FieldKind::Scalar,
+        owe::MakeObject(),
+        owe::IntoJson(0),
+        ScriptBindingContext::ForLayer(&layer, "origin"_str, Some(playback.clone())));
+    auto* peer = rt.MakeFieldScript(
+        R"JS(
+            export function animationEvent(event) { return event.frame + 1; }
+            export function update(value) { return value; }
+        )JS",
+        "test/animation_peer",
+        FieldKind::Scalar,
+        owe::MakeObject(),
+        owe::IntoJson(0),
+        &layer);
+    auto* unrelated = rt.MakeFieldScript(
+        R"JS(
+            export function animationEvent() { return 99; }
+            export function update(value) { return value; }
+        )JS",
+        "test/animation_unrelated",
+        FieldKind::Scalar,
+        owe::MakeObject(),
+        owe::IntoJson(0),
+        &other_layer);
+    ASSERT_NE(controller, nullptr);
+    ASSERT_NE(peer, nullptr);
+    ASSERT_NE(unrelated, nullptr);
+
+    Vec<owe::SceneAnimationEventDispatch> events;
+    events.push(
+        { .node  = &layer,
+          .event = { .frame = i32(3), .order = usize(), .name = String::make("beat"_str) } });
+    rt.TickAll(events.as_slice());
+
+    EXPECT_EQ(LastScalar(controller), 112.0);
+    EXPECT_EQ(LastScalar(peer), 4.0);
+    EXPECT_EQ(LastScalar(unrelated), 0.0);
+    EXPECT_EQ(playback->Frame(), i32(4));
+    EXPECT_FLOAT_EQ(playback->Rate(), 2.0f);
+    EXPECT_FALSE(playback->IsPlaying());
+    EXPECT_EQ(secondary->Frame(), i32(3));
+    EXPECT_FALSE(secondary->IsPlaying());
+}
+
+TEST(ScriptAnimation, SeparatesLayerAndCurrentPropertyLookup) {
+    owe::SceneNode layer;
+    auto           clip     = Arc<owe::SceneAnimationClip>::make(owe::SceneAnimationClipSpec {
+        .name = String::make("layer-track"_str),
+        .fps  = 12.0f,
+        .end  = i32(24),
+    });
+    auto           playback = Arc<owe::SceneAnimationPlayback>::make(rstd::move(clip));
+    layer.BindFieldAnimation(String::make("origin"_str), playback.clone());
+
+    JsRuntime rt;
+    auto*     unanimated = rt.MakeFieldScript(
+        R"JS(
+            const propertyAnimation = thisObject.getAnimation();
+            const layerAnimation = thisLayer.getAnimation("layer-track");
+            export function update() {
+                return thisObject !== thisLayer && propertyAnimation.frameCount === 1 &&
+                    layerAnimation.frameCount === 24 ? 1 : 0;
+            }
+        )JS",
+        "test/animation_property_scope",
+        FieldKind::Scalar,
+        owe::MakeObject(),
+        owe::IntoJson(0),
+        ScriptBindingContext::ForLayer(&layer, "alpha"_str));
+    ASSERT_NE(unanimated, nullptr);
+
+    owe::SceneMaterial material;
+    auto*              material_property = rt.MakeFieldScript(
+        R"JS(
+            const animation = thisObject.getAnimation();
+            export function update() {
+                return thisObject !== thisLayer && animation.name === "layer-track" ? 1 : 0;
+            }
+        )JS",
+        "test/animation_material_property_scope",
+        FieldKind::Scalar,
+        owe::MakeObject(),
+        owe::IntoJson(0),
+        ScriptBindingContext::ForMaterial(&layer, &material, "amount"_str, Some(playback.clone())));
+    ASSERT_NE(material_property, nullptr);
+
+    auto* scene_property = rt.MakeFieldScript(
+        R"JS(
+            const animation = thisObject.getAnimation();
+            export function update() {
+                return thisObject !== thisLayer && animation.name === "layer-track" ? 1 : 0;
+            }
+        )JS",
+        "test/animation_scene_property_scope",
+        FieldKind::Scalar,
+        owe::MakeObject(),
+        owe::IntoJson(0),
+        ScriptBindingContext::ForLayer(nullptr, "camerashake"_str, Some(playback.clone())));
+    ASSERT_NE(scene_property, nullptr);
+
+    rt.TickAll();
+    EXPECT_EQ(LastScalar(unanimated), 1.0);
+    EXPECT_EQ(LastScalar(material_property), 1.0);
+    EXPECT_EQ(LastScalar(scene_property), 1.0);
+}
+
+TEST(ScriptAnimation, TimerKeepsCurrentPropertyAnimation) {
+    owe::SceneNode layer;
+    auto           clip     = Arc<owe::SceneAnimationClip>::make(owe::SceneAnimationClipSpec {
+        .name = String::make("timer-track"_str),
+        .fps  = 10.0f,
+        .end  = i32(20),
+    });
+    auto           playback = Arc<owe::SceneAnimationPlayback>::make(rstd::move(clip));
+
+    JsRuntime rt;
+    auto*     script = rt.MakeFieldScript(
+        R"JS(
+            let observed = 0;
+            export function init(value) {
+                setTimeout(() => {
+                    const animation = thisObject.getAnimation();
+                    observed = animation.name === "timer-track" ? animation.frameCount : -1;
+                }, 10);
+                return value;
+            }
+            export function update() { return observed; }
+        )JS",
+        "test/animation_timer_property_scope",
+        FieldKind::Scalar,
+        owe::MakeObject(),
+        owe::IntoJson(0),
+        ScriptBindingContext::ForLayer(&layer, "origin"_str, Some(rstd::move(playback))));
+    ASSERT_NE(script, nullptr);
+    rt.SetSceneRoot(&layer);
+
+    FrameInputs inputs {};
+    inputs.runtime = 0.02f;
+    rt.SetFrameInputs(inputs);
+    rt.TickAll();
+    EXPECT_EQ(LastScalar(script), 20.0);
 }
 
 TEST(SceneNodeTrans, SetTranslateRecomputesModelTrans) {

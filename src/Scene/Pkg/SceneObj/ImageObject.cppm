@@ -10,6 +10,8 @@ import :visibility_binding;
 export import :material;
 import :scene_document;
 
+using namespace rstd::literals;
+
 export namespace owe
 
 {
@@ -71,6 +73,15 @@ public:
     std::vector<MaterialPass>  passes;
     std::vector<EffectCommand> commands;
     std::vector<EffectFbo>     fbos;
+    // `visible` can also be `{"value": false, "script": "..."}`. The script
+    // decides every frame whether the effect draws, so the authored value
+    // says nothing about whether the effect is ever needed.
+    FieldBindings field_bindings;
+
+    const FieldBindingSpec* visible_binding() const {
+        auto binding = field_bindings.Get("visible"_str);
+        return binding.is_some() ? rstd::addressof(**binding) : nullptr;
+    }
 };
 
 class ImageObject {
@@ -87,8 +98,7 @@ public:
     std::array<float, 3>     scale { 1.0f, 1.0f, 1.0f };
     std::array<float, 3>     angles { 0.0f, 0.0f, 0.0f };
     std::array<float, 2>     size { 2.0f, 2.0f };
-    std::array<float, 2>     parallaxDepth { kDefaultParallaxDepth };
-    bool                     parallaxDepthAuthored { false };
+    ParallaxDepthBinding     parallax;
     std::array<float, 3>     color { 1.0f, 1.0f, 1.0f };
     i32                      colorBlendMode { 0 };
     float                    alpha { 1.0f };
@@ -126,8 +136,8 @@ public:
     std::array<float, 3> backgroundcolor { 0.0f, 0.0f, 0.0f }; // PKGV0005+
     float                backgroundbrightness { 1.0f };        // PKGV0010+
 
-    std::string                              puppet;
-    std::vector<PuppetLayer::AnimationLayer> puppet_layers;
+    std::string               puppet;
+    Vec<PuppetAnimationLayer> puppet_layers;
 
     // PKGV0019+ named anchor on the parent's puppet (MDAT attachment). The
     // owning image renders at the parent puppet's bone[attachment.bone_index]
@@ -159,8 +169,7 @@ public:
     std::array<float, 3>     origin { 0.0f, 0.0f, 0.0f };
     std::array<float, 3>     scale { 1.0f, 1.0f, 1.0f };
     std::array<float, 3>     angles { 0.0f, 0.0f, 0.0f };
-    std::array<float, 2>     parallaxDepth { kDefaultParallaxDepth };
-    bool                     parallaxDepthAuthored { false };
+    ParallaxDepthBinding     parallax;
     bool                     visible { true };
     std::vector<ImageEffect> effects;
 

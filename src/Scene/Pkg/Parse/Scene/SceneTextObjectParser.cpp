@@ -183,20 +183,23 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
     MarkHiddenLinkSource(context, obj.id);
 
     // --- determine initial text + whether a runtime binding will rewrite it
-    auto text_binding_it      = obj.field_bindings.scripts.find("text");
-    bool has_text_script      = (text_binding_it != obj.field_bindings.scripts.end());
-    auto pointsize_binding_it = obj.field_bindings.scripts.find("pointsize");
-    bool has_pointsize_script = (pointsize_binding_it != obj.field_bindings.scripts.end());
+    auto text_binding      = obj.field_bindings.Get("text"_str);
+    bool has_text_script   = text_binding.is_some() && (**text_binding).script.is_some();
+    auto pointsize_binding = obj.field_bindings.Get("pointsize"_str);
+    bool has_pointsize_script =
+        pointsize_binding.is_some() && (**pointsize_binding).script.is_some();
     // Scripts can also drive `text` indirectly: a script attached to any
     // other field (commonly `visible`) writes `thisLayer.text = "..."` from
     // its update() side-effect (e.g. workshop 2283810443's clock). Transform
     // scripts alone should not force large dynamic text RTs.
     bool has_indirect_text_script = false;
     if (! has_text_script) {
-        for (const auto& [_, sb] : obj.field_bindings.scripts) {
-            if (sb.source.find(".text") != std::string::npos ||
-                sb.source.find("[\"text\"]") != std::string::npos ||
-                sb.source.find("['text']") != std::string::npos) {
+        for (const auto& binding : obj.field_bindings.Entries()) {
+            if (binding.script.is_none()) continue;
+            const auto& source = binding.script->source;
+            if (source.find(".text") != std::string::npos ||
+                source.find("[\"text\"]") != std::string::npos ||
+                source.find("['text']") != std::string::npos) {
                 has_indirect_text_script = true;
                 break;
             }
@@ -205,22 +208,17 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
     const bool has_text_user = ! obj.text_user.empty();
     bool wants_dynamic_text = has_text_script || has_indirect_text_script || has_pointsize_script ||
                               has_text_user || context.scene_layer_text_writes;
-    bool has_text_effect    = false;
-    for (const auto& effect : obj.effects) {
-        if (effect.visible || ! effect.visible_user.empty()) {
-            has_text_effect = true;
-            break;
-        }
-    }
+    bool has_text_effect    = ! obj.effects.empty();
     const bool linked_source        = context.IsLinkedSource(obj.id);
     const auto text_render_mode     = ResolveTextRenderMode(TextSurfaceRequirements {
+        .color_blend       = obj.colorBlendMode != i32(),
         .has_effect        = has_text_effect,
         .copy_background   = obj.copybackground,
         .opaque_background = obj.opaquebackground,
         .linked_source     = linked_source,
     });
     const bool direct_text          = text_render_mode == TextRenderMode::Direct;
-    const bool copy_background_seed = has_text_effect || obj.copybackground || linked_source;
+    const bool copy_background_seed = has_text_effect || obj.copybackground;
 
     std::string s_text;
     if (obj.text.is_string()) {
@@ -249,15 +247,13 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
         node->ID() = obj.id;
         node->SetSize({ obj.size[0], obj.size[1] });
         node->SetReflected(obj.reflected);
-        AssignNodeFieldAnimations(*node.as_ptr(), obj.field_bindings);
+        AssignNodeFieldAnimations(context, *node.as_ptr(), obj.field_bindings);
         WireFieldScripts(context, node, obj.field_bindings);
         if (! obj.visible) node->SetVisible(false);
         if (! obj.visible_user.empty())
             node->SetVisibleUserBinding(ToSceneUserVisibilityBinding(obj.visible_user));
 
-        UniformNodeConfigDraft uniform_config;
-        uniform_config.SetParallaxContract({ obj.parallaxDepth[0], obj.parallaxDepth[1] }, obj.id);
-        SetUniformConfig(context, node, rstd::move(uniform_config));
+        ApplyParallaxUniformConfig(context, node, obj.parallax, obj.id);
         RegisterNodeRef(context,
                         obj.id,
                         SceneParseContext::NodeRef {
@@ -422,6 +418,8 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
 
     // --- layouter owns the cache (FontFace lifetime) + mesh ref + style.
     text::TextLayoutStyle style;
+    style.mesh_origin =
+        direct_text ? text::TextMeshOrigin::Layout : text::TextMeshOrigin::InkBounds;
     style.color                 = { obj.color[0], obj.color[1], obj.color[2] };
     style.alpha                 = obj.alpha;
     style.brightness            = obj.brightness;
@@ -432,6 +430,9 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
     style.background_brightness = obj.backgroundbrightness;
     style.halign                = obj.horizontalalign.empty() ? obj.alignment : obj.horizontalalign;
     style.padding               = rstd::as_cast<float>(obj.padding);
+    if (obj.limitwidth && obj.maxwidth > 0.0f) style.wrap_width = obj.maxwidth;
+    if (obj.limitrows && obj.maxrows > u32()) style.max_rows = obj.maxrows.to_primitive();
+    style.row_limit_ellipsis = obj.limituseellipsis;
 
     auto align_or_default = [](std::string      value,
                                std::string_view fallback,
@@ -503,8 +504,13 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
     layer_node->SetReflected(obj.reflected);
     layer_node->ID() = obj.id;
 
-    const float                    object_w = obj.size[0] > 0.0f ? obj.size[0] : text_bbox_w;
-    const float                    object_h = obj.size[1] > 0.0f ? obj.size[1] : text_bbox_h;
+    // A layer that limits its width lays its text out inside a maxwidth box.
+    // The authored `size` only measures the text the layer shipped with, which
+    // on a scripted layer is a placeholder ("..." in workshop 3425253832), so
+    // on its own it clips every longer message the script writes.
+    const float limit_w  = style.wrap_width > 0.0f ? style.wrap_width + 2.0f * style.padding : 0.0f;
+    const float object_w = std::max(obj.size[0] > 0.0f ? obj.size[0] : text_bbox_w, limit_w);
+    const float object_h = obj.size[1] > 0.0f ? obj.size[1] : text_bbox_h;
     const text::TextGeometryPolicy geometry_policy {
         .frame_width        = object_w,
         .frame_height       = object_h,
@@ -524,7 +530,7 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
     std::string                         link_output;
     if (direct_text) {
         UniformNodeConfigDraft text_sv;
-        text_sv.SetParallaxContract({ obj.parallaxDepth[0], obj.parallaxDepth[1] }, obj.id);
+        text_sv.SetParallaxContract(obj.parallax, obj.id);
         SetUniformConfig(context, sp_node, rstd::move(text_sv));
     } else {
         context.text_uniform_configs.push(SceneParseContext::TextUniformConfigDraft {
@@ -626,7 +632,7 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
         }
 
         UniformNodeConfigDraft compose_sv;
-        compose_sv.SetParallaxContract({ obj.parallaxDepth[0], obj.parallaxDepth[1] }, obj.id);
+        compose_sv.SetParallaxContract(obj.parallax, obj.id);
 
         ShaderValueMap effect_base = NeutralColorUniforms(context.global_base_uniforms);
 
@@ -636,7 +642,9 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
             UniformNodeConfigDraft sv;
             ShaderInfo             shader_info;
         };
-        auto load_passthrough_material = [&](std::string_view input) -> Option<LoadedTextMaterial> {
+        auto load_passthrough_material = [&](std::string_view input,
+                                             bool             final_composite =
+                                                 false) -> Option<LoadedTextMaterial> {
             auto pt_json =
                 LoadJsonFile(*context.vfs, "/assets/materials/util/effectpassthrough.json");
             if (! pt_json) {
@@ -653,6 +661,8 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
             else
                 pt_mat.textures[0] = std::string(input);
 
+            auto attachment_override =
+                ApplyLayerColorBlend(pt_mat, final_composite ? obj.colorBlendMode : i32());
             SceneMaterial          mat;
             UniformNodeConfigDraft sv;
             ShaderInfo             si;
@@ -670,8 +680,8 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
             auto material_build = rstd::move(material_result).unwrap_unchecked();
             mat                 = rstd::move(material_build.material);
             si                  = rstd::move(material_build.shader_info);
-            LoadConstvalue(mat, pt_mat, si);
-            mat.blenmode = BlendMode::Translucent;
+            LoadConstvalue(context, mat, pt_mat, si);
+            mat.blenmode = attachment_override.unwrap_or(BlendMode::Translucent);
             return Some(LoadedTextMaterial {
                 .source      = std::move(pt_mat),
                 .material    = std::move(mat),
@@ -690,8 +700,6 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
             layer->SetFinalMaterialState(final_state);
 
             for (const auto& wpeffobj : obj.effects) {
-                if (! wpeffobj.visible && wpeffobj.visible_user.empty()) continue;
-
                 auto effect             = std::make_shared<SceneImageEffect>();
                 effect->name            = wpeffobj.name;
                 effect->runtime_visible = wpeffobj.visible;
@@ -700,6 +708,7 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
                     effect->visible_user_binding =
                         ToSceneUserVisibilityBinding(wpeffobj.visible_user);
                 }
+                WireImageEffectVisibilityScript(context, layer_node.as_ptr(), wpeffobj, effect_id);
 
                 const std::string   inRT { composite };
                 EffectRenderTargets render_targets;
@@ -790,7 +799,7 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
 
                     SceneMaterial          mat;
                     UniformNodeConfigDraft sv;
-                    sv.SetParallaxContract({ obj.parallaxDepth[0], obj.parallaxDepth[1] }, obj.id);
+                    sv.SetParallaxContract(obj.parallax, obj.id);
                     sv.effect_projection_node = Some(layer_node.clone());
                     sv.effect_projection_size = { initial_geometry.effect_frame_width,
                                                   initial_geometry.effect_frame_height };
@@ -808,7 +817,7 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
                     auto material_build = rstd::move(material_result).unwrap_unchecked();
                     mat                 = rstd::move(material_build.material);
                     shader_info         = rstd::move(material_build.shader_info);
-                    LoadConstvalue(mat, wpmat, shader_info, &final_quad_shader_values);
+                    LoadConstvalue(context, mat, wpmat, shader_info, &final_quad_shader_values);
 
                     auto mesh = std::make_shared<SceneMesh>();
                     mesh->AddMaterial(std::move(mat));
@@ -900,10 +909,10 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
         GenCardMesh(*compose_mesh,
                     { rstd::as_cast<float>(runtime_targets->layer_w),
                       rstd::as_cast<float>(runtime_targets->layer_h) });
-        auto loaded = load_passthrough_material(has_text_effect ? effect_final : composite);
+        auto loaded = load_passthrough_material(has_text_effect ? effect_final : composite, true);
         if (loaded.is_none()) return;
         compose_sv = std::move(loaded->sv);
-        compose_sv.SetParallaxContract({ obj.parallaxDepth[0], obj.parallaxDepth[1] }, obj.id);
+        compose_sv.SetParallaxContract(obj.parallax, obj.id);
         compose_mesh->AddMaterial(std::move(loaded->material));
         RegisterMaterialBindings(
             scene, compose_mesh->MaterialSlots().front(), loaded->source, loaded->shader_info);
@@ -1070,7 +1079,7 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
                                            static_cast<float>(origin.z) });
             }));
 
-    AssignNodeFieldAnimations(*layer_node.as_ptr(), obj.field_bindings);
+    AssignNodeFieldAnimations(context, *layer_node.as_ptr(), obj.field_bindings);
     WireFieldScripts(context, layer_node, obj.field_bindings, apply_text_origin, apply_text_scale);
     if (! obj.visible) layer_node->SetVisible(false);
     if (! obj.visible_user.empty())
@@ -1091,15 +1100,18 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
             }));
     }
     if (has_text_script) {
-        const auto& sb  = text_binding_it->second;
-        auto&       ss  = EnsureScriptScene(context);
-        std::string sha = utils::genSha1(std::span<const char>(sb.source));
-        auto*       fs  = ss.runtime().MakeFieldScript(sb.source,
-                                                       sha,
-                                                       script::FieldKind::String,
-                                                       sb.properties,
-                                                       sb.initial_value,
-                                                       layer_node.as_ptr());
+        const auto& binding = **text_binding;
+        const auto& sb      = *binding.script;
+        auto&       ss      = EnsureScriptScene(context);
+        std::string sha     = utils::genSha1(std::span<const char>(sb.source));
+        auto*       fs      = ss.runtime().MakeFieldScript(
+            sb.source,
+            sha,
+            script::FieldKind::String,
+            binding.ScriptProperties(),
+            sb.initial_value,
+            script::ScriptBindingContext::ForLayer(
+                layer_node.as_ptr(), "text"_str, layer_node->FieldAnimation("text"_str)));
         if (fs) {
             SetScriptInitializationOrder(context, *fs, layer_node.as_ptr());
             TrackRegisteredAssets(context, fs);
@@ -1112,15 +1124,18 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
         }
     }
     if (has_pointsize_script) {
-        const auto& sb  = pointsize_binding_it->second;
-        auto&       ss  = EnsureScriptScene(context);
-        std::string sha = utils::genSha1(std::span<const char>(sb.source));
-        auto*       fs  = ss.runtime().MakeFieldScript(sb.source,
-                                                       sha,
-                                                       script::FieldKind::Scalar,
-                                                       sb.properties,
-                                                       sb.initial_value,
-                                                       layer_node.as_ptr());
+        const auto& binding = **pointsize_binding;
+        const auto& sb      = *binding.script;
+        auto&       ss      = EnsureScriptScene(context);
+        std::string sha     = utils::genSha1(std::span<const char>(sb.source));
+        auto*       fs      = ss.runtime().MakeFieldScript(
+            sb.source,
+            sha,
+            script::FieldKind::Scalar,
+            binding.ScriptProperties(),
+            sb.initial_value,
+            script::ScriptBindingContext::ForLayer(
+                layer_node.as_ptr(), "pointsize"_str, layer_node->FieldAnimation("pointsize"_str)));
         if (fs) {
             SetScriptInitializationOrder(context, *fs, layer_node.as_ptr());
             TrackRegisteredAssets(context, fs);
@@ -1173,6 +1188,7 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
 }
 
 void ParseTextObj(SceneParseContext& context, wpscene::TextObject& text) {
+    PrepareAnimationBindings(context, text);
     ParseTextObjImpl(context, text);
 }
 

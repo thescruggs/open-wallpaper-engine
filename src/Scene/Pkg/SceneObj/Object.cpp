@@ -18,7 +18,7 @@ bool ContainerObject::FromJson(const owe::Json& json) {
     owe::GetJsonValue(json, "origin", origin, false);
     owe::GetJsonValue(json, "scale", scale, false);
     owe::GetJsonValue(json, "angles", angles, false);
-    ReadParallaxDepth(json, parallax_depth, parallax_depth_authored);
+    ReadParallaxDepth(json, parallax);
     ReadVisibleProperty(json, visible, visible_user);
     owe::GetJsonValue(json, "solid", solid, false);
     owe::GetJsonValue(json, "disablepropagation", disable_propagation, false);

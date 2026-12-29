@@ -21,6 +21,7 @@ import wavsen.audio;
 import wescene.fs;
 import wescene.json;
 import wescene.pkg.parse;
+import wescene.pkg_fs;
 import wescene.pkg.scene_obj;
 import wescene.scene;
 import wescene.testing.scene_parse_probe;
@@ -38,6 +39,24 @@ TEST(FieldBindingJson, CompatibilityReaderPopulatesAnimationMetadata) {
     EXPECT_FLOAT_EQ(tangent.x, 1.5f);
     EXPECT_FLOAT_EQ(tangent.y, -2.0f);
     EXPECT_EQ(tangent.magic, rstd::i32(7));
+}
+
+TEST(FieldBindingJson, TangentObjectDefaultsToEnabledAndParsesStep) {
+    auto parsed = owe::ParseJson(R"({
+        "frame": 10,
+        "value": 2.0,
+        "step": true,
+        "front": {"x": 0.5, "y": 1.0}
+    })");
+    ASSERT_TRUE(parsed.is_ok());
+
+    owe::wpscene::AnimKeyframe key;
+    ASSERT_TRUE(owe::wpscene::ParseAnimKeyframe(parsed.unwrap(), key));
+    EXPECT_TRUE(key.step);
+    EXPECT_TRUE(key.front.enabled);
+    EXPECT_FLOAT_EQ(key.front.x, 0.5f);
+    EXPECT_FLOAT_EQ(key.front.y, 1.0f);
+    EXPECT_FALSE(key.back.enabled);
 }
 
 TEST(SceneObjectClone, MembersProvideCloneTraitImplementation) {
@@ -106,6 +125,7 @@ TEST(TextObjectJson, ReadsReflectionParticipation) {
 
 TEST(TextRenderMode, UsesDirectRenderingOnlyWithoutIndependentSurfaceRequirements) {
     EXPECT_EQ(owe::ResolveTextRenderMode({}), owe::TextRenderMode::Direct);
+    EXPECT_EQ(owe::ResolveTextRenderMode({ .color_blend = true }), owe::TextRenderMode::Offscreen);
     EXPECT_EQ(owe::ResolveTextRenderMode({ .has_effect = true }), owe::TextRenderMode::Offscreen);
     EXPECT_EQ(owe::ResolveTextRenderMode({ .copy_background = true }),
               owe::TextRenderMode::Offscreen);
@@ -304,6 +324,106 @@ TEST(SceneObjectExpansion, ShapeOwnsItsWallpaperLayerIdentity) {
     ASSERT_NE(shape, nullptr);
     ASSERT_TRUE(shape->WallpaperIdentity().is_some());
     EXPECT_EQ(shape->WallpaperIdentity()->value, rstd::i32(42));
+}
+
+TEST(PuppetScriptParsing, VisibilityScriptsInitializeTheirOwnPlayback) {
+    const auto pkg_path =
+        std::filesystem::path(WAYWALLEN_WORKSHOP_DIR) / "3462491575" / "scene.pkg";
+    if (! std::filesystem::exists(pkg_path)) GTEST_SKIP() << "workshop 3462491575 is not available";
+    auto document = owe::wpscene::ParseSceneDocumentJson(
+        R"JSON({
+            "camera": {},
+            "general": {"orthogonalprojection": {"width": 1920, "height": 1080}},
+            "objects": [
+                {"id": 1, "name": "First", "image": "models/身体.json",
+                 "animationlayers": [{"id": 101, "animation": 3835, "name": "Offset",
+                    "visible": {"value": true, "scriptproperties": {"offset": 0.8},
+                    "script": "export var scriptProperties = createScriptProperties().addSlider({name:'offset', value:0}).finish(); export function init(value) { if (thisObject === thisLayer) throw new Error('wrong owner'); const animation = thisObject.getAnimation(); animation.play(); animation.setFrame(animation.frameCount * scriptProperties.offset); return value; }"}}]},
+                {"id": 2, "name": "Second", "image": "models/身体.json",
+                 "animationlayers": [{"id": 201, "animation": 3835, "name": "Offset",
+                    "visible": {"value": false, "scriptproperties": {"offset": 0.36},
+                    "script": "export var scriptProperties = createScriptProperties().addSlider({name:'offset', value:0}).finish(); export function init(value) { const animation = thisObject.getAnimation(); animation.play(); animation.setFrame(animation.frameCount * scriptProperties.offset); return true; }"}}]}
+            ]
+        })JSON",
+        owe::wpscene::kSceneVersionUnknown);
+    ASSERT_TRUE(document.is_some());
+    auto assets = owe::fs::make_physical_fs(owe::fs::ToPath(WAYWALLEN_ASSETS_DIR));
+    ASSERT_TRUE(assets.is_ok());
+    auto pkg = owe::fs::WPPkgFs::open(owe::fs::ToPath(pkg_path.string()));
+    ASSERT_TRUE(pkg.is_ok());
+    owe::fs::VFS vfs;
+    ASSERT_TRUE(vfs.mount("/assets"_str, std::move(assets).unwrap_unchecked()).is_ok());
+    ASSERT_TRUE(vfs.mount("/assets"_str, pkg->mount_handle()).is_ok());
+    wavsen::audio::SoundManager sound;
+    owe::SceneParser            parser;
+    auto                        parsed = parser.Parse(
+        "puppet-script"_str,
+        rstd::ref<owe::wpscene::SceneDocument>::from_raw_parts(rstd::addressof(*document)),
+        rstd::mut_ref<owe::fs::VFS>::from_raw_parts(rstd::addressof(vfs)),
+        rstd::mut_ref<wavsen::audio::SoundManager>::from_raw_parts(rstd::addressof(sound)));
+    ASSERT_TRUE(parsed.is_ok());
+    auto scene  = rstd::move(parsed).unwrap();
+    auto first  = scene.scene->RootMut()->FindByName("First");
+    auto second = scene.scene->RootMut()->FindByName("Second");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    auto first_playback  = first->NamedAnimation("Offset"_str);
+    auto second_playback = second->NamedAnimation("Offset"_str);
+    ASSERT_TRUE(first_playback.is_some());
+    ASSERT_TRUE(second_playback.is_some());
+    EXPECT_EQ((*first_playback)->Frame(), rstd::i32(96));
+    EXPECT_EQ((*second_playback)->Frame(), rstd::i32(43));
+    EXPECT_NEAR((*second_playback)->Sample().current, 43.2f, 0.0001f);
+    EXPECT_NE((*first_playback).as_ptr(), (*second_playback).as_ptr());
+}
+
+TEST(TextColorBlendParsing, PreservesOverlayAdditiveAndDirectModes) {
+    auto document = owe::wpscene::ParseSceneDocumentJson(
+        R"JSON({
+            "camera": {},
+            "general": {"orthogonalprojection": {"width": 1920, "height": 1080}},
+            "objects": [
+                {"id": 11, "name": "Overlay", "text": "12:34",
+                 "font": "systemfont_DejaVu Sans", "pointsize": 96, "colorBlendMode": 11},
+                {"id": 31, "name": "Additive", "text": "12:34",
+                 "font": "systemfont_DejaVu Sans", "pointsize": 96, "colorBlendMode": 31},
+                {"id": 1, "name": "Direct", "text": "12:34",
+                 "font": "systemfont_DejaVu Sans", "pointsize": 96}
+            ]
+        })JSON",
+        owe::wpscene::kSceneVersionUnknown);
+    ASSERT_TRUE(document.is_some());
+    auto assets = owe::fs::make_physical_fs(owe::fs::ToPath(WAYWALLEN_ASSETS_DIR));
+    ASSERT_TRUE(assets.is_ok());
+    owe::fs::VFS vfs;
+    ASSERT_TRUE(vfs.mount("/assets"_str, std::move(assets).unwrap_unchecked()).is_ok());
+    wavsen::audio::SoundManager sound_manager;
+    owe::SceneParser            parser;
+    auto                        parsed = parser.Parse(
+        "text-color-blend"_str,
+        rstd::ref<owe::wpscene::SceneDocument>::from_raw_parts(rstd::addressof(*document)),
+        rstd::mut_ref<owe::fs::VFS>::from_raw_parts(rstd::addressof(vfs)),
+        rstd::mut_ref<wavsen::audio::SoundManager>::from_raw_parts(rstd::addressof(sound_manager)));
+    ASSERT_TRUE(parsed.is_ok());
+    auto scene   = rstd::move(parsed).unwrap();
+    auto overlay = scene.scene->RootMut()->FindByName("Overlay");
+    ASSERT_NE(overlay, nullptr);
+    ASSERT_NE(overlay->Mesh(), nullptr);
+    auto* material = overlay->Mesh()->Material();
+    ASSERT_NE(material, nullptr);
+    ASSERT_TRUE(material->customShader.variant.is_some());
+    EXPECT_EQ(material->customShader.variant->input_combos.at("BLENDMODE"), "11");
+    EXPECT_EQ(material->blenmode, owe::BlendMode::Translucent);
+    auto additive = scene.scene->RootMut()->FindByName("Additive");
+    ASSERT_NE(additive, nullptr);
+    ASSERT_NE(additive->Mesh(), nullptr);
+    ASSERT_NE(additive->Mesh()->Material(), nullptr);
+    EXPECT_EQ(additive->Mesh()->Material()->blenmode, owe::BlendMode::Additive);
+    auto direct = scene.scene->RootMut()->FindByName("Direct");
+    ASSERT_NE(direct, nullptr);
+    ASSERT_NE(direct->Mesh(), nullptr);
+    ASSERT_NE(direct->Mesh()->Material(), nullptr);
+    EXPECT_EQ(direct->Mesh()->Material()->name, "text");
 }
 
 TEST(ImageColorBlendParsing, LinearDodgeUsesAdditiveAttachmentOwner) {

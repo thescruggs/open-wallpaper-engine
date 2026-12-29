@@ -2,6 +2,12 @@
 name = "owe-webviewer"
 version.workspace = true
 
+[source-groups.linux]
+sources = [
+  "EglPresenter.cppm",
+  "EglPresenter.cpp",
+]
+
 [[bin]]
 name = "WebViewer"
 module = "viewer.web"
@@ -9,10 +15,12 @@ sources = [
   "Web.cppm",
   "Presenter.cppm",
   "VulkanBlitter.cppm",
-  "EglPresenter.cppm",
   "VulkanBlitter.cpp",
-  "EglPresenter.cpp",
   "WebViewer.cpp",
+]
+
+when = [
+  { condition = 'target.os == "linux"', source-groups = ["linux"] },
 ]
 
 [usage]
@@ -23,54 +31,51 @@ options = [
 ]
 threads = true
 
+[[when]]
+condition = 'target.os == "macos"'
+
+[when.usage]
+linker-options = ["-Wl,-sectcreate,__TEXT,__info_plist,Info.plist"]
+
 [dependencies.owe-core]
 workspace = true
-visibility = "private"
 
 [dependencies.owe-audio]
 workspace = true
-visibility = "private"
 
 [dependencies.owe-viewer-common]
 workspace = true
-visibility = "private"
 
 [dependencies.owe-web]
 workspace = true
-visibility = "private"
 
 [dependencies.rstd-cppstd]
 workspace = true
-visibility = "private"
 
 [dependencies.rstd-argparse]
 workspace = true
-visibility = "private"
 
 [dependencies.wavsen]
 workspace = true
-visibility = "private"
 
 [dependencies.vvk]
 workspace = true
-visibility = "private"
 
 [external-dependencies.pkg-config.glfw]
 workspace = true
-visibility = "private"
 
 [external-dependencies.pkg-config.egl]
 workspace = true
-visibility = "private"
+condition = 'target.os == "linux"'
 
 [external-dependencies.pkg-config.gles]
 workspace = true
-visibility = "private"
+condition = 'target.os == "linux"'
 
 [external-dependencies.pkg-config.x11]
 workspace = true
-visibility = "private"
+condition = 'target.os == "linux"'
 
 [external-dependencies.pkg-config.wayland-egl]
 workspace = true
-visibility = "private"
+condition = 'target.os == "linux"'

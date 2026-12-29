@@ -725,6 +725,7 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, PassPrepareCo
         vk_textures[i] = (**prepared).image;
     }
     bool                         out_force_clear { false };
+    Option<bool>                 out_blend_alpha_write;
     rstd::Option<TextureRequest> output_attachment_request;
     rstd::Option<TextureRequest> msaa_attachment_request;
     rstd::Option<TextureRequest> depth_attachment_request;
@@ -735,8 +736,9 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, PassPrepareCo
         auto target = scene.RenderTarget(name);
         rstd_assert(target.is_some());
         if (target.is_none()) return;
-        const auto& rt  = **target;
-        out_force_clear = rt.force_clear && ! m_desc.preserve_output;
+        const auto& rt        = **target;
+        out_force_clear       = rt.force_clear && ! m_desc.preserve_output;
+        out_blend_alpha_write = rt.blend_alpha_write;
         if (m_desc.depth_only) {
             if (m_desc.depth_use.is_none()) return;
             auto prepared = context.resources->Resolve(*m_desc.depth_use);
@@ -893,13 +895,16 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, PassPrepareCo
         {
             VkColorComponentFlags colorMask =
                 VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
-            bool writes_alpha = ! ((*m_desc.node)->Camera().empty() ||
-                                   sstart_with((*m_desc.node)->Camera(), "global"));
+            const bool default_writes_alpha = ! ((*m_desc.node)->Camera().empty() ||
+                                                 sstart_with((*m_desc.node)->Camera(), "global"));
+            SetBlend(blendmode, color_blend);
+            const bool writes_alpha = material_ref.alpha_write.unwrap_or(
+                color_blend.blendEnable ? out_blend_alpha_write.unwrap_or(default_writes_alpha)
+                                        : default_writes_alpha);
 
             if (writes_alpha) colorMask |= VK_COLOR_COMPONENT_A_BIT;
             color_blend.colorWriteMask = colorMask;
 
-            SetBlend(blendmode, color_blend);
             SetAlphaBlendWritePolicy(color_blend, writes_alpha);
             m_desc.blending = color_blend.blendEnable;
 
@@ -1329,14 +1334,21 @@ void CustomShaderPass::recordRenderScopeDraw(PassRecordContext& context) {
                             0,
                             0);
         } else {
-            // Per-part drawing — preserves the file's z-order so later parts
-            // overdraw earlier ones (eyelid over pupil during blink).
-            for (const auto& r : ranges) {
+            auto draw_range = [&](const SceneMesh::DrawRange& r) {
                 cmd.DrawIndexed(r.index_count.to_primitive(),
                                 m_desc.instance_count.to_primitive(),
                                 r.first_index.to_primitive(),
                                 0,
                                 0);
+            };
+            const auto& source = submeshes[submesh_index].draw_range_order;
+            if (source.is_some()) {
+                const auto order = (*source)->operator()();
+                for (auto index : order) {
+                    if (index < usize(ranges.size())) draw_range(ranges[index.to_primitive()]);
+                }
+            } else {
+                for (const auto& range : ranges) draw_range(range);
             }
         }
     } else {

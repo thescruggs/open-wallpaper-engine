@@ -47,14 +47,15 @@ bool RegisterUniformNodeSources(Scene& scene, const Arc<UniformSceneState>& unif
     auto node_id = scene.ResourceIndex().nodeId(*node);
     if (node_id.is_none()) return false;
 
-    auto state            = Arc<UniformNodeState>::make(node.clone(), camera_resolver.clone());
-    state->object_id      = config.object_id;
-    state->parallax_depth = config.parallax_depth;
-    state->ride_parent_parallax    = config.ride_parent_parallax;
-    state->use_camera_eye_position = config.use_camera_eye_position;
-    state->eye_position_override   = config.eye_position_override;
-    state->vertices_in_world_space = config.vertices_in_world_space;
-    state->effect_projection_size  = config.effect_projection_size;
+    auto state       = Arc<UniformNodeState>::make(node.clone(), camera_resolver.clone());
+    state->object_id = config.object_id;
+    state->parallax  = config.parallax;
+    state->propagate_parallax_to_children = config.propagate_parallax_to_children;
+    state->ride_parent_parallax           = config.ride_parent_parallax;
+    state->use_camera_eye_position        = config.use_camera_eye_position;
+    state->eye_position_override          = config.eye_position_override;
+    state->vertices_in_world_space        = config.vertices_in_world_space;
+    state->effect_projection_size         = config.effect_projection_size;
     if (config.effect_projection_node.is_some())
         state->effect_projection_node = Some((*config.effect_projection_node).clone());
     uniform_state->SetNodeState(*node_id, state.clone());
@@ -219,6 +220,7 @@ void FinalizeUniformSources(SceneParseContext& context) {
         ! context.dynamic_particle_prototypes.is_empty()) {
         auto scripts = scene.ExtensionMut<script::ScriptScene>();
         if (scripts.is_some()) {
+            auto* script_scene        = rstd::addressof(**scripts);
             auto* runtime             = rstd::addressof((**scripts).runtime());
             auto  image_prototypes    = rstd::move(context.dynamic_image_prototypes);
             auto  particle_prototypes = rstd::move(context.dynamic_particle_prototypes);
@@ -228,18 +230,21 @@ void FinalizeUniformSources(SceneParseContext& context) {
             auto  scene_ptr           = rstd::addressof(scene);
             (**scripts).runtime().SetLayerFactory(script::JsRuntime::LayerFactory::make(
                 [scene_ptr,
+                 script_scene,
                  runtime,
-                 image_prototypes     = rstd::move(image_prototypes),
-                 particle_prototypes  = rstd::move(particle_prototypes),
-                 particle_runtime     = rstd::move(particle_runtime),
-                 shader_cache         = context.shader_cache.clone(),
-                 shader_environment   = context.shader_environment,
-                 geometry_limits      = context.geometry_shader_limits,
-                 global_base_uniforms = context.global_base_uniforms,
-                 ortho_w              = context.ortho_w,
-                 ortho_h              = context.ortho_h,
-                 uniform_state        = context.uniform_state.clone(),
-                 camera_resolver      = camera_resolver.clone()](
+                 image_prototypes          = rstd::move(image_prototypes),
+                 particle_prototypes       = rstd::move(particle_prototypes),
+                 particle_runtime          = rstd::move(particle_runtime),
+                 shader_cache              = context.shader_cache.clone(),
+                 shader_environment        = context.shader_environment,
+                 geometry_limits           = context.geometry_shader_limits,
+                 geometry_shader_supported = context.geometry_shader_supported,
+                 global_base_uniforms      = context.global_base_uniforms,
+                 ortho_w                   = context.ortho_w,
+                 ortho_h                   = context.ortho_h,
+                 next_object_id            = context.next_synthetic_object_id,
+                 uniform_state             = context.uniform_state.clone(),
+                 camera_resolver           = camera_resolver.clone()](
                     SceneNode*                  owner,
                     script::LayerAssetReference request) mutable -> Option<Arc<SceneNode>> {
                     SceneNode* parent = owner && owner->Parent()
@@ -247,21 +252,28 @@ void FinalizeUniformSources(SceneParseContext& context) {
                                             : scene_ptr->RootMut().as_raw_ptr();
 
                     auto instantiate = [&](ref<str> asset) -> Option<Arc<SceneNode>> {
+                        auto allocate_object_id = [&]() {
+                            auto id        = next_object_id;
+                            next_object_id = next_object_id.checked_sub(i32(1)).unwrap();
+                            return id;
+                        };
                         if (auto prototype = image_prototypes.get(asset); prototype.is_some()) {
                             auto node =
                                 CloneRegisteredNode(*scene_ptr, (**prototype).node.deref(), asset);
                             runtime->CloneImageAlignmentBinding((**prototype).node.as_ptr(),
                                                                 node.as_ptr());
                             scene_ptr->AttachRuntimeNode(*parent, node.clone());
-                            if (! RegisterUniformNodeSources(*scene_ptr,
-                                                             uniform_state,
-                                                             camera_resolver,
-                                                             node,
-                                                             (**prototype).uniform_config)) {
+                            auto config =
+                                (**prototype)
+                                    .uniform_config.CloneForRuntimeLayer(allocate_object_id());
+                            if (! RegisterUniformNodeSources(
+                                    *scene_ptr, uniform_state, camera_resolver, node, config)) {
                                 rstd_error("registered image asset '{}' has no runtime resource id",
                                            asset);
                                 return None();
                             }
+                            InstantiateDynamicMaterialScripts(
+                                *script_scene, *scene_ptr, **prototype, node);
                             return Some(rstd::move(node));
                         }
 
@@ -274,7 +286,7 @@ void FinalizeUniformSources(SceneParseContext& context) {
                         }
 
                         auto particle    = (**prototype).Clone();
-                        particle.id      = i32(-1);
+                        particle.id      = allocate_object_id();
                         particle.name    = rstd::cppstd::to_string(asset);
                         particle.origin  = { 0.0f, 0.0f, 0.0f };
                         particle.scale   = { 1.0f, 1.0f, 1.0f };
@@ -282,15 +294,16 @@ void FinalizeUniformSources(SceneParseContext& context) {
                         particle.parent  = u32();
                         particle.visible = true;
                         ParticleObjectParseServices particle_services {
-                            .scene                  = scene_ptr,
-                            .vfs                    = (*vfs).as_raw_ptr(),
-                            .shader_cache           = shader_cache.clone(),
-                            .shader_environment     = shader_environment,
-                            .geometry_shader_limits = geometry_limits,
-                            .global_base_uniforms   = global_base_uniforms,
-                            .particle_runtime       = (*particle_runtime).clone(),
-                            .ortho_w                = ortho_w,
-                            .ortho_h                = ortho_h,
+                            .scene                     = scene_ptr,
+                            .vfs                       = (*vfs).as_raw_ptr(),
+                            .shader_cache              = shader_cache.clone(),
+                            .shader_environment        = shader_environment,
+                            .geometry_shader_limits    = geometry_limits,
+                            .geometry_shader_supported = geometry_shader_supported,
+                            .global_base_uniforms      = global_base_uniforms,
+                            .particle_runtime          = (*particle_runtime).clone(),
+                            .ortho_w                   = ortho_w,
+                            .ortho_h                   = ortho_h,
                         };
                         auto parsed = BuildParticleObject(particle_services, particle);
                         if (parsed.root.is_none()) return None();
@@ -408,6 +421,22 @@ Box<Scene> FinalizeScene(SceneParseContext& context) {
             runtime.RegisterInitialLayerConfig((*(**node).node).as_ptr(), (**config).clone());
         }
         runtime.SetScene(context.scene.get());
+        auto parallax_state = CopyableArcHold(context.uniform_state.clone());
+        runtime.SetNodeParallaxDepthAccessors(
+            script::JsRuntime::NodeParallaxDepthGetter::make(
+                [parallax_state](SceneNode* node) mutable -> Option<script::Vec2Value> {
+                    if (node == nullptr) return None();
+                    auto depth = parallax_state.value->NodeParallaxDepth(*node);
+                    if (depth.is_none()) return None();
+                    return Some(
+                        script::Vec2Value { .x = (*depth)[usize()], .y = (*depth)[usize(1)] });
+                }),
+            script::JsRuntime::NodeParallaxDepthSetter::make(
+                [parallax_state](SceneNode* node, script::Vec2Value depth) mutable {
+                    if (node == nullptr) return;
+                    (void)parallax_state.value->SetNodeParallaxDepth(
+                        *node, { static_cast<float>(depth.x), static_cast<float>(depth.y) });
+                }));
         runtime.SetLayerFactory(script::JsRuntime::LayerFactory::make(
             [&context](SceneNode*                  owner,
                        script::LayerAssetReference request) -> Option<Arc<SceneNode>> {

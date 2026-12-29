@@ -50,7 +50,7 @@ struct ShaderInfo {
 
     // Filled by BuildMaterial for the direct-binding u_* route. The
     // scene-instance-level user-binding route (effect-key → wallpaper-key)
-    // is registered separately from `Material::constantshadervalues_user`.
+    // is registered separately from material field bindings.
     Vec<UserVarRecord> user_var_staging;
 };
 
@@ -195,6 +195,8 @@ public:
                                     ShaderCache*                      cache = nullptr);
 
     static std::string PreShaderHeader(const std::string& src, const Combos& combos, ShaderType);
+
+    static Combos ResolveShaderCombos(const ShaderInfo&, const Combos& input_combos);
 
     static bool CompileToSpv(std::string_view         scene_id, std::span<ShaderUnit>,
                              std::vector<ShaderCode>& spvs, ShaderInfo*,

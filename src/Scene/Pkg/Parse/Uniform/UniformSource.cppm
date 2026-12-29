@@ -5,6 +5,7 @@ import rstd.cppstd;
 import wescene.json;
 import wescene.pkg.puppet;
 import wescene.scene;
+import wescene.pkg.scene_obj;
 import :global_uniform;
 import :particle_runtime;
 
@@ -95,6 +96,12 @@ enum class ParticleTrailUniformOutput : rstd::uint32_t
     RenderVar0,
 };
 
+enum class PuppetUniformOutput : rstd::uint32_t
+{
+    Bones,
+    BlendMap,
+};
+
 template<typename Output>
 inline auto ToUniformOutput(Output output) -> UniformOutputId {
     return { .value = u32(static_cast<rstd::uint32_t>(output)) };
@@ -145,18 +152,21 @@ struct UniformCameraShake {
 };
 
 struct UniformNodeConfigDraft {
-    bool                    configured { false };
-    i32                     object_id { 0 };
-    array<float, 2>         parallax_depth { 1.0f, 1.0f };
-    bool                    ride_parent_parallax { false };
-    bool                    use_camera_eye_position { false };
-    Option<array<float, 3>> eye_position_override;
-    bool                    vertices_in_world_space { false };
-    Option<Arc<SceneNode>>  effect_projection_node;
-    array<float, 2>         effect_projection_size { 0.0f, 0.0f };
+    bool                          configured { false };
+    i32                           object_id { 0 };
+    wpscene::ParallaxDepthBinding parallax;
+    bool                          propagate_parallax_to_children { true };
+    bool                          ride_parent_parallax { false };
+    bool                          use_camera_eye_position { false };
+    Option<array<float, 3>>       eye_position_override;
+    bool                          vertices_in_world_space { false };
+    Option<Arc<SceneNode>>        effect_projection_node;
+    array<float, 2>               effect_projection_size { 0.0f, 0.0f };
 
     auto Clone() const -> UniformNodeConfigDraft;
-    void SetParallaxContract(array<float, 2> depth, i32 owner = i32());
+    auto CloneForRuntimeLayer(i32 owner) const -> UniformNodeConfigDraft;
+    void SetParallaxContract(wpscene::ParallaxDepthBinding binding, i32 owner = i32(),
+                             bool propagate_to_children = true);
 };
 
 class UniformCameraResolver {
@@ -176,16 +186,17 @@ private:
 };
 
 struct UniformNodeState {
-    Arc<SceneNode>             node;
-    Arc<UniformCameraResolver> camera_resolver;
-    i32                        object_id { 0 };
-    array<float, 2>            parallax_depth { 1.0f, 1.0f };
-    bool                       ride_parent_parallax { false };
-    bool                       use_camera_eye_position { false };
-    Option<array<float, 3>>    eye_position_override;
-    bool                       vertices_in_world_space { false };
-    Option<Arc<SceneNode>>     effect_projection_node;
-    array<float, 2>            effect_projection_size { 0.0f, 0.0f };
+    Arc<SceneNode>                node;
+    Arc<UniformCameraResolver>    camera_resolver;
+    i32                           object_id { 0 };
+    wpscene::ParallaxDepthBinding parallax;
+    bool                          propagate_parallax_to_children { true };
+    bool                          ride_parent_parallax { false };
+    bool                          use_camera_eye_position { false };
+    Option<array<float, 3>>       eye_position_override;
+    bool                          vertices_in_world_space { false };
+    Option<Arc<SceneNode>>        effect_projection_node;
+    array<float, 2>               effect_projection_size { 0.0f, 0.0f };
 
     UniformNodeState(Arc<SceneNode> value, Arc<UniformCameraResolver> resolver)
         : node(rstd::move(value)), camera_resolver(rstd::move(resolver)) {}
@@ -203,9 +214,12 @@ public:
         : m_audio_demand(rstd::move(demand)) {}
 
     void SetNodeState(SceneNodeId, Arc<UniformNodeState>);
+    void RegisterNodeParallaxContract(const SceneNode&, i32, const wpscene::ParallaxDepthBinding&);
     bool SetEffectProjectionSize(SceneNodeId, array<float, 2>);
     bool SetObjectParallaxDepth(i32, array<float, 2>);
+    bool SetNodeParallaxDepth(const SceneNode&, array<float, 2>);
     bool ApplyObjectParallaxDepth(i32, const Json&);
+    auto NodeParallaxDepth(const SceneNode&) const -> Option<array<float, 2>>;
     auto FindNodeState(const SceneNode*) const -> const UniformNodeState*;
     auto ComputeParallaxOffset(const UniformNodeState&, const SceneCamera&,
                                SceneRenderViewKind) const -> array<float, 2>;
@@ -218,6 +232,9 @@ public:
     array<float, 2>              Ortho() const noexcept { return m_ortho; }
 
     void SetOrtho(float width, float height) { m_ortho = { width, height }; }
+    void SetOrthographicImplicitParallax(bool enabled) {
+        m_orthographic_implicit_parallax = enabled;
+    }
     void SetPointerInput(double, double);
     void SetAudioSpectrum(const scene_audio::Buffers&);
     void Advance(const SceneFrame&);
@@ -237,6 +254,8 @@ private:
     HashMap<const SceneNode*, Arc<UniformNodeState>> m_nodes_by_address;
     HashMap<i32, Vec<Arc<UniformNodeState>>>         m_nodes_by_object;
     HashMap<i32, array<float, 2>>                    m_object_parallax_depths;
+    HashMap<const SceneNode*, i32>                   m_parallax_owners;
+    HashMap<const SceneNode*, array<float, 2>>       m_node_parallax_depths;
 
     auto LogicalParallaxState(const UniformNodeState&) const -> const UniformNodeState*;
     auto ParentParallaxState(const UniformNodeState&) const -> const UniformNodeState*;
@@ -244,6 +263,7 @@ private:
     UniformFrameInputs       m_inputs;
     UniformCameraParallax    m_camera_parallax;
     UniformCameraShake       m_camera_shake;
+    bool                     m_orthographic_implicit_parallax { false };
     array<float, 2>          m_ortho { 1920.0f, 1080.0f };
     array<float, 2>          m_pointer_input { 0.5f, 0.5f };
     Arc<AudioResponseDemand> m_audio_demand;

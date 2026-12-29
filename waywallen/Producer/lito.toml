@@ -24,20 +24,23 @@ options = [
 
 [dependencies.owe-audio]
 workspace = true
-visibility = "public"
+pub = true
 
 [dependencies.rstd-cppstd]
 workspace = true
-visibility = "public"
+pub = true
 
 [dependencies.rstd-std]
 workspace = true
-visibility = "public"
+pub = true
+
+[dependencies.rstd-log]
+workspace = true
 
 [dependencies.vvk]
 workspace = true
-visibility = "public"
+pub = true
 
 [external-dependencies.pkg-config.waywallen-bridge]
 workspace = true
-visibility = "public"
+pub = true

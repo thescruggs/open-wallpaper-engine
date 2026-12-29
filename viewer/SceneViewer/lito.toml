@@ -4,7 +4,7 @@ version.workspace = true
 
 [[bin]]
 name = "SceneViewer"
-sources = ["SceneViewer.cpp"]
+sources = ["SceneViewer.cpp", "GlfwCocoaLayer.cpp"]
 
 [usage]
 options = [
@@ -12,19 +12,20 @@ options = [
   "-Wno-missing-field-initializers",
   "-Wno-gnu-zero-variadic-macro-arguments",
 ]
+[[when]]
+condition = 'target.os == "macos"'
+
+[when.usage]
+linker-options = ["-Wl,-sectcreate,__TEXT,__info_plist,Info.plist"]
 
 [dependencies.rstd-log]
 workspace = true
-visibility = "public"
 
 [dependencies.owe-core]
 workspace = true
-visibility = "private"
 
 [dependencies.owe-viewer-common]
 workspace = true
-visibility = "public"
 
 [dependencies.owe-scene]
 workspace = true
-visibility = "public"

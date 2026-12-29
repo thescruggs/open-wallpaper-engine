@@ -2,7 +2,7 @@ version = 1
 
 [[packages]]
 name = "owe-audio"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-core",
   "rstd-std",
@@ -10,7 +10,7 @@ dependencies = [
 
 [[packages]]
 name = "owe-core"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "rstd-argparse",
   "rstd-cppstd",
@@ -25,7 +25,7 @@ source = "git+https://gitlab.com/libeigen/eigen.git#bc3b39870ecb690a623a3f49149a
 
 [[packages]]
 name = "owe-kwe-common"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-core",
   "rstd-cppstd",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[packages]]
 name = "owe-kwe-scene-renderer"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-core",
   "owe-kwe-common",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[packages]]
 name = "owe-kwe-web-renderer"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-audio",
   "owe-core",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[packages]]
 name = "owe-scene"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-audio",
   "owe-core",
@@ -84,7 +84,7 @@ source = "git+https://github.com/quickjs-ng/quickjs.git#3c051980ab7e783dfbfb1c70
 
 [[packages]]
 name = "owe-sceneviewer"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-core",
   "owe-scene",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[packages]]
 name = "owe-tests"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-audio",
   "owe-core",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[packages]]
 name = "owe-types"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-core",
   "rstd-cppstd",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[packages]]
 name = "owe-utils"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-core",
   "owe-types",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[packages]]
 name = "owe-viewer-common"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-audio",
   "owe-core",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[packages]]
 name = "owe-vulkan"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-core",
   "owe-types",
@@ -165,7 +165,7 @@ source = "git+https://github.com/KhronosGroup/glslang.git#275822a6261ee689aadb1d
 
 [[packages]]
 name = "owe-waywallen-plugin"
-version = "0.2.8"
+version = "0.2.10"
 runtime-dependencies = [
   "owe-waywallen-scene-renderer",
   "owe-waywallen-web-renderer",
@@ -173,17 +173,18 @@ runtime-dependencies = [
 
 [[packages]]
 name = "owe-waywallen-producer"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-audio",
   "rstd-cppstd",
+  "rstd-log",
   "rstd-std",
   "vvk",
 ]
 
 [[packages]]
 name = "owe-waywallen-scene-renderer"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-core",
   "owe-scene",
@@ -197,7 +198,7 @@ dependencies = [
 
 [[packages]]
 name = "owe-waywallen-web-renderer"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-audio",
   "owe-core",
@@ -212,7 +213,7 @@ dependencies = [
 
 [[packages]]
 name = "owe-web"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-core",
   "rstd-cppstd",
@@ -222,7 +223,7 @@ dependencies = [
 [[packages.externals]]
 name = "cef"
 source = "archive+https://cef-builds.spotifycdn.com/cef_binary_149.0.4%2Bg2f1bfd8%2Bchromium-149.0.7827.156_linuxarm64_minimal.tar.bz2"
-checksum = "sha256:8909a79689eec7b23ed80084b69766952d44e00f9a345832951b32903f8a80a0"
+checksum = "8909a79689eec7b23ed80084b69766952d44e00f9a345832951b32903f8a80a0"
 architectures = [
   "aarch64",
 ]
@@ -230,14 +231,30 @@ architectures = [
 [[packages.externals]]
 name = "cef"
 source = "archive+https://cef-builds.spotifycdn.com/cef_binary_149.0.4%2Bg2f1bfd8%2Bchromium-149.0.7827.156_linux64_minimal.tar.bz2"
-checksum = "sha256:6d43607675e47ed6bfa40d1cfce136d04e7720529f8f1c4435d4ba1dcd1839b2"
+checksum = "6d43607675e47ed6bfa40d1cfce136d04e7720529f8f1c4435d4ba1dcd1839b2"
+architectures = [
+  "x86_64",
+]
+
+[[packages.externals]]
+name = "cef-macos"
+source = "archive+https://cef-builds.spotifycdn.com/cef_binary_149.0.4%2Bg2f1bfd8%2Bchromium-149.0.7827.156_macosarm64_minimal.tar.bz2"
+checksum = "7eb30795aa583de17ce59ce38a420ef776a9f0412f9fe0e90306bf3dc94b0b62"
+architectures = [
+  "aarch64",
+]
+
+[[packages.externals]]
+name = "cef-macos"
+source = "archive+https://cef-builds.spotifycdn.com/cef_binary_149.0.4%2Bg2f1bfd8%2Bchromium-149.0.7827.156_macosx64_minimal.tar.bz2"
+checksum = "75639ff6181a63194b1aae1c69ad1aa7fc2033dcc92b11554c57844c86f4e4bb"
 architectures = [
   "x86_64",
 ]
 
 [[packages]]
 name = "owe-webviewer"
-version = "0.2.8"
+version = "0.2.10"
 dependencies = [
   "owe-audio",
   "owe-core",
@@ -251,8 +268,9 @@ dependencies = [
 
 [[packages]]
 name = "rstd-alloc"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "26cddf6065dbb8bc80ca6ace8d7cff0d2924c469e5d1b567b25f4460a6310ae9"
 dependencies = [
   "rstd-core",
   "rstd-runtime",
@@ -260,29 +278,33 @@ dependencies = [
 
 [[packages]]
 name = "rstd-argparse"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "fbafb4a588ca321829c261fd350f20ee5153bddf61082c6fb31da99ace1607b2"
 dependencies = [
   "rstd-std",
 ]
 
 [[packages]]
 name = "rstd-basic"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "54cc2af1d35e65eca533b8ddfa68f27025ab88d08b5fa0db2900c3d374cc7e00"
 
 [[packages]]
 name = "rstd-bench"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "7f5d007634286c7053098c910774719ac38c3a4ac9f92024cf030b8fb2815b26"
 dependencies = [
   "rstd-std",
 ]
 
 [[packages]]
 name = "rstd-core"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "494f89d0acd03c3e85bbe7678a43dcca21c2e23bdaaf7a0b3e4c469336e263cb"
 dependencies = [
   "rstd-basic",
   "rstd-runtime",
@@ -290,24 +312,27 @@ dependencies = [
 
 [[packages]]
 name = "rstd-cppstd"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "df588996980f834a56114114244a95e8641236dd98e98488bae383cc1c0fcfbc"
 dependencies = [
   "rstd-std",
 ]
 
 [[packages]]
 name = "rstd-dlopn"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "5fafa0729c9cfab8fcccc6daa2ea57cd39abaaa1eb70869a4af2d2f717788ec5"
 dependencies = [
   "rstd-std",
 ]
 
 [[packages]]
 name = "rstd-json"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "8bac5dffff7626cd73331b9b04a84c77ff6d216441c309581af3dd8c18817ce5"
 dependencies = [
   "rstd-core",
   "rstd-parse",
@@ -317,8 +342,9 @@ dependencies = [
 
 [[packages]]
 name = "rstd-log"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "76e89ecfa407e79bd428159822cf8d4a6584d60ae21d4b238c38ac451a637ae2"
 dependencies = [
   "rstd-core",
   "rstd-std",
@@ -326,8 +352,9 @@ dependencies = [
 
 [[packages]]
 name = "rstd-parse"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "55c0612c0ef5b66c2c0c3b4d1665f1997c304614d98838fcfc69f47a09d899b7"
 dependencies = [
   "rstd-alloc",
   "rstd-core",
@@ -335,24 +362,27 @@ dependencies = [
 
 [[packages]]
 name = "rstd-runtime"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "47afe605a8a2514eb553965ce476a74abb69d2a2380c5a7c02b9671c8cb06322"
 dependencies = [
   "rstd-basic",
 ]
 
 [[packages]]
 name = "rstd-serde"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "5b1b1c062f1e2df9abe21124b5e6c86e97338b4b773909d173fad697a36ee0f8"
 dependencies = [
   "rstd-alloc",
 ]
 
 [[packages]]
 name = "rstd-std"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "7e3996e4a4072d0af24ff4c40aa4f4794ac206cbb5858c91f5e29c38d95aa110"
 dependencies = [
   "rstd-alloc",
   "rstd-core",
@@ -360,8 +390,9 @@ dependencies = [
 
 [[packages]]
 name = "rstd-test"
-version = "0.1.0"
-source = "git+https://github.com/litocpp/rstd.git#fdb99aaa894d76b04032cd301ac82b5ee6e3ec6d"
+version = "0.1.2"
+source = "registry+https://registry.litocpp.org/"
+checksum = "7447dc3df42e70f4b2b6aaa1990095cd4cfef2a72f7b76a3aed797238efe5426"
 dependencies = [
   "rstd-std",
 ]
@@ -374,7 +405,7 @@ source = "git+https://github.com/hypengw/SPIRV-Reflect.git#355785128c1b6ba808e3a
 [[packages]]
 name = "vvk"
 version = "0.1.0"
-source = "git+https://github.com/litocpp/vvk.git#f53d60cc70938d0485802750deeb15d18ba033ea"
+source = "git+https://github.com/litocpp/vvk.git#117626d9bfc6c1de0f2957f7fa42b47935bb6af8"
 dependencies = [
   "rstd-cppstd",
   "rstd-log",
@@ -388,7 +419,7 @@ source = "git+https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.
 [[packages]]
 name = "wavsen"
 version = "0.1.0"
-source = "git+https://github.com/hypengw/wavsen.git#c7cb2b2304b0b0e309c19373ac0722d904ddebc0"
+source = "git+https://github.com/hypengw/wavsen.git#294cf8156e5130122bdfca65e0401aee7a29e6d8"
 dependencies = [
   "rstd-core",
   "rstd-cppstd",

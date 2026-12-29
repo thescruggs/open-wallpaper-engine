@@ -58,6 +58,7 @@ struct Mdl {
             uint32_t id;
             uint32_t start;
             uint32_t size;
+            int32_t  draw_order_offset { 0 };
         };
         Vec<array<float, 2>> part_uv2;
         Vec<uint32_t>        part_uv2_pad;
@@ -125,7 +126,8 @@ public:
     // be wired separately via AddPuppetShaderInfo / AddPuppetMatInfo when the
     // mesh has bone weights.
     static void GenMeshFromMdl(SceneMesh::Submesh& submesh, const Mdl::Mesh& src,
-                               array<float, 2> texcoord_scale = { 1.0f, 1.0f });
+                               array<float, 2> texcoord_scale  = { 1.0f, 1.0f },
+                               array<float, 3> position_offset = {});
 
     // Like GenMeshFromMdl, but the submesh draws only the parts whose `id` is
     // in `clip_part_ids` — used for clipping-mask submeshes that only cover the
@@ -133,6 +135,7 @@ public:
     static void GenMaskSubmeshFromMdl(SceneMesh::Submesh& submesh, const Mdl::Mesh& src,
                                       slice<uint32_t> clip_part_ids,
                                       array<float, 2> texcoord_scale = { 1.0f, 1.0f });
+    static void BindDrawOrder(SceneMesh::Submesh&, const Mdl::Mesh&, Arc<PuppetLayer>);
 };
 
 } // namespace owe

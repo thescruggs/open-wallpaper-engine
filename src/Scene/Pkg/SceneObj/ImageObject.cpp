@@ -69,9 +69,9 @@ void NormalizeLegacyFoliageSwayStrength(MaterialPass& pass) {
     if (value != pass.constantshadervalues.end()) {
         for (float& component : value->second) component *= scale;
     }
-    auto animation = pass.constantshadervalues_animations.find("strength");
-    if (animation != pass.constantshadervalues_animations.end())
-        ScaleAnimCurve(animation->second, scale);
+    auto binding = pass.constantshadervalues_bindings.GetMut("strength"_str);
+    if (binding.is_some() && (**binding).animation.is_some())
+        ScaleAnimCurve(*(**binding).animation, scale);
 }
 
 } // namespace
@@ -148,12 +148,16 @@ bool ImageEffect::FromJson(const owe::Json& json, fs::VFS& vfs, SceneVersion v) 
     owe::GetJsonValue(json, "file", filePath);
     ReadVisibleProperty(json, visible, visible_user);
     visible_user_key = visible_user.name;
-    owe::GetJsonValue(json, "name", name, false);
+    AbsorbAllFieldBindings(json, field_bindings);
     owe::GetJsonValue(json, "username", username, false);
     owe::GetJsonValue(json, "id", id, false);
     auto jEffect = LoadJsonFile(vfs, "/assets/" + filePath);
     if (! jEffect) return false;
     if (! FromFileJson(*jEffect, vfs)) return false;
+    std::string instance_name;
+    owe::GetJsonValue(json, "name", instance_name, false);
+    // SceneScript addresses effects by their authored instance names.
+    if (! instance_name.empty()) name = std::move(instance_name);
 
     if (auto injected_passes = json.get("passes"_str); injected_passes.is_some()) {
         auto array = (*injected_passes)->as_array();
@@ -304,7 +308,7 @@ bool ImageObject::FromJson(const owe::Json& json, fs::VFS& vfs, SceneVersion v) 
     owe::GetJsonValue(json, "name", name, false);
     owe::GetJsonValue(json, "id", id, false);
     owe::GetJsonValue(json, "colorBlendMode", colorBlendMode, false);
-    ReadParallaxDepth(json, parallaxDepth, parallaxDepthAuthored);
+    ReadParallaxDepth(json, parallax);
     if (! fullscreen) {
         owe::GetJsonValue(json, "origin", origin);
         owe::GetJsonValue(json, "angles", angles);
@@ -379,7 +383,7 @@ bool ShapeObject::FromJson(const owe::Json& json, fs::VFS& vfs, SceneVersion v) 
     owe::GetJsonValue(json, "origin", origin);
     owe::GetJsonValue(json, "angles", angles);
     owe::GetJsonValue(json, "scale", scale);
-    ReadParallaxDepth(json, parallaxDepth, parallaxDepthAuthored);
+    ReadParallaxDepth(json, parallax);
 
     ReadImageEffects(json, vfs, v, effects);
 
