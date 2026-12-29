@@ -3,7 +3,7 @@ import QtQuick
 import QtQuick.Controls as Controls
 import org.kde.kirigami as Kirigami
 
-// One placed zone on the Lighting canvas: drawn as its LEDs (a row of dots
+// One placed channel on the Lighting canvas: drawn as its LEDs (a row of dots
 // for a line, a ring for a fan, a key grid for a matrix, a block for a
 // single LED), draggable, resizable from the bottom-right handle, clamped to
 // the frame. The geometry is committed on release only; the page turns it
@@ -17,7 +17,11 @@ import org.kde.kirigami as Kirigami
 // counter-clockwise). The first LED is drawn larger in the positive colour,
 // the second tinted, and a ring carries an arrow from the first LED in its
 // running direction, so "starts at the top, goes clockwise" reads at a
-// glance. A part (strip) of a zone draws only its own LEDs.
+// glance. A part (strip) of a channel draws only its own LEDs.
+//
+// Everything is drawn over arbitrary artwork: LEDs and outlines carry a 1 px
+// halo in the background colour, and their own colour is one that stands out
+// from that halo in any colour scheme (accentColor).
 Item {
     id: item
 
@@ -42,13 +46,16 @@ Item {
     required property var zone
     required property string label
     required property bool connected
+    // LEDs and outlines: a colour that stands out from the background colour
+    // (the halo) in any scheme.
+    required property color accentColor
     required property bool selected
     // The LEDs this placement drives (ledSync.partLedCount: the part's n;
     // 0 when it starts beyond the zone; -1 when the zone is not listed).
     property int partLeds: -1
     // "First LED at the top, then clockwise." (accessible description).
     property string direction: ""
-    // Another strip of the selected zone.
+    // Another strip of the selected channel.
     property bool sibling: false
     // The stored zone name no longer matches the listed zone, or the part
     // starts beyond its LEDs: the worker ignores this placement
@@ -56,6 +63,12 @@ Item {
     property bool stale: false
     // The part reaches past the end of the zone (the worker clamps it).
     property bool clamped: false
+    // Where the label goes: an index into labelCandidates, set by the page,
+    // which keeps labels from overlapping each other. -1 hides it.
+    property int labelSlot: -1
+    // The label is always shown, in full, on top.
+    readonly property bool emphasised: selected || hovered
+    readonly property bool hovered: moveArea.containsMouse
 
     signal selectRequested()
     signal geometryCommitted(real x, real y, real w, real h)
@@ -80,7 +93,6 @@ Item {
     x: Math.max(0, Math.min(frameWidth - width, px * frameWidth + dragDx))
     y: Math.max(0, Math.min(frameHeight - height, py * frameHeight + dragDy))
     z: selected ? 2 : 1
-    opacity: connected ? 1 : 0.55
 
     readonly property int ledCount: partLeds > 0 ? partLeds
         : partLeds === 0 ? 1
@@ -90,13 +102,18 @@ Item {
     readonly property bool lineHorizontal: ledRotation !== 90 && ledRotation !== 270
     // The second LED: between the first LED's colour and the others', so
     // the running direction shows on a line and a ring alike.
-    readonly property color secondColor: Qt.tint(Kirigami.Theme.highlightColor,
-                                                 Qt.alpha(Kirigami.Theme.positiveTextColor, 0.5))
+    readonly property color secondColor: Qt.tint(accentColor, Qt.alpha(Kirigami.Theme.positiveTextColor, 0.5))
+
+    // The label plus what is unusual about the placement, if anything.
+    readonly property string fullLabel: !connected ? qsTr("%1 (not connected)").arg(label)
+        : stale ? qsTr("%1 (no longer matches its channel; ignored)").arg(label)
+        : clamped ? qsTr("%1 (reaches past the end of the channel; shortened)").arg(label) : label
 
     Accessible.role: Accessible.Button
-    Accessible.name: !connected ? qsTr("%1 (not connected)").arg(label)
-        : stale ? qsTr("%1 (no longer matches this zone; ignored)").arg(label)
-        : clamped ? qsTr("%1 (reaches past the end of the zone; shortened)").arg(label) : label
+    Accessible.name: fullLabel
+    Accessible.selectable: true
+    Accessible.selected: selected
+    Accessible.onPressAction: selectRequested()
     Accessible.description: qsTr("At %1 %, %2 % of the frame, %3 % wide and %4 % high. %5")
         .arg(Math.round(px * 100)).arg(Math.round(py * 100))
         .arg(Math.round((placement.w || 0) * 100)).arg(Math.round((placement.h || 0) * 100))
@@ -109,15 +126,31 @@ Item {
         dragDx = 0; dragDy = 0; dragDw = 0; dragDh = 0;
     }
 
+    // Outline halo: 1 px on both sides of the outline.
     Rectangle {
         anchors.fill: parent
+        anchors.margins: -1
+        color: Qt.alpha(Kirigami.Theme.backgroundColor, 0.35)
+        border.width: outline.border.width + 2
+        border.color: Kirigami.Theme.backgroundColor
+        radius: outline.radius > 0 ? outline.radius + 1 : 0
+    }
+    Rectangle {
+        id: outline
+        anchors.fill: parent
         color: Qt.alpha(Kirigami.Theme.highlightColor, item.selected ? 0.3 : 0.15)
-        border.width: item.selected || item.stale ? 2 : 1
+        border.width: item.selected ? 3 : item.stale || item.sibling ? 2 : 1
         border.color: item.stale ? Kirigami.Theme.negativeTextColor
-            : item.selected ? Kirigami.Theme.highlightColor
-            : item.sibling ? Qt.alpha(Kirigami.Theme.highlightColor, 0.8)
-            : Qt.alpha(Kirigami.Theme.textColor, 0.6)
+            : item.selected || item.sibling ? item.accentColor : Kirigami.Theme.textColor
         radius: item.shape === "ring" ? Math.min(width, height) / 2 : 2
+    }
+
+    // Behind an LED (a child with a negative z), 1 px larger all round.
+    component Halo: Rectangle {
+        anchors.fill: parent
+        anchors.margins: -1
+        z: -1
+        color: Kirigami.Theme.backgroundColor
     }
 
     // ---- LED drawing ----------------------------------------------------
@@ -125,6 +158,9 @@ Item {
         id: leds
         anchors.fill: parent
         anchors.margins: Math.min(4, Math.min(item.width, item.height) / 6)
+        // A device that is not connected: its LEDs are dimmed, the label
+        // and icon stay readable.
+        opacity: item.connected ? 1 : 0.5
         readonly property real dot: Math.max(2, Math.min(Kirigami.Units.gridUnit / 2,
             item.shape === "line"
                 ? Math.min((item.lineHorizontal ? width : height) / Math.max(1, lineRepeater.count) * 0.7,
@@ -137,7 +173,10 @@ Item {
             width: parent.width * 0.7
             height: parent.height * 0.7
             radius: 2
-            color: Kirigami.Theme.highlightColor
+            // Artwork stays visible through a large block.
+            color: Qt.alpha(item.accentColor, 0.6)
+            border.width: 2
+            border.color: item.accentColor
         }
 
         // Line: dots along the rotation's axis.
@@ -156,7 +195,8 @@ Item {
                 height: width
                 radius: width / 2
                 color: first ? Kirigami.Theme.positiveTextColor
-                    : second ? item.secondColor : Kirigami.Theme.highlightColor
+                    : second ? item.secondColor : item.accentColor
+                Halo { radius: width / 2 }
                 x: horizontal ? t * (leds.width - leds.dot) + (leds.dot - width) / 2 : (leds.width - width) / 2
                 y: horizontal ? (leds.height - height) / 2 : t * (leds.height - leds.dot) + (leds.dot - height) / 2
             }
@@ -177,9 +217,8 @@ Item {
                 height: width
                 radius: width / 2
                 color: first ? Kirigami.Theme.positiveTextColor
-                    : index === 1 ? item.secondColor : Kirigami.Theme.highlightColor
-                border.width: first ? 1 : 0
-                border.color: Kirigami.Theme.backgroundColor
+                    : index === 1 ? item.secondColor : item.accentColor
+                Halo { radius: width / 2 }
                 x: leds.width / 2 + Math.cos(angle) * (leds.width - leds.dot) / 2 - width / 2
                 y: leds.height / 2 + Math.sin(angle) * (leds.height - leds.dot) / 2 - height / 2
             }
@@ -195,7 +234,8 @@ Item {
             readonly property real sweep: (item.ledReverse ? -1 : 1)
                 * Math.min(Math.PI / 2, Math.max(Math.PI / 6, 2 * Math.PI / Math.max(1, ringRepeater.count) * 2))
             readonly property color strokeColor: Kirigami.Theme.positiveTextColor
-            readonly property var paintKey: [width, height, startAngle, sweep, leds.dot, visible, strokeColor]
+            readonly property color haloColor: Kirigami.Theme.backgroundColor
+            readonly property var paintKey: [width, height, startAngle, sweep, leds.dot, visible, strokeColor, haloColor]
             onPaintKeyChanged: requestPaint()
             Accessible.ignored: true
             onPaint: {
@@ -208,10 +248,12 @@ Item {
                 const rx = Math.max(1, (width - leds.dot) / 2 - leds.dot * 1.4);
                 const ry = Math.max(1, (height - leds.dot) / 2 - leds.dot * 1.4);
                 const point = t => [cx + Math.cos(t) * rx, cy + Math.sin(t) * ry];
-                ctx.strokeStyle = strokeColor;
+                const thickness = Math.max(1.5, leds.dot / 3);
+                ctx.strokeStyle = haloColor;
                 ctx.fillStyle = strokeColor;
-                ctx.lineWidth = Math.max(1.5, leds.dot / 3);
+                ctx.lineWidth = thickness + 2;
                 ctx.lineCap = "round";
+                ctx.lineJoin = "round";
                 ctx.beginPath();
                 const steps = 16;
                 for (let i = 0; i <= steps; ++i) {
@@ -221,6 +263,9 @@ Item {
                     else
                         ctx.lineTo(x, y);
                 }
+                ctx.stroke();
+                ctx.strokeStyle = strokeColor;
+                ctx.lineWidth = thickness;
                 ctx.stroke();
                 // Arrowhead along the tangent at the end.
                 const end = startAngle + sweep;
@@ -237,10 +282,19 @@ Item {
                 ctx.lineTo(tx - dx * head * 0.6 - dy * head * 0.6, ty - dy * head * 0.6 + dx * head * 0.6);
                 ctx.lineTo(tx - dx * head * 0.6 + dy * head * 0.6, ty - dy * head * 0.6 - dx * head * 0.6);
                 ctx.closePath();
+                ctx.strokeStyle = haloColor;
+                ctx.lineWidth = 2;
+                ctx.stroke();
                 ctx.fill();
             }
         }
 
+        Rectangle {
+            visible: matrixGrid.visible
+            anchors.fill: matrixGrid
+            anchors.margins: -1
+            color: Qt.alpha(Kirigami.Theme.backgroundColor, 0.6)
+        }
         // Matrix: the key grid, columns and rows swapped at 90°/270°.
         Grid {
             id: matrixGrid
@@ -262,52 +316,108 @@ Item {
                     width: matrixGrid.cell
                     height: matrixGrid.cell
                     radius: 1
-                    color: Qt.alpha(Kirigami.Theme.highlightColor, 0.8)
+                    color: Qt.alpha(item.accentColor, 0.75)
                 }
             }
         }
     }
 
-    // The label: in the middle of a ring (clear of its first-LED marker),
-    // in the top-left corner of a roomy rectangle, and outside a thin
-    // strip (above/below a horizontal one, beside a vertical one) so it
-    // never hides the first LED.
+    // Rectangles the label may take, best first, in canvas coordinates: in
+    // the middle of a ring (clear of its first-LED marker), in the top-left
+    // corner of a roomy rectangle, else beside the item (above/below a wide
+    // one, right/left of a tall one) so it never hides the first LED. The
+    // page picks one (labelSlot).
+    readonly property var labelCandidates: {
+        const unit = Kirigami.Units.gridUnit;
+        const h = nameLabel.implicitHeight;
+        const full = Math.min(nameLabel.implicitWidth, frameWidth);
+        const clampX = (left, w) => Math.max(0, Math.min(frameWidth - w, left));
+        const out = [];
+        const add = (left, top, w) => {
+            if (left >= 0 && top >= 0 && left + w <= frameWidth + 0.5 && top + h <= frameHeight + 0.5)
+                out.push(Qt.rect(left, top, w, h));
+        };
+        const thickness = lineHorizontal ? height : width;
+        if (shape === "ring") {
+            if (height >= unit * 2 && width >= unit * 3) {
+                const w = emphasised ? full : Math.min(full, width * 0.6);
+                add(clampX(x + (width - w) / 2, w), y + (height - h) / 2, w);
+            }
+        } else if (width >= unit * 3 && height >= h + 4 && (shape !== "line" || thickness >= unit * 2.5)) {
+            const w = emphasised ? full : Math.min(full, width - 4);
+            add(clampX(x + 2, w), y + 2, w);
+        }
+        const outside = emphasised ? full : Math.min(full, unit * 9);
+        const above = () => add(clampX(x, outside), y - h - 2, outside);
+        const below = () => add(clampX(x, outside), y + height + 2, outside);
+        const right = () => add(x + width + 2, clampY(y + 2, h), outside);
+        const left = () => add(x - outside - 2, clampY(y + 2, h), outside);
+        const sides = width >= height ? [above, below, right, left] : [right, left, above, below];
+        for (const side of sides)
+            side();
+        // An item that fills the frame: over its corner.
+        if (out.length === 0)
+            out.push(Qt.rect(clampX(x + 2, outside), clampY(y + 2, h), outside, h));
+        return out;
+    }
+    // Around the first-LED marker, in canvas coordinates: other items'
+    // labels keep clear of it where they can.
+    readonly property rect markerRect: {
+        const size = leds.dot * 1.6 + 4;
+        let cx = 0.5, cy = 0.5;
+        if (shape === "line") {
+            const t = firstAtEnd ? 1 : 0;
+            cx = lineHorizontal ? t : 0.5;
+            cy = lineHorizontal ? 0.5 : t;
+        } else if (shape === "ring") {
+            const angle = (ledRotation - 90) * Math.PI / 180;
+            cx = 0.5 + Math.cos(angle) / 2;
+            cy = 0.5 + Math.sin(angle) / 2;
+        } else {
+            return Qt.rect(0, 0, 0, 0);
+        }
+        return Qt.rect(x + leds.x + cx * (leds.width - leds.dot) + leds.dot / 2 - size / 2,
+                       y + leds.y + cy * (leds.height - leds.dot) + leds.dot / 2 - size / 2, size, size);
+    }
+    function clampY(top: real, h: real): real {
+        return Math.max(0, Math.min(frameHeight - h, top));
+    }
+
+    // The label lives beside the items on the canvas, not inside this one:
+    // no other item's rectangle covers it.
     Controls.Label {
         id: nameLabel
-        readonly property bool centred: item.shape === "ring"
-            && item.height >= Kirigami.Units.gridUnit * 2 && item.width >= Kirigami.Units.gridUnit * 3
-        readonly property bool inside: centred
-            || (item.shape !== "ring" && item.shape !== "line"
-                && item.height >= Kirigami.Units.gridUnit * 1.2 && item.width >= Kirigami.Units.gridUnit * 3)
-            || (item.shape === "line" && item.width >= Kirigami.Units.gridUnit * 3
-                && (item.lineHorizontal ? item.height : item.width) >= Kirigami.Units.gridUnit * 2.5)
-        readonly property bool wide: item.width >= item.height
-        readonly property real maxOutside: Kirigami.Units.gridUnit * 9
-        width: inside ? Math.min(implicitWidth, item.width - (centred ? item.width * 0.4 : 4))
-                      : Math.min(implicitWidth, maxOutside)
-        x: centred ? (item.width - width) / 2
-            : inside || wide ? (inside ? 2 : Math.min(0, item.frameWidth - item.x - width))
-            : item.x + item.width + 2 + width <= item.frameWidth ? item.width + 2 : -width - 2
-        y: centred ? (item.height - height) / 2
-            : inside || !wide ? 2
-            : item.y >= height + 2 ? -height - 2 : item.height + 2
-        z: 3
-        text: item.label
+        objectName: "placementLabel"
+        parent: item.parent
+        readonly property rect place: item.labelSlot >= 0 && item.labelSlot < item.labelCandidates.length
+            ? item.labelCandidates[item.labelSlot] : Qt.rect(0, 0, 0, 0)
+        visible: item.visible && item.labelSlot >= 0
+        x: place.x
+        y: place.y
+        width: place.width
+        z: item.selected ? 5 : item.hovered ? 4 : 3
+        leftPadding: 3
+        rightPadding: 3
+        text: item.emphasised ? item.fullLabel : item.label
+        textFormat: Text.PlainText
         elide: Text.ElideRight
         font: Kirigami.Theme.smallFont
         Accessible.ignored: true
         background: Rectangle {
-            color: Qt.alpha(Kirigami.Theme.backgroundColor, 0.75)
+            color: Qt.alpha(Kirigami.Theme.backgroundColor, item.emphasised ? 1 : 0.85)
+            border.width: item.emphasised ? 1 : 0
+            border.color: item.accentColor
             radius: 2
         }
     }
 
-    // Stale (warning) or clamped (mild hint): also said in text
-    // (accessible name, selected-zone panel).
+    // Stale (warning), not connected or clamped (mild hint): also said in
+    // text (the hovered or selected label, the accessible name, the
+    // selected channel's properties).
     Kirigami.Icon {
-        visible: (item.stale || item.clamped) && item.width >= Kirigami.Units.iconSizes.small
+        visible: (item.stale || item.clamped || !item.connected) && item.width >= Kirigami.Units.iconSizes.small
             && item.height >= Kirigami.Units.iconSizes.small
-        source: item.stale ? "emblem-warning" : "dialog-information"
+        source: !item.connected ? "network-disconnect" : item.stale ? "emblem-warning" : "dialog-information"
         width: Kirigami.Units.iconSizes.small
         height: width
         anchors.right: parent.right
@@ -316,10 +426,17 @@ Item {
         Accessible.ignored: true
     }
 
-    // Move.
+    // Pointer targets are at least this large, however small the item.
+    readonly property real minTarget: Math.max(24, Kirigami.Units.gridUnit * 1.5)
+
+    // Move. Grown evenly around a tiny item.
     MouseArea {
         id: moveArea
         anchors.fill: parent
+        anchors.leftMargin: -Math.max(0, item.minTarget - item.width) / 2
+        anchors.rightMargin: anchors.leftMargin
+        anchors.topMargin: -Math.max(0, item.minTarget - item.height) / 2
+        anchors.bottomMargin: anchors.topMargin
         cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
         hoverEnabled: true
         property point start
@@ -336,42 +453,41 @@ Item {
         }
         onReleased: item.commit()
         onCanceled: { item.dragDx = 0; item.dragDy = 0; }
-
-        Controls.ToolTip.visible: containsMouse && !pressed
-        Controls.ToolTip.text: item.Accessible.name
-        Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
     }
 
-    // Resize from the bottom-right corner.
-    Rectangle {
-        id: handle
+    // Resize from the bottom-right corner: the hit area is centred on the
+    // corner and reaches outside the item. Inside it takes at most a third
+    // of a small item, so the item itself can still be dragged.
+    MouseArea {
+        id: resizeArea
+        objectName: "resizeHandle"
         visible: item.selected
-        width: Kirigami.Units.gridUnit * 0.75
-        height: width
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        color: Kirigami.Theme.highlightColor
-        border.color: Kirigami.Theme.highlightedTextColor
-        Accessible.ignored: true
+        width: item.minTarget
+        height: item.minTarget
+        x: item.width - Math.min(width / 2, item.width / 3)
+        y: item.height - Math.min(height / 2, item.height / 3)
+        cursorShape: Qt.SizeFDiagCursor
+        property point start
+        onPressed: function(mouse) {
+            start = mapToItem(item.parent, mouse.x, mouse.y);
+        }
+        onPositionChanged: function(mouse) {
+            if (!pressed)
+                return;
+            const now = mapToItem(item.parent, mouse.x, mouse.y);
+            item.dragDw = now.x - start.x;
+            item.dragDh = now.y - start.y;
+        }
+        onReleased: item.commit()
+        onCanceled: { item.dragDw = 0; item.dragDh = 0; }
 
-        MouseArea {
-            id: resizeArea
-            anchors.fill: parent
-            anchors.margins: -Kirigami.Units.smallSpacing
-            cursorShape: Qt.SizeFDiagCursor
-            property point start
-            onPressed: function(mouse) {
-                start = mapToItem(item.parent, mouse.x, mouse.y);
-            }
-            onPositionChanged: function(mouse) {
-                if (!pressed)
-                    return;
-                const now = mapToItem(item.parent, mouse.x, mouse.y);
-                item.dragDw = now.x - start.x;
-                item.dragDh = now.y - start.y;
-            }
-            onReleased: item.commit()
-            onCanceled: { item.dragDw = 0; item.dragDh = 0; }
+        Rectangle {
+            anchors.centerIn: parent
+            width: Kirigami.Units.gridUnit * 0.75
+            height: width
+            color: item.accentColor
+            border.color: Kirigami.Theme.backgroundColor
+            Accessible.ignored: true
         }
     }
 }
