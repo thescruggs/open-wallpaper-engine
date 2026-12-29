@@ -15,31 +15,51 @@ import org.kde.kwe
 // implicit directory import does not cover them: without this explicit
 // import every type-based enum read is a ReferenceError at runtime.
 
-// One gallery destination: the Installed view shows every indexed item, the
-// Workshop view shows only subscribed items (installed, downloading, or
-// awaiting download). Both share the card and details components.
+// One gallery destination: the Library shows every indexed item, the
+// Workshop's Subscribed view only subscribed items (installed, downloading,
+// or awaiting download). Both share the card and details components.
 Kirigami.Page {
     id: galleryPage
 
     required property var filterModel
     required property bool workshopView
-    required property string emptyExplanation
+    // Wide window: the details of the selected wallpaper sit beside the
+    // grid. Otherwise the window shows them as a page of their own.
+    required property bool detailsBeside
 
-    signal createPlaylistRequested()
+    // The user is done choosing the playlist's wallpapers.
+    signal editingFinished(string playlistName)
+    // The empty Subscribed view sends people to the Workshop browser.
+    signal browseRequested()
 
-    // Playlist edit mode: cards show a checkbox and a click toggles
-    // membership in the selected playlist. `playlistMembers` is the
-    // reactive copy of the playlist's entries the cards bind to.
+    // Playlist edit mode: cards show a checkbox and activating one toggles
+    // membership in `currentPlaylist`. Entered only through beginEditing().
+    // `playlistMembers` is the reactive copy of the playlist's entries the
+    // cards bind to.
     property bool playlistEditMode: false
-    readonly property string currentPlaylist: playlistSelector.currentText
+    property string currentPlaylist: ""
     property var playlistMembers: ({})
     property int playlistCount: 0
-    // Shift-click applies the state the last plain click produced to every
-    // shown card between the two.
+    // Extending a range applies the state the last plain activation produced
+    // to every shown card between the two.
     property string rangeAnchorId: ""
     property bool rangeAnchorAdded: true
 
+    readonly property bool scanning: catalogClient.state === CatalogClient.Loading
+    readonly property bool filtersActive: filterModel.searchText.trim() !== ""
+        || filterModel.kindFilter !== "all" || filterModel.favoritesOnly
+        || filterModel.playlistFilter !== "all"
+    // Everything this view could show, before search and filters.
+    readonly property int viewTotal: workshopView
+        ? catalogStats.subscribedCount + catalogStats.missingCount + catalogStats.downloadingCount
+        : catalogStats.totalCount
+
     function syncPlaylist() {
+        if (currentPlaylist !== "" && playlistController.names.indexOf(currentPlaylist) < 0) {
+            // Deleted by another client while it was being edited.
+            stopEditing()
+            return
+        }
         const entries = currentPlaylist !== "" ? playlistController.entries(currentPlaylist) : []
         const members = {}
         for (const id of entries)
@@ -47,10 +67,6 @@ Kirigami.Page {
         playlistMembers = members
         playlistCount = entries.length
         filterModel.playlistIds = entries
-        if (currentPlaylist === "") {
-            playlistEditMode = false
-            filterModel.playlistFilter = "all"
-        }
     }
 
     function togglePlaylist(workshopId, extendRange) {
@@ -75,23 +91,53 @@ Kirigami.Page {
             playlistController.removeMany(currentPlaylist, [workshopId])
     }
 
-    // Called after "New playlist": select it and go straight to choosing
-    // its wallpapers.
+    // Choose the wallpapers of an existing playlist (Playlists page, or
+    // right after creating one).
     function beginEditing(name) {
-        const index = playlistController.names.indexOf(name)
-        if (index < 0)
+        if (playlistController.names.indexOf(name) < 0)
             return
-        playlistSelector.currentIndex = index
-        syncPlaylist()
+        clearSelection()
+        rangeAnchorId = ""
         filterModel.playlistFilter = "all"
+        currentPlaylist = name
+        syncPlaylist()
         playlistEditMode = true
+        Qt.callLater(focusGrid)
     }
 
-    onCurrentPlaylistChanged: {
+    function stopEditing() {
+        playlistEditMode = false
+        currentPlaylist = ""
         rangeAnchorId = ""
+        // No control for this filter exists outside edit mode.
+        filterModel.playlistFilter = "all"
         syncPlaylist()
     }
-    onPlaylistEditModeChanged: rangeAnchorId = ""
+
+    function finishEditing() {
+        const name = currentPlaylist
+        stopEditing()
+        editingFinished(name)
+    }
+
+    function clearFilters() {
+        searchField.clear()
+        typeBox.currentIndex = 0
+        filterModel.favoritesOnly = false
+        filterModel.playlistFilter = "all"
+        // The button that called this has just disappeared.
+        Qt.callLater(focusGrid)
+    }
+
+    function clearSelection() {
+        WallpaperSelection.clear()
+    }
+
+    function focusGrid() {
+        if (galleryPage.visible)
+            grid.forceActiveFocus(Qt.OtherFocusReason)
+    }
+
     Component.onCompleted: syncPlaylist()
 
     Connections {
@@ -102,125 +148,119 @@ Kirigami.Page {
     Shortcut {
         sequences: [StandardKey.Cancel]
         enabled: galleryPage.playlistEditMode && galleryPage.visible
-        onActivated: galleryPage.playlistEditMode = false
+        onActivated: galleryPage.finishEditing()
     }
 
     padding: 0
 
     header: Controls.ToolBar {
-        contentItem: RowLayout {
-            spacing: Kirigami.Units.smallSpacing
+        id: toolBar
+        contentItem: GridLayout {
+            // The search field gets its own row as soon as the other
+            // controls would squeeze it (narrow window, large text).
+            readonly property bool stacked: toolBar.availableWidth
+                < filterRow.implicitWidth + columnSpacing + Kirigami.Units.gridUnit * 14
+            columns: stacked ? 1 : 2
+            columnSpacing: Kirigami.Units.smallSpacing
+            rowSpacing: Kirigami.Units.smallSpacing
 
             Kirigami.SearchField {
+                id: searchField
                 Layout.fillWidth: true
-                Layout.maximumWidth: Kirigami.Units.gridUnit * 28
+                Layout.maximumWidth: parent.stacked ? -1 : Kirigami.Units.gridUnit * 28
                 placeholderText: qsTr("Search title or Workshop ID…")
                 Accessible.name: qsTr("Search wallpapers")
                 onTextChanged: galleryPage.filterModel.searchText = text
             }
 
-            Controls.ComboBox {
-                textRole: "label"
-                valueRole: "value"
-                Accessible.name: qsTr("Filter by wallpaper type")
-                model: [
-                    { label: qsTr("All types"), value: "all" },
-                    { label: qsTr("Scenes"), value: "scene" },
-                    { label: qsTr("Videos"), value: "video" },
-                    { label: qsTr("Web"), value: "web" },
-                    { label: qsTr("Unknown"), value: "unknown" },
-                    { label: qsTr("Invalid"), value: "invalid" }
-                ]
-                onCurrentValueChanged: galleryPage.filterModel.kindFilter = currentValue
-            }
+            RowLayout {
+                id: filterRow
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
 
-            Controls.ComboBox {
-                textRole: "label"
-                valueRole: "value"
-                Accessible.name: qsTr("Sort wallpapers")
-                model: [
-                    { label: qsTr("Title"), value: "title" },
-                    { label: qsTr("Type"), value: "kind" }
-                ]
-                onCurrentValueChanged: galleryPage.filterModel.sortMode = currentValue
-            }
+                Controls.ComboBox {
+                    id: typeBox
+                    textRole: "label"
+                    valueRole: "value"
+                    Accessible.name: qsTr("Wallpaper type: %1").arg(displayText)
+                    model: [
+                        { label: qsTr("All types"), value: "all" },
+                        { label: qsTr("Scenes"), value: "scene" },
+                        { label: qsTr("Videos"), value: "video" },
+                        { label: qsTr("Web"), value: "web" },
+                        { label: qsTr("Unknown"), value: "unknown" },
+                        { label: qsTr("Invalid"), value: "invalid" }
+                    ]
+                    onCurrentValueChanged: galleryPage.filterModel.kindFilter = currentValue
+                }
 
-            Controls.ComboBox {
-                id: playlistSelector
-                visible: playlistController.names.length > 0
-                model: playlistController.names
-                Accessible.name: qsTr("Select playlist")
-            }
-            Controls.ToolButton {
-                text: qsTr("New playlist")
-                icon.name: "list-add-symbolic"
-                onClicked: galleryPage.createPlaylistRequested()
-            }
-            Controls.Label {
-                visible: playlistSelector.currentText !== ""
-                text: qsTr("%1 items").arg(galleryPage.playlistCount)
-                opacity: 0.75
-            }
-            Controls.ToolButton {
-                visible: playlistSelector.currentText !== ""
-                // Not `checkable`: a user toggle would break the binding and
-                // the Done button in the selection bar could not reset it.
-                checked: galleryPage.playlistEditMode
-                text: checked ? qsTr("Done") : qsTr("Edit playlist")
-                icon.name: checked ? "dialog-ok-apply-symbolic" : "document-edit-symbolic"
-                display: Controls.AbstractButton.TextBesideIcon
-                Accessible.name: checked ? qsTr("Finish editing the playlist")
-                                         : qsTr("Choose the wallpapers in the selected playlist")
-                onClicked: galleryPage.playlistEditMode = !galleryPage.playlistEditMode
-            }
-            Controls.ToolButton {
-                visible: playlistSelector.currentText !== ""
-                // Cycles all -> in playlist -> not in playlist -> all.
-                readonly property string mode: galleryPage.filterModel.playlistFilter
-                checked: mode !== "all"
-                text: mode === "in" ? qsTr("In playlist")
-                    : mode === "out" ? qsTr("Not in playlist")
-                    : qsTr("All wallpapers")
-                icon.name: "view-filter-symbolic"
-                display: Controls.AbstractButton.TextBesideIcon
-                Accessible.name: mode === "in" ? qsTr("Showing only wallpapers in the selected playlist; activate to show those not in it")
-                    : mode === "out" ? qsTr("Showing only wallpapers not in the selected playlist; activate to show all")
-                    : qsTr("Showing all wallpapers; activate to show only those in the selected playlist")
-                Controls.ToolTip.visible: hovered
-                Controls.ToolTip.text: Accessible.name
-                onClicked: galleryPage.filterModel.playlistFilter = mode === "all" ? "in" : mode === "in" ? "out" : "all"
-            }
+                Controls.ComboBox {
+                    textRole: "label"
+                    valueRole: "value"
+                    // The closed box says what it does, not only its value.
+                    displayText: qsTr("Sort: %1").arg(currentText)
+                    implicitContentWidthPolicy: Controls.ComboBox.ContentItemImplicitWidth
+                    Accessible.name: displayText
+                    model: [
+                        { label: qsTr("Title"), value: "title" },
+                        { label: qsTr("Type"), value: "kind" }
+                    ]
+                    onCurrentValueChanged: galleryPage.filterModel.sortMode = currentValue
+                }
 
-            Controls.ToolButton {
-                text: galleryPage.filterModel.favoritesOnly ? qsTr("All") : qsTr("Favorites")
-                icon.name: galleryPage.filterModel.favoritesOnly ? "view-list-symbolic" : "starred-symbolic"
-                display: Controls.AbstractButton.TextBesideIcon
-                Accessible.name: galleryPage.filterModel.favoritesOnly ? qsTr("Show all wallpapers") : qsTr("Show favorite wallpapers")
-                onClicked: galleryPage.filterModel.favoritesOnly = !galleryPage.filterModel.favoritesOnly
-            }
+                Controls.ToolButton {
+                    text: qsTr("Favorites")
+                    icon.name: "starred-symbolic"
+                    display: Controls.AbstractButton.TextBesideIcon
+                    checkable: true
+                    checked: galleryPage.filterModel.favoritesOnly
+                    Accessible.description: qsTr("Show only favorite wallpapers")
+                    onToggled: galleryPage.filterModel.favoritesOnly = checked
+                }
 
-            Controls.ToolButton {
-                text: qsTr("Rescan")
-                icon.name: "view-refresh-symbolic"
-                display: Controls.AbstractButton.TextBesideIcon
-                enabled: catalogClient.state !== CatalogClient.Loading
-                Accessible.name: qsTr("Rescan Steam Workshop folders")
-                onClicked: catalogClient.rescan()
-            }
+                Item { Layout.fillWidth: true }
 
-            Controls.ToolButton {
-                readonly property bool inSafeMode: packageInstaller.state === PackageInstaller.SafeMode
-                text: inSafeMode
-                    ? qsTr("Leave safe mode") : qsTr("Safe mode")
-                icon.name: inSafeMode
-                    ? "dialog-ok-apply-symbolic" : "security-high-symbolic"
-                display: Controls.AbstractButton.TextBesideIcon
-                enabled: (packageInstaller.state === PackageInstaller.Installed
-                        && packageInstaller.userPackagePresent)
-                    || inSafeMode
-                Accessible.name: text
-                onClicked: inSafeMode
-                    ? packageInstaller.leaveSafeMode() : packageInstaller.enterSafeMode()
+                IconButton {
+                    id: moreButton
+                    text: qsTr("More")
+                    icon.name: "overflow-menu-symbolic"
+                    down: pressed || moreMenu.visible
+                    Accessible.role: Accessible.ButtonMenu
+                    onClicked: moreMenu.popup(moreButton, 0, moreButton.height)
+
+                    Controls.Menu {
+                        id: moreMenu
+
+                        Controls.MenuItem {
+                            text: qsTr("Rescan")
+                            icon.name: "view-refresh-symbolic"
+                            enabled: !galleryPage.scanning
+                            Accessible.description: qsTr("Look for new, changed and removed wallpapers in the Steam Workshop folders")
+                            onTriggered: catalogClient.rescan()
+                        }
+                        Controls.MenuItem {
+                            text: qsTr("Recent Changes…")
+                            icon.name: "view-history-symbolic"
+                            visible: catalogClient.changeHistory.length > 0
+                            height: visible ? implicitHeight : 0
+                            onTriggered: historyDialog.open()
+                        }
+                        Controls.MenuItem {
+                            readonly property bool inSafeMode: packageInstaller.state === PackageInstaller.SafeMode
+                            text: inSafeMode ? qsTr("Leave Safe Mode") : qsTr("Safe Mode")
+                            icon.name: "security-high-symbolic"
+                            // Only a package in the user's own folder can be
+                            // switched off, so there is nothing to offer for
+                            // a system-wide one.
+                            visible: inSafeMode
+                                || (packageInstaller.state === PackageInstaller.Installed
+                                    && packageInstaller.userPackagePresent)
+                            height: visible ? implicitHeight : 0
+                            onTriggered: inSafeMode
+                                ? packageInstaller.leaveSafeMode() : packageInstaller.enterSafeMode()
+                        }
+                    }
+                }
             }
         }
     }
@@ -233,39 +273,88 @@ Kirigami.Page {
             Layout.fillWidth: true
             visible: galleryPage.playlistEditMode
             Accessible.name: qsTr("Playlist selection")
-            contentItem: RowLayout {
+            contentItem: ColumnLayout {
                 spacing: Kirigami.Units.smallSpacing
-                Kirigami.Icon {
-                    source: "document-edit-symbolic"
-                    implicitWidth: Kirigami.Units.iconSizes.smallMedium
-                    implicitHeight: implicitWidth
-                }
-                Controls.Label {
+
+                RowLayout {
                     Layout.fillWidth: true
-                    elide: Text.ElideRight
-                    textFormat: Text.PlainText
-                    text: qsTr("Editing “%1” · %2 in playlist. Click a wallpaper to add or remove it; Shift-click to do the same for a range.")
-                        .arg(galleryPage.currentPlaylist).arg(galleryPage.playlistCount)
+                    spacing: Kirigami.Units.smallSpacing
+                    Kirigami.Icon {
+                        source: "document-edit-symbolic"
+                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
+                        implicitHeight: implicitWidth
+                        Accessible.ignored: true
+                    }
+                    Controls.Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        textFormat: Text.PlainText
+                        text: qsTr("Choosing wallpapers for “%1”: %2 in the playlist")
+                            .arg(galleryPage.currentPlaylist).arg(galleryPage.playlistCount)
+                    }
+                    Controls.Button {
+                        text: qsTr("Done")
+                        icon.name: "dialog-ok-apply-symbolic"
+                        highlighted: true
+                        // The desktop style draws the accent from this, not from `highlighted`.
+                        Accessible.defaultButton: true
+                        Accessible.description: qsTr("Finish and return to the playlist")
+                        onClicked: galleryPage.finishEditing()
+                    }
                 }
-                Controls.ToolButton {
-                    text: qsTr("Select all")
-                    icon.name: "edit-select-all-symbolic"
-                    display: Controls.AbstractButton.TextBesideIcon
-                    enabled: galleryPage.filterModel.count > 0
-                    Accessible.name: qsTr("Add every wallpaper shown to the playlist")
-                    Controls.ToolTip.visible: hovered
-                    Controls.ToolTip.text: Accessible.name
-                    onClicked: playlistController.addMany(galleryPage.currentPlaylist, galleryPage.filterModel.selectableIds())
-                }
-                Controls.ToolButton {
-                    text: qsTr("Deselect all")
-                    icon.name: "edit-select-none-symbolic"
-                    display: Controls.AbstractButton.TextBesideIcon
-                    enabled: galleryPage.filterModel.count > 0 && galleryPage.playlistCount > 0
-                    Accessible.name: qsTr("Remove every wallpaper shown from the playlist")
-                    Controls.ToolTip.visible: hovered
-                    Controls.ToolTip.text: Accessible.name
-                    onClicked: playlistController.removeMany(galleryPage.currentPlaylist, galleryPage.filterModel.selectableIds())
+
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.largeSpacing
+
+                    Row {
+                        spacing: Kirigami.Units.smallSpacing
+                        Controls.ToolButton {
+                            id: selectAllButton
+                            text: qsTr("Select All")
+                            icon.name: "edit-select-all-symbolic"
+                            display: Controls.AbstractButton.TextBesideIcon
+                            enabled: galleryPage.filterModel.count > 0
+                            Accessible.description: qsTr("Add every wallpaper shown to the playlist")
+                            Controls.ToolTip.visible: hovered || visualFocus
+                            Controls.ToolTip.text: Accessible.description
+                            onClicked: playlistController.addMany(galleryPage.currentPlaylist, galleryPage.filterModel.selectableIds())
+                        }
+                        Controls.ToolButton {
+                            text: qsTr("Deselect All")
+                            icon.name: "edit-select-none-symbolic"
+                            display: Controls.AbstractButton.TextBesideIcon
+                            enabled: galleryPage.filterModel.count > 0 && galleryPage.playlistCount > 0
+                            Accessible.description: qsTr("Remove every wallpaper shown from the playlist")
+                            Controls.ToolTip.visible: hovered || visualFocus
+                            Controls.ToolTip.text: Accessible.description
+                            onClicked: playlistController.removeMany(galleryPage.currentPlaylist, galleryPage.filterModel.selectableIds())
+                        }
+                    }
+                    Controls.ButtonGroup { id: membershipGroup }
+                    Row {
+                        spacing: Kirigami.Units.smallSpacing
+                        Repeater {
+                            model: [
+                                { label: qsTr("All"), value: "all" },
+                                { label: qsTr("In Playlist"), value: "in" },
+                                { label: qsTr("Not in Playlist"), value: "out" }
+                            ]
+                            delegate: Controls.ToolButton {
+                                required property var modelData
+                                text: modelData.label
+                                checkable: true
+                                implicitHeight: selectAllButton.implicitHeight
+                                checked: galleryPage.filterModel.playlistFilter === modelData.value
+                                Controls.ButtonGroup.group: membershipGroup
+                                Accessible.role: Accessible.RadioButton
+                                onToggled: {
+                                    if (checked)
+                                        galleryPage.filterModel.playlistFilter = modelData.value
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -286,7 +375,7 @@ Kirigami.Page {
                     onTriggered: catalogClient.refresh()
                 },
                 Kirigami.Action {
-                    text: qsTr("Start service")
+                    text: qsTr("Start Service")
                     icon.name: "system-run-symbolic"
                     // Belt-and-braces: whenever the daemon is not known to
                     // be up, the catalog error offers the activation action
@@ -314,7 +403,7 @@ Kirigami.Page {
             text: daemonActivator.message
             actions: [
                 Kirigami.Action {
-                    text: qsTr("Start service")
+                    text: qsTr("Start Service")
                     icon.name: "system-run-symbolic"
                     onTriggered: daemonActivator.activate()
                 }
@@ -328,116 +417,34 @@ Kirigami.Page {
             text: playlistController.errorMessage
         }
 
-        Controls.Frame {
-            Layout.fillWidth: true
-            visible: playlistSelector.currentText !== ""
-            Accessible.name: qsTr("Selected playlist playback settings")
-
-            contentItem: ColumnLayout {
-                spacing: Kirigami.Units.smallSpacing
-
-                PlaylistPanel {
-                    Layout.fillWidth: true
-                    playlistName: playlistSelector.currentText
-                }
-
-                Flow {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: childrenRect.height
-                    spacing: Kirigami.Units.largeSpacing
-
-                    Controls.Label {
-                        text: qsTr("Playlist settings")
-                        font.bold: true
-                    }
-                    Controls.CheckBox {
-                        text: qsTr("Shuffle")
-                        checked: playlistController.shuffle(playlistSelector.currentText)
-                        Accessible.name: qsTr("Shuffle selected playlist")
-                        onToggled: playlistController.setShuffle(playlistSelector.currentText, checked)
-                    }
-                    Controls.CheckBox {
-                        text: qsTr("Repeat")
-                        checked: playlistController.repeat(playlistSelector.currentText)
-                        Accessible.name: qsTr("Repeat selected playlist")
-                        onToggled: playlistController.setRepeat(playlistSelector.currentText, checked)
-                    }
-                    Controls.Label { text: qsTr("Duration") }
-                    Controls.SpinBox {
-                        id: playlistDuration
-                        from: 10
-                        to: 86400
-                        stepSize: 10
-                        value: playlistController.durationSeconds(playlistSelector.currentText)
-                        editable: true
-                        Accessible.name: qsTr("Wallpaper duration in seconds")
-                        Accessible.description: qsTr("Time before the playlist selects the next available wallpaper")
-                        onValueModified: playlistController.setDurationSeconds(playlistSelector.currentText, value)
-                    }
-                    Controls.Label { text: qsTr("seconds") }
-                    Controls.ComboBox {
-                        id: playlistTransition
-                        textRole: "label"
-                        valueRole: "value"
-                        model: [
-                            { label: qsTr("No transition"), value: "none" },
-                            { label: qsTr("Crossfade"), value: "crossfade" }
-                        ]
-                        currentIndex: playlistController.transition(playlistSelector.currentText) === "crossfade" ? 1 : 0
-                        Accessible.name: qsTr("Playlist transition")
-                        onActivated: playlistController.setTransition(playlistSelector.currentText, currentValue)
-                    }
-                    Controls.SpinBox {
-                        from: 0
-                        to: 10
-                        value: playlistController.transitionSeconds(playlistSelector.currentText)
-                        enabled: playlistTransition.currentValue === "crossfade"
-                        Accessible.name: qsTr("Transition duration in seconds")
-                        onValueModified: playlistController.setTransitionSeconds(playlistSelector.currentText, value)
-                    }
-                }
-                Controls.Label {
-                    // Single-wallpaper display assignment exists since BETA_M4b
-                    // (the details pane Apply flow); playlist-to-display
-                    // assignment is a later milestone.
-                    text: qsTr("Playlist display assignment arrives in a later milestone")
-                    opacity: 0.7
-                }
-            }
-        }
-
+        // docs/UX_DESIGN.md "Recovery": what happened in plain words, the
+        // renderer's own report only on request.
         Kirigami.InlineMessage {
-            Layout.fillWidth: true
-            visible: catalogClient.changeHistory.length > 0
-            type: Kirigami.MessageType.Information
-            text: qsTr("Recent Workshop changes\n%1").arg(catalogClient.changeHistory.join("\n"))
-            actions: [
-                Kirigami.Action {
-                    text: qsTr("Clear history")
-                    icon.name: "edit-clear-history-symbolic"
-                    onTriggered: catalogClient.clearHistory()
-                }
-            ]
-        }
+            id: quarantineMessage
+            property bool detailShown: false
+            readonly property var item: catalogStats.totalCount >= 0
+                ? catalogStats.itemById(rendererStatus.wallpaperId) : ({})
+            // Workshop titles are untrusted and this label detects rich
+            // text; without angle brackets it cannot find any.
+            readonly property string wallpaperTitle: String(item.title ?? "").replace(/[<>]/g, "")
+            readonly property string rawDetail: rendererStatus.detail.replace(/[<>]/g, "")
 
-        Kirigami.InlineMessage {
             Layout.fillWidth: true
             visible: rendererStatus.quarantined
             type: Kirigami.MessageType.Error
-            text: qsTr("Renderer quarantined wallpaper %1. %2")
-                .arg(rendererStatus.wallpaperId)
-                .arg(rendererStatus.detail !== "" ? rendererStatus.detail : qsTr("The last-known-good frame remains active."))
-        }
-
-        Kirigami.InlineMessage {
-            Layout.fillWidth: true
-            type: Kirigami.MessageType.Information
-            visible: catalogClient.state === CatalogClient.Ready
-            // BETA_M4b: applying is no longer alpha-gated; the daemon's apply
-            // transaction is what the details pane drives, and every switch
-            // is reversible from the same page.
-            text: qsTr("Applying wallpapers is available for video, web, and scene content. Use Reset to image wallpaper on the wallpaper details page to switch back.")
-            showCloseButton: true
+            text: {
+                const message = qsTr("“%1” was stopped because it kept failing. The last picture that worked stays on the desktop.")
+                    .arg(wallpaperTitle)
+                return detailShown && rawDetail !== "" ? message + "\n" + rawDetail : message
+            }
+            actions: [
+                Kirigami.Action {
+                    text: quarantineMessage.detailShown ? qsTr("Hide Details") : qsTr("Details")
+                    icon.name: "documentinfo-symbolic"
+                    visible: rendererStatus.detail !== ""
+                    onTriggered: quarantineMessage.detailShown = !quarantineMessage.detailShown
+                }
+            ]
         }
 
         Kirigami.InlineMessage {
@@ -448,15 +455,15 @@ Kirigami.Page {
             text: packageInstaller.message
             actions: [
                 Kirigami.Action {
-                    text: qsTr("Install display bridge")
+                    text: qsTr("Install Display Bridge")
                     icon.name: "install-symbolic"
                     visible: packageSource !== ""
                         && packageInstaller.state !== PackageInstaller.SafeMode
                     onTriggered: packageInstaller.installFrom(packageSource)
                 },
                 Kirigami.Action {
-                    text: qsTr("Leave safe mode")
-                    icon.name: "dialog-ok-apply-symbolic"
+                    text: qsTr("Leave Safe Mode")
+                    icon.name: "security-high-symbolic"
                     visible: packageInstaller.state === PackageInstaller.SafeMode
                     onTriggered: packageInstaller.leaveSafeMode()
                 }
@@ -470,7 +477,7 @@ Kirigami.Page {
             text: catalogClient.changeMessage
             actions: [
                 Kirigami.Action {
-                    text: qsTr("Rescan now")
+                    text: qsTr("Rescan Now")
                     icon.name: "view-refresh-symbolic"
                     onTriggered: catalogClient.rescan()
                 },
@@ -482,49 +489,57 @@ Kirigami.Page {
             ]
         }
 
-        RowLayout {
+        // One quiet line. "showing" appears only while something is filtered
+        // out, so the numbers cannot contradict each other.
+        Flow {
             Layout.fillWidth: true
-            Layout.margins: Kirigami.Units.largeSpacing
+            Layout.leftMargin: Kirigami.Units.largeSpacing * 2
+            Layout.rightMargin: Kirigami.Units.largeSpacing * 2
+            Layout.topMargin: Kirigami.Units.largeSpacing
+            visible: galleryPage.viewTotal > 0
             spacing: Kirigami.Units.largeSpacing
 
-            Kirigami.Heading {
-                text: galleryPage.workshopView
-                    ? qsTr("%1 subscribed").arg(catalogStats.subscribedCount)
-                    : qsTr("%1 installed").arg(catalogStats.totalCount)
-                level: 2
+            SecondaryLabel {
+                text: {
+                    const parts = [qsTr("%n wallpaper(s)", "", galleryPage.viewTotal)]
+                    if (galleryPage.filtersActive)
+                        parts.push(qsTr("showing %1").arg(galleryPage.filterModel.count))
+                    if (catalogStats.downloadingCount > 0)
+                        parts.push(qsTr("%1 downloading").arg(catalogStats.downloadingCount))
+                    if (catalogStats.missingCount > 0)
+                        parts.push(qsTr("%1 awaiting download").arg(catalogStats.missingCount))
+                    if (galleryPage.scanning)
+                        parts.push(qsTr("scanning…"))
+                    return parts.join(" · ")
+                }
             }
-            Controls.Label { visible: !galleryPage.workshopView; text: qsTr("%1 scenes").arg(catalogStats.sceneCount) }
-            Controls.Label { visible: !galleryPage.workshopView; text: qsTr("%1 videos").arg(catalogStats.videoCount) }
-            Controls.Label { visible: !galleryPage.workshopView; text: qsTr("%1 web").arg(catalogStats.webCount) }
-            Controls.Label {
-                visible: catalogStats.missingCount > 0
-                text: qsTr("%1 awaiting download").arg(catalogStats.missingCount)
-            }
-            Controls.Label {
-                visible: catalogStats.downloadingCount > 0
-                text: qsTr("%1 downloading").arg(catalogStats.downloadingCount)
-            }
-            Kirigami.Icon {
+            RowLayout {
                 visible: catalogStats.updateAvailableCount > 0
-                implicitWidth: Kirigami.Units.iconSizes.small
-                implicitHeight: Kirigami.Units.iconSizes.small
-                source: "update-low-symbolic"
-                Accessible.ignored: true
+                spacing: Kirigami.Units.smallSpacing
+                Kirigami.Icon {
+                    implicitWidth: Kirigami.Units.iconSizes.small
+                    implicitHeight: Kirigami.Units.iconSizes.small
+                    source: "update-low-symbolic"
+                    Accessible.ignored: true
+                }
+                SecondaryLabel {
+                    text: qsTr("%n update(s) available", "", catalogStats.updateAvailableCount)
+                }
             }
-            Controls.Label {
-                visible: catalogStats.updateAvailableCount > 0
-                text: qsTr("%1 update(s) available").arg(catalogStats.updateAvailableCount)
-                Accessible.name: text
-            }
-            Controls.Label {
-                visible: catalogStats.issueCount > 0
-                text: qsTr("%1 need attention").arg(catalogStats.issueCount)
-                Accessible.name: text
-            }
-            Item { Layout.fillWidth: true }
-            Controls.Label {
-                text: qsTr("Showing %1").arg(galleryPage.filterModel.count)
-                opacity: 0.75
+            RowLayout {
+                // The count covers the whole catalog, so it is shown only
+                // where the whole catalog is.
+                visible: !galleryPage.workshopView && catalogStats.issueCount > 0
+                spacing: Kirigami.Units.smallSpacing
+                Kirigami.Icon {
+                    implicitWidth: Kirigami.Units.iconSizes.small
+                    implicitHeight: Kirigami.Units.iconSizes.small
+                    source: "data-warning-symbolic"
+                    Accessible.ignored: true
+                }
+                SecondaryLabel {
+                    text: qsTr("%n need(s) attention", "", catalogStats.issueCount)
+                }
             }
         }
 
@@ -532,21 +547,38 @@ Kirigami.Page {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
+            // Esc in the grid or in the details closes the details.
+            Keys.onEscapePressed: event => {
+                event.accepted = detailsPane.visible
+                if (detailsPane.visible) {
+                    galleryPage.clearSelection()
+                    galleryPage.focusGrid()
+                }
+            }
+
             Item {
                 Controls.SplitView.fillWidth: true
                 Controls.SplitView.minimumWidth: Kirigami.Units.gridUnit * 24
 
-                GridView {
+                CardGrid {
                     id: grid
                     anchors.fill: parent
                     anchors.margins: Kirigami.Units.largeSpacing
-                    clip: true
+                    // Nothing to focus while a placeholder is showing.
+                    activeFocusOnTab: count > 0
                     model: galleryPage.filterModel
                     cellWidth: Math.max(Kirigami.Units.gridUnit * 13, width / Math.max(1, Math.floor(width / (Kirigami.Units.gridUnit * 13))))
-                    cellHeight: Kirigami.Units.gridUnit * 11
+                    // 16:9 artwork plus the title and one state line.
+                    cellHeight: cellWidth * 9 / 16 + Kirigami.Units.gridUnit * 3
                     reuseItems: true
-                    keyNavigationEnabled: true
-                    activeFocusOnTab: true
+                    Accessible.name: qsTr("Wallpapers")
+                    // The columns change when the details open or close; keep
+                    // the chosen card on screen.
+                    onCellWidthChanged: Qt.callLater(keepCurrentVisible)
+                    function keepCurrentVisible() {
+                        if (activeFocus && currentIndex >= 0)
+                            positionViewAtIndex(currentIndex, GridView.Contain)
+                    }
 
                     delegate: WallpaperCard {
                         // The view initializes the card's required properties
@@ -561,28 +593,112 @@ Kirigami.Page {
                         playlistMembers: galleryPage.playlistMembers
                         onPlaylistToggleRequested: (workshopId, extendRange) => galleryPage.togglePlaylist(workshopId, extendRange)
                     }
+                }
 
-                    Kirigami.PlaceholderMessage {
-                        anchors.centerIn: parent
-                        width: Math.min(parent.width - Kirigami.Units.gridUnit * 2, Kirigami.Units.gridUnit * 28)
-                        visible: catalogClient.state === CatalogClient.Loading || (catalogClient.state === CatalogClient.Ready && galleryPage.filterModel.count === 0)
-                        text: catalogClient.state === catalogClient.Loading ? qsTr("Scanning installed wallpapers…") : qsTr("No matching wallpapers")
-                        explanation: catalogClient.state === catalogClient.Loading ? qsTr("Workshop metadata is parsed by the isolated service.") : galleryPage.emptyExplanation
-                        icon.name: catalogClient.state === CatalogClient.Loading ? "view-refresh-symbolic" : "edit-find-symbolic"
-                    }
+                Kirigami.LoadingPlaceholder {
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width - Kirigami.Units.gridUnit * 2, Kirigami.Units.gridUnit * 28)
+                    // A rescan keeps the cards on screen; the summary line
+                    // says that it is running.
+                    visible: galleryPage.scanning && galleryPage.viewTotal === 0
+                    text: qsTr("Scanning wallpapers…")
+                }
+
+                Kirigami.PlaceholderMessage {
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width - Kirigami.Units.gridUnit * 2, Kirigami.Units.gridUnit * 28)
+                    visible: catalogClient.state === CatalogClient.Ready && grid.count === 0
+                    icon.name: galleryPage.filtersActive ? "edit-find-symbolic"
+                        : galleryPage.workshopView ? "folder-download-symbolic"
+                        : "preferences-desktop-wallpaper-symbolic"
+                    text: galleryPage.filtersActive ? qsTr("No matching wallpapers")
+                        : galleryPage.workshopView ? qsTr("No subscribed wallpapers")
+                        : qsTr("No wallpapers installed")
+                    explanation: galleryPage.filtersActive
+                        ? qsTr("The search or filters hide every wallpaper here.")
+                        : galleryPage.workshopView
+                            ? qsTr("Wallpapers you subscribe to in the Steam Workshop appear here.")
+                            : qsTr("Subscribe to wallpapers in the Steam Workshop. If some are already installed, rescan the Steam folders.")
+                    helpfulAction: galleryPage.filtersActive ? clearFiltersAction
+                        : galleryPage.workshopView ? browseAction : rescanAction
+                }
+                Kirigami.Action {
+                    id: clearFiltersAction
+                    text: qsTr("Clear Filters")
+                    icon.name: "edit-clear-all-symbolic"
+                    onTriggered: galleryPage.clearFilters()
+                }
+                Kirigami.Action {
+                    id: browseAction
+                    text: qsTr("Browse Workshop")
+                    icon.name: "internet-services-symbolic"
+                    onTriggered: galleryPage.browseRequested()
+                }
+                Kirigami.Action {
+                    id: rescanAction
+                    text: qsTr("Rescan")
+                    icon.name: "view-refresh-symbolic"
+                    onTriggered: catalogClient.rescan()
                 }
             }
 
-            WallpaperDetail {
+            // Present only while something is selected: the artwork has the
+            // full width otherwise.
+            ColumnLayout {
                 id: detailsPane
                 Controls.SplitView.preferredWidth: Kirigami.Units.gridUnit * 20
                 Controls.SplitView.minimumWidth: Kirigami.Units.gridUnit * 16
-                // Qt 6.11 dropped the bare `window` identifier; use the
-                // Window attached property (null until the page is attached).
-                detailsVisible: Window.window !== null
-                    && Window.window.width >= Kirigami.Units.gridUnit * 48
-                activePlaylistName: playlistSelector.currentText
+                visible: galleryPage.detailsBeside && WallpaperSelection.selectedId !== ""
+                spacing: 0
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Kirigami.Units.largeSpacing
+                    Layout.rightMargin: Kirigami.Units.smallSpacing
+                    Layout.topMargin: Kirigami.Units.smallSpacing
+                    Kirigami.Heading {
+                        Layout.fillWidth: true
+                        level: 4
+                        text: qsTr("Details")
+                    }
+                    IconButton {
+                        text: qsTr("Close Details")
+                        icon.name: "dialog-close-symbolic"
+                        onClicked: {
+                            galleryPage.clearSelection()
+                            galleryPage.focusGrid()
+                        }
+                    }
+                }
+                WallpaperDetail {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    detailsVisible: detailsPane.visible
+                }
             }
+        }
+    }
+
+    Kirigami.PromptDialog {
+        id: historyDialog
+        title: qsTr("Recent Changes")
+        preferredWidth: Kirigami.Units.gridUnit * 26
+        standardButtons: Controls.Dialog.Close
+        customFooterActions: [
+            Kirigami.Action {
+                text: qsTr("Clear History")
+                icon.name: "edit-clear-history-symbolic"
+                onTriggered: {
+                    catalogClient.clearHistory()
+                    historyDialog.close()
+                }
+            }
+        ]
+        Controls.Label {
+            Layout.fillWidth: true
+            text: catalogClient.changeHistory.join("\n")
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
         }
     }
 }

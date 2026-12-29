@@ -149,8 +149,48 @@ if(KWE_QMLTESTRUNNER)
     add_test(NAME kwe-unsubscribe-dialog-qmltest
         COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen
             -input "${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_unsubscribedialog.qml")
+    # Browse page keyboard and confirmation flow, against the stand-in
+    # org.kde.kwe module in qml/browsestubs.
+    add_test(NAME kwe-workshop-browse-qmltest
+        COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen
+            -import "${CMAKE_CURRENT_SOURCE_DIR}/qml/browsestubs"
+            -input "${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_workshopbrowse.qml")
+    # The wallpaper details view with stubbed clients (qml/stubs stands in for
+    # the C++ types whose enums it reads).
+    add_test(NAME kwe-wallpaper-detail-qmltest
+        COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen
+            -import "${CMAKE_CURRENT_SOURCE_DIR}/qml/stubs"
+            -input "${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_wallpaperdetail.qml")
+    # The style main.cpp selects.
+    set_tests_properties(kwe-wallpaper-detail-qmltest PROPERTIES
+        ENVIRONMENT "QT_QUICK_CONTROLS_STYLE=org.kde.desktop")
+    # Keyboard model shared by every gallery (CardGrid.qml).
+    add_test(NAME kwe-card-grid-qmltest
+        COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen
+            -input "${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_cardgrid.qml")
+    # Playlist entries: reordering keeps the focus and the rows (P1).
+    # PlaylistPanel uses the WallpaperSelection singleton, which a plain
+    # directory import cannot provide, so the files it needs are linked into
+    # a small module of their own.
+    set(KWE_PLAYLIST_TEST_MODULE "${CMAKE_CURRENT_BINARY_DIR}/qmlimports/KwePlaylistTest")
+    file(MAKE_DIRECTORY "${KWE_PLAYLIST_TEST_MODULE}")
+    foreach(name PlaylistPanel IconButton SecondaryLabel WallpaperSelection)
+        file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/../qml/${name}.qml"
+            "${KWE_PLAYLIST_TEST_MODULE}/${name}.qml" SYMBOLIC)
+    endforeach()
+    file(WRITE "${KWE_PLAYLIST_TEST_MODULE}/qmldir"
+"module KwePlaylistTest
+PlaylistPanel 1.0 PlaylistPanel.qml
+IconButton 1.0 IconButton.qml
+SecondaryLabel 1.0 SecondaryLabel.qml
+singleton WallpaperSelection 1.0 WallpaperSelection.qml
+")
+    add_test(NAME kwe-playlist-panel-qmltest
+        COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen
+            -import "${CMAKE_CURRENT_BINARY_DIR}/qmlimports"
+            -input "${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_playlistpanel.qml")
 else()
-    message(WARNING "Qt 6 qmltestrunner not found: kwe-unsubscribe-dialog-qmltest is not registered")
+    message(WARNING "Qt 6 qmltestrunner not found: the QML tests are not registered")
 endif()
 
 # Lighting page interaction test: the real LightingPage.qml and
@@ -164,6 +204,8 @@ qt_add_executable(kwe-lighting-page-test
 )
 set_source_files_properties(../qml/LightingPage.qml PROPERTIES QT_RESOURCE_ALIAS LightingPage.qml)
 set_source_files_properties(../qml/PlacementItem.qml PROPERTIES QT_RESOURCE_ALIAS PlacementItem.qml)
+set_source_files_properties(../qml/SecondaryLabel.qml PROPERTIES QT_RESOURCE_ALIAS SecondaryLabel.qml)
+set_source_files_properties(../qml/IconButton.qml PROPERTIES QT_RESOURCE_ALIAS IconButton.qml)
 set_source_files_properties(lighting/LightingHarness.qml PROPERTIES QT_RESOURCE_ALIAS LightingHarness.qml)
 qt_add_qml_module(kwe-lighting-page-test
     URI KweLightingTest
@@ -172,6 +214,8 @@ qt_add_qml_module(kwe-lighting-page-test
     QML_FILES
         ../qml/LightingPage.qml
         ../qml/PlacementItem.qml
+        ../qml/SecondaryLabel.qml
+        ../qml/IconButton.qml
         lighting/LightingHarness.qml
 )
 target_link_libraries(kwe-lighting-page-test PRIVATE

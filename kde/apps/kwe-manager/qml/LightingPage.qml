@@ -6,7 +6,8 @@ import QtQuick.Window
 import org.kde.kirigami as Kirigami
 
 // Lighting canvas (docs/backlog/OPENRGB_CANVAS.md slice C3): place each
-// OpenRGB zone on a rectangle of the wallpaper frame. Everything comes from
+// OpenRGB zone (a "channel" in every visible text; a "strip" is a part of a
+// split channel) on a rectangle of the wallpaper frame. Everything comes from
 // the `ledSync` client (led.status, led.canvas.get/set, led.identify); the
 // daemon owns the canvas. A zone without a placement keeps sampling the
 // whole frame, so an empty canvas changes nothing.
@@ -17,6 +18,28 @@ Kirigami.Page {
 
     // Asks Main.qml to show Settings (per-device enable lives there).
     signal openSettingsRequested()
+
+    actions: [
+        Kirigami.Action {
+            text: qsTr("Choose Synced Devices in Settings")
+            icon.name: "configure"
+            visible: lightingPage.showsCanvas
+            onTriggered: lightingPage.openSettingsRequested()
+        },
+        Kirigami.Action {
+            text: qsTr("Reset All…")
+            icon.name: "edit-reset"
+            icon.color: Kirigami.Theme.negativeTextColor
+            tooltip: qsTr("Take every channel off the canvas")
+            visible: lightingPage.showsCanvas
+            enabled: ledSync.placements.length > 0
+            onTriggered: resetDialog.open()
+        }
+    ]
+
+    // One indent step of the list: strips under their channel, a panel
+    // under its row.
+    readonly property real listIndent: Kirigami.Units.gridUnit
 
     // Binding dependencies on the client's revision counters. Every helper
     // below that asks ledSync something reads them through fresh() inside
@@ -37,8 +60,22 @@ Kirigami.Page {
     // The selected row's properties are shown nested under it in the list;
     // its toggle collapses them without deselecting. Selecting expands.
     property bool selectionExpanded: true
-    // Bumped by select(): the selected row scrolls itself into view.
+    // Bumped by select(): the selected row scrolls itself into view, and
+    // takes the keyboard focus when focusSelectedRow is set (the control
+    // that was used is gone: Place, Remove, Merge).
     property int revealSerial: 0
+    property bool focusSelectedRow: false
+    // Device id → the user's choice for its "Not placed" group. Without
+    // one it is closed, except while nothing at all is placed: Place is
+    // then the only thing to do here.
+    property var openGroups: ({})
+    function groupOpen(id) {
+        const chosen = openGroups[id];
+        return chosen !== undefined ? chosen : fresh() && ledSync.placements.length === 0;
+    }
+    function setGroupOpen(id, open) {
+        openGroups = Object.assign({}, openGroups, { [id]: open });
+    }
     readonly property var selectedPlacement: fresh() && selectedDevice !== "" && selectedFirst >= 0
         ? ledSync.placement(selectedDevice, selectedZone, selectedFirst) : ({})
     readonly property bool selectedPlaced: selectedPlacement.device !== undefined
@@ -92,7 +129,7 @@ Kirigami.Page {
     readonly property bool canvasReady: ready && ledSync.canvasState === "ready"
     readonly property bool hasDevices: ledSync.hasWorkerStatus && ledSync.devices.length > 0
     readonly property bool showsCanvas: canvasReady && hasDevices
-    readonly property bool wide: width >= Kirigami.Units.gridUnit * 44
+    readonly property bool wide: width >= Kirigami.Units.gridUnit * 40
 
     // ---- Current wallpaper (background + frame aspect) --------------------
     // The most recently applied assignment; its frame size gives the aspect
@@ -144,10 +181,60 @@ Kirigami.Page {
         if (visible) {
             ledSync.loadCanvas();
             applyClient.refreshAssignments();
-            canvasArea.forceActiveFocus();
+            focusContent();
         } else {
             ledSync.flush();
         }
+    }
+
+    // ---- Keyboard focus -------------------------------------------------
+    readonly property Item focusedItem: Window.activeFocusItem
+    onFocusedItemChanged: {
+        // Tab never leaves the visible part of the list. A mouse press is
+        // left alone: scrolling under the pointer would lose the click.
+        if (focusedItem !== null && isInside(focusedItem, listColumn)
+                && focusedItem.focusReason !== Qt.MouseFocusReason)
+            reveal(focusedItem);
+    }
+    onShowsCanvasChanged: Qt.callLater(refocus)
+    onPlaceholderChanged: Qt.callLater(refocus)
+
+    function isInside(item, ancestor) {
+        for (let p = item; p; p = p.parent) {
+            if (p === ancestor)
+                return true;
+        }
+        return false;
+    }
+
+    // The canvas when it is shown, else the placeholder's button, else the
+    // page itself: never a hidden item.
+    function focusContent() {
+        if (showsCanvas) {
+            canvasArea.forceActiveFocus();
+            return;
+        }
+        let next = placeholderMessage.nextItemInFocusChain(true);
+        for (let i = 0; i < 8 && next && isInside(next, placeholderMessage); ++i) {
+            if (typeof next.click === "function") {
+                next.forceActiveFocus(Qt.TabFocusReason);
+                return;
+            }
+            next = next.nextItemInFocusChain(true);
+        }
+        // Not the page: it would hand the focus to the hidden canvas.
+        placeholderMessage.forceActiveFocus();
+    }
+
+    // The content changed kind (loading, placeholder, canvas): move the
+    // focus along only if nothing usable has it.
+    function refocus() {
+        if (!visible)
+            return;
+        const item = focusedItem;
+        if (item === null || !item.visible || isInside(placeholderMessage, item)
+                || (showsCanvas && isInside(item, placeholderMessage)))
+            focusContent();
     }
 
     // ---- Helpers ------------------------------------------------------------
@@ -171,24 +258,49 @@ Kirigami.Page {
         return fresh() && id !== "" ? ledSync.channelName(id, zone) : "";
     }
 
-    // The zone's OpenRGB name ("Zone N" when not listed).
+    // One placement covering the whole channel (not a strip).
+    function isWhole(p) {
+        return p.device !== undefined && p.first === 0 && p.count === 0;
+    }
+
+    // The one name the user gave the channel. A whole placement's label
+    // (written by earlier versions) still counts while there is no channel
+    // name; "" for neither.
+    function userName(id, zone) {
+        const name = channelName(id, zone);
+        if (name !== "" || !fresh() || id === "")
+            return name;
+        const p = ledSync.placement(id, zone, 0);
+        return isWhole(p) ? p.label : "";
+    }
+
+    // Sets (or with "" clears) that name; an old label it replaces goes,
+    // so that it cannot come back later. Kept if the name was refused.
+    function renameChannel(id, zone, name) {
+        ledSync.setChannelName(id, zone, name);
+        const p = ledSync.placement(id, zone, 0);
+        if (isWhole(p) && p.label !== "" && (name.trim() === "" || ledSync.channelName(id, zone) !== ""))
+            ledSync.setPartLabel(id, zone, 0, "");
+    }
+
+    // The zone's OpenRGB name ("Channel N" when not listed).
     function openRgbZoneName(id, zone) {
         const info = zoneInfo(id, zone);
-        return info !== null ? info.name : qsTr("Zone %1").arg(zone + 1);
+        return info !== null ? info.name : qsTr("Channel %1").arg(zone + 1);
     }
 
     // What the channel is called: the user's name, else OpenRGB's.
     function channelTitle(id, zone) {
-        const name = channelName(id, zone);
+        const name = userName(id, zone);
         return name !== "" ? name : openRgbZoneName(id, zone);
     }
 
     function zoneLabel(id, zone) {
         const device = deviceInfo(id);
         if (device === null) {
-            const name = channelName(id, zone);
+            const name = userName(id, zone);
             return name !== "" ? qsTr("%1 (device not connected)").arg(name)
-                               : qsTr("Zone %1 of a device that is not connected").arg(zone + 1);
+                               : qsTr("Channel %1 of a device that is not connected").arg(zone + 1);
         }
         return qsTr("%1 — %2").arg(device.name).arg(channelTitle(id, zone));
     }
@@ -196,10 +308,10 @@ Kirigami.Page {
     function kindText(info) {
         if (info === null)
             return "";
-        const leds = info.leds === 1 ? qsTr("1 LED") : qsTr("%1 LEDs").arg(info.leds);
+        const leds = qsTr("%n LED(s)", "", info.leds);
         switch (info.kind) {
         case "single": return qsTr("Single · %1").arg(leds);
-        case "linear": return qsTr("Strip · %1").arg(leds);
+        case "linear": return qsTr("Linear · %1").arg(leds);
         case "matrix": return qsTr("Grid %1 × %2 · %3").arg(info.matrixWidth).arg(info.matrixHeight).arg(leds);
         default: return leds;
         }
@@ -210,13 +322,22 @@ Kirigami.Page {
     // keyboard focus (arrow keys move the selection); from the list, the
     // row keeps it.
     function select(id, zone, first, fromList) {
+        // First, so that a name being typed is finished before its field
+        // goes away with the old selection.
+        if (!fromList)
+            canvasArea.forceActiveFocus();
         selectedDevice = id;
         selectedZone = zone;
         selectedFirst = first;
         selectionExpanded = true;
         ++revealSerial;
-        if (!fromList)
-            canvasArea.forceActiveFocus();
+    }
+
+    // Selects from the list and moves the focus to the selected row.
+    function selectRow(id, zone, first) {
+        focusSelectedRow = true;
+        select(id, zone, first, true);
+        focusSelectedRow = false;
     }
 
     function clearSelection() {
@@ -236,12 +357,128 @@ Kirigami.Page {
         return selectedDevice === id && selectedZone === zone && selectedFirst === first;
     }
 
+    // Every placement in the order of the list: devices, then channels,
+    // then strips; placements of devices that are not listed come last.
+    // [deviceRank, zone, first, device]
+    function placementOrder() {
+        const ranks = {};
+        ledSync.devices.forEach((device, i) => ranks[device.id] = i);
+        const out = [];
+        for (const p of ledSync.placements) {
+            if (ranks[p.device] === undefined)
+                ranks[p.device] = Object.keys(ranks).length;
+            out.push([ranks[p.device], p.zone, p.first, p.device]);
+        }
+        return out.sort(compareOrder);
+    }
+    function compareOrder(a, b) {
+        return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+    }
+
+    // Selects the placement after (or before) the selected one; with none
+    // selected, the first (or last). False at the ends.
+    function selectNextPlacement(forward) {
+        const order = placementOrder();
+        if (!forward)
+            order.reverse();
+        let next = order[0];
+        if (selectedDevice !== "") {
+            const known = order.find(o => o[3] === selectedDevice);
+            const listed = ledSync.devices.findIndex(device => device.id === selectedDevice);
+            const here = [known !== undefined ? known[0] : listed, selectedZone, selectedFirst];
+            next = order.find(o => forward ? compareOrder(o, here) > 0 : compareOrder(o, here) < 0);
+        }
+        if (next === undefined)
+            return false;
+        select(next[3], next[1], next[2], false);
+        // The focus stays on the canvas, so a screen reader is told.
+        const p = selectedPlacement;
+        canvasArea.Accessible.announce(qsTr("%1. %2").arg(canvasLabel(p)).arg(directionText(p, shapeOf(p))));
+        return true;
+    }
+
+    // ---- Remove, merge, undo ---------------------------------------------
+    // The last removal or merge, for Undo: {device, zone, merged, parts}.
+    property var undoRecord: null
+
     function removeSelected() {
         const p = selectedPlacement;
         if (p.device === undefined)
             return;
+        const fromCanvas = canvasArea.activeFocus;
+        const name = canvasLabel(p);
         ledSync.removePlacement(p.device, p.zone, p.first);
-        selectedFirst = ledSync.isZoneSplit(p.device, p.zone) ? -1 : 0;
+        offerUndo({ device: p.device, zone: p.zone, merged: false, parts: [p] },
+                  qsTr("“%1” was removed from the canvas.").arg(name));
+        const first = ledSync.isZoneSplit(p.device, p.zone) ? -1 : 0;
+        // Its row moves to the "Not placed" group: keep it in view.
+        if (ledSync.zoneParts(p.device, p.zone).length === 0)
+            setGroupOpen(p.device, true);
+        if (fromCanvas)
+            select(p.device, p.zone, first, false);
+        else
+            selectRow(p.device, p.zone, first);
+    }
+
+    function mergeSelected() {
+        const device = selectedDevice;
+        const zone = selectedZone;
+        const parts = selectedParts;
+        ledSync.mergeZone(device, zone);
+        offerUndo({ device: device, zone: zone, merged: true, parts: parts },
+                  qsTr("The strips of “%1” were merged.").arg(channelTitle(device, zone)));
+        selectRow(device, zone, 0);
+    }
+
+    function offerUndo(record, message) {
+        // A strip that starts beyond the channel's LEDs cannot be written
+        // again (the client refuses it); it drove nothing.
+        const leds = zoneLeds(record.device, record.zone);
+        const possible = record.parts.every(p => isWhole(p) || leds < 0 || p.first < leds);
+        undoRecord = possible ? record : null;
+        if (possible)
+            applicationWindow().showPassiveNotification(message, "long", qsTr("Undo"), () => undo(record));
+        else
+            applicationWindow().showPassiveNotification(message);
+    }
+
+    // Puts the parts of the record back as they were. The rest of the
+    // canvas keeps what was edited since.
+    function undo(record) {
+        if (record === null || record.used)
+            return;
+        record.used = true;
+        if (undoRecord === record)
+            undoRecord = null;
+        const device = record.device;
+        const zone = record.zone;
+        const leds = zoneLeds(device, zone);
+        const whole = record.parts.length === 1 && isWhole(record.parts[0]);
+        if (!whole) {
+            const parts = (record.merged ? [] : ledSync.zoneParts(device, zone)).concat(record.parts);
+            const error = ledSync.splitZone(device, zone, parts.map(p => ({
+                label: p.label,
+                first: p.first,
+                // Past the last LED means "to the end".
+                count: leds >= 0 && p.first + p.count > leds ? 0 : p.count
+            })));
+            if (error !== "") {
+                applicationWindow().showPassiveNotification(qsTr("Could not undo: %1").arg(error), "long");
+                return;
+            }
+        }
+        for (const p of record.parts) {
+            ledSync.setPlacement(device, zone, p.first, p.x, p.y, p.w, p.h, p.rotation, p.reverse, p.layout);
+            if (whole)
+                ledSync.setPartLabel(device, zone, p.first, p.label);
+        }
+        select(device, zone, record.merged ? -1 : record.parts[0].first, false);
+    }
+
+    Shortcut {
+        sequences: [StandardKey.Undo]
+        enabled: lightingPage.visible && lightingPage.undoRecord !== null
+        onActivated: lightingPage.undo(lightingPage.undoRecord)
     }
 
     // ---- Parts (strips) ------------------------------------------------------
@@ -283,18 +520,17 @@ Kirigami.Page {
         return range === "" ? name : qsTr("%1 %2").arg(name).arg(range);
     }
 
-    // Canvas label (and accessible name): the strip's label, else the
-    // channel's user name (with its LED range for a part), else "Device —
-    // Zone" with the range.
+    // Canvas label (and accessible name). A whole channel: its name. A
+    // strip: its label, else the channel's user name with the LED range.
+    // Without any name "Device — Channel" (with the range).
     function canvasLabel(p) {
         if (p.device === undefined)
             return "";
-        if (p.label !== "")
-            return p.label;
-        const range = placementRange(p);
-        const channel = channelName(p.device, p.zone);
-        const zone = channel !== "" ? channel : zoneLabel(p.device, p.zone);
-        return range === "" ? zone : qsTr("%1 · %2").arg(zone).arg(range);
+        const name = userName(p.device, p.zone);
+        const channel = name !== "" ? name : zoneLabel(p.device, p.zone);
+        if (isWhole(p))
+            return channel;
+        return p.label !== "" ? p.label : qsTr("%1 · %2").arg(channel).arg(placementRange(p));
     }
 
     // LED ranges of the zone covered by no part, as 1-based text.
@@ -321,6 +557,12 @@ Kirigami.Page {
         return out;
     }
 
+    // "" when every LED is in a strip.
+    function uncoveredText(ranges) {
+        return ranges.length === 0 ? ""
+            : qsTr("Not in any strip, so in the colors of the whole wallpaper: %1").arg(ranges.join(", "));
+    }
+
     function canSplit(info) {
         return info !== null && info.kind === "linear" && info.leds > 1;
     }
@@ -330,18 +572,22 @@ Kirigami.Page {
     function directionText(p, shape) {
         if (p.device === undefined)
             return "";
-        if (shape === "ring") {
-            const at = [qsTr("top"), qsTr("right"), qsTr("bottom"), qsTr("left")][Math.round(p.rotation / 90) % 4];
-            return p.reverse ? qsTr("First LED at the %1, then counter-clockwise.").arg(at)
-                             : qsTr("First LED at the %1, then clockwise.").arg(at);
-        }
-        if (shape === "line") {
-            const ends = [qsTr("left"), qsTr("top"), qsTr("right"), qsTr("bottom")];
-            const index = Math.round(p.rotation / 90) % 4;
-            const start = ends[p.reverse ? (index + 2) % 4 : index];
-            const end = ends[p.reverse ? index : (index + 2) % 4];
-            return qsTr("First LED at the %1, last at the %2.").arg(start).arg(end);
-        }
+        const index = Math.round(p.rotation / 90) % 4;
+        if (shape === "ring")
+            return p.reverse
+                ? [qsTr("First LED at the top, then counter-clockwise."),
+                   qsTr("First LED at the right, then counter-clockwise."),
+                   qsTr("First LED at the bottom, then counter-clockwise."),
+                   qsTr("First LED at the left, then counter-clockwise.")][index]
+                : [qsTr("First LED at the top, then clockwise."),
+                   qsTr("First LED at the right, then clockwise."),
+                   qsTr("First LED at the bottom, then clockwise."),
+                   qsTr("First LED at the left, then clockwise.")][index];
+        if (shape === "line")
+            return [qsTr("First LED at the left, last at the right."),
+                    qsTr("First LED at the top, last at the bottom."),
+                    qsTr("First LED at the right, last at the left."),
+                    qsTr("First LED at the bottom, last at the top.")][p.reverse ? (index + 2) % 4 : index];
         return "";
     }
 
@@ -359,7 +605,9 @@ Kirigami.Page {
             h = Math.max(0.05, Math.min(0.9, w * frameAspect * info.matrixHeight / info.matrixWidth));
         }
         ledSync.setPlacement(id, zone, 0, (1 - w) / 2, Math.min(1 - h, 0.1 + offset), w, h, 0, false, "auto");
-        select(id, zone, 0, true);
+        // The group stays open while its channels are being placed.
+        setGroupOpen(id, true);
+        selectRow(id, zone, 0);
     }
 
     function updateSelected(changes) {
@@ -491,6 +739,56 @@ Kirigami.Page {
         }
     }
 
+    // ---- Canvas colours -----------------------------------------------------
+    // Some schemes have a highlight or focus colour close to the background:
+    // below 3:1 the text colour is used instead.
+    readonly property color accentColor: visibleColor(Kirigami.Theme.highlightColor)
+    readonly property color focusRingColor: visibleColor(Kirigami.Theme.focusColor)
+    function visibleColor(color) {
+        return contrast(color, Kirigami.Theme.backgroundColor) >= 3 ? color : Kirigami.Theme.textColor;
+    }
+    // WCAG contrast ratio of two opaque colours.
+    function contrast(a: color, b: color): real {
+        const linear = v => v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+        const luminance = c => 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
+        const la = luminance(a);
+        const lb = luminance(b);
+        return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    }
+
+    // ---- Canvas labels ------------------------------------------------------
+    // Labels never cover each other: the selected and the hovered placement
+    // choose first, each other one shows its label only where it is free.
+    // Hidden ones are a selection, a hover or a look at the list away.
+    function layoutLabels() {
+        const items = [];
+        for (let i = 0; i < placementRepeater.count; ++i) {
+            const item = placementRepeater.itemAt(i);
+            if (item !== null)
+                items.push(item);
+        }
+        const first = items.filter(item => item.selected)
+            .concat(items.filter(item => item.hovered && !item.selected));
+        const ordered = first.concat(items.filter(item => !item.emphasised));
+        const overlaps = (r, t) => r.x < t.x + t.width && t.x < r.x + r.width
+            && r.y < t.y + t.height && t.y < r.y + r.height;
+        const markers = items.map(item => item.markerRect);
+        const taken = [];
+        for (const item of ordered) {
+            const places = item.labelCandidates;
+            const free = r => !taken.some(t => overlaps(r, t));
+            // Clear of every first-LED marker if possible.
+            let slot = places.findIndex(r => free(r) && !markers.some(m => m.width > 0 && overlaps(r, m)));
+            if (slot < 0)
+                slot = places.findIndex(free);
+            if (slot < 0 && item.emphasised)
+                slot = 0;
+            item.labelSlot = slot;
+            if (slot >= 0)
+                taken.push(places[slot]);
+        }
+    }
+
     // ---- Placeholder states ----------------------------------------------
     readonly property var placeholder: {
         switch (ledSync.support) {
@@ -508,7 +806,7 @@ Kirigami.Page {
         }
         if (ledSync.canvasState === "unsupported")
             return { busy: false, icon: "dialog-information", text: qsTr("The lighting layout needs a newer wallpaper service"),
-                     explanation: qsTr("Until then every device takes the colours of the whole wallpaper. Update KDE Wallpaper Engine and restart its service to place devices."), action: "" };
+                     explanation: qsTr("Until then every device takes the colors of the whole wallpaper. Update KDE Wallpaper Engine and restart its service to place devices."), action: "" };
         if (ledSync.canvasState === "failed")
             return { busy: false, icon: "dialog-warning", text: qsTr("The lighting layout could not be read"),
                      explanation: ledSync.canvasError, action: "retry" };
@@ -542,16 +840,23 @@ Kirigami.Page {
                  explanation: qsTr("Devices appear here while LED sync is connected to OpenRGB. Settings shows the LED sync state."), action: "settings" };
     }
 
+    function refocusAfterReset() {
+        if (ledSync.placements.length === 0)
+            focusContent();
+    }
     Kirigami.PromptDialog {
         id: resetDialog
-        title: qsTr("Reset the lighting layout?")
-        subtitle: qsTr("Every zone is taken off the canvas and takes the colours of the whole wallpaper again, including zones of devices that are not connected right now.")
+        title: qsTr("Reset All Placements")
+        subtitle: qsTr("Every channel is taken off the canvas and takes the colors of the whole wallpaper again, including channels of devices that are not connected right now. Channel names are kept. This cannot be undone.")
         standardButtons: Controls.Dialog.NoButton
         customFooterActions: [
             Kirigami.Action {
-                text: qsTr("Reset all")
+                text: qsTr("Reset All")
                 icon.name: "edit-reset"
+                icon.color: Kirigami.Theme.negativeTextColor
                 onTriggered: {
+                    lightingPage.undoRecord = null;
+                    lightingPage.clearSelection();
                     ledSync.resetCanvas();
                     resetDialog.close();
                 }
@@ -562,14 +867,17 @@ Kirigami.Page {
                 onTriggered: resetDialog.close()
             }
         ]
+        // The page action that opened it may be disabled now.
+        onClosed: lightingPage.refocusAfterReset()
     }
 
-    // "Split into strips…": the parts of one linear zone. LED numbers are
+    // "Split Into Strips…": the parts of one linear channel. LED numbers are
     // 1-based and inclusive here ("1–7"); Apply turns them into the
     // zero-based first/count of the canvas. A row whose first LED is
     // unchanged keeps its place on the canvas.
     Kirigami.Dialog {
         id: splitDialog
+        objectName: "splitDialog"
 
         property string device: ""
         property int zone: -1
@@ -580,7 +888,13 @@ Kirigami.Page {
         property int revision: 0
         property string applyError: ""
 
-        title: qsTr("Strips on %1").arg(zoneName)
+        property bool wasSplit: false
+        property bool applied: false
+        // Columns of the header and the rows.
+        readonly property real spinWidth: Kirigami.Units.gridUnit * 6
+        readonly property real buttonWidth: Kirigami.Units.gridUnit * 2
+
+        title: wasSplit ? qsTr("Edit Strips of “%1”").arg(zoneName) : qsTr("Split “%1” Into Strips").arg(zoneName)
         preferredWidth: Kirigami.Units.gridUnit * 32
         standardButtons: Controls.Dialog.NoButton
         padding: Kirigami.Units.largeSpacing
@@ -595,11 +909,15 @@ Kirigami.Page {
             splitDialog.zone = zone;
             splitDialog.leds = info.leds;
             splitDialog.zoneName = lightingPage.channelTitle(device, zone);
+            splitDialog.wasSplit = ledSync.isZoneSplit(device, zone);
+            splitDialog.applied = false;
             splitDialog.applyError = "";
             stripRows.clear();
+            // The spin boxes stop at the channel's last LED, so a strip
+            // that reaches past it is shown cut to it.
             for (const p of ledSync.zoneParts(device, zone)) {
-                const last = p.count === 0 ? info.leds : p.first + p.count;
-                stripRows.append({ label: p.label, first: p.first + 1, last: last, toEnd: p.count === 0 });
+                const last = p.count === 0 ? info.leds : Math.min(info.leds, p.first + p.count);
+                stripRows.append({ label: p.label, first: Math.min(info.leds, p.first + 1), last: last, toEnd: p.count === 0 });
             }
             if (stripRows.count === 0)
                 stripRows.append({ label: "", first: 1, last: info.leds, toEnd: true });
@@ -617,14 +935,88 @@ Kirigami.Page {
             ++splitDialog.revision;
         }
 
-        function addRow() {
-            let next = 1;
+        // LEDs in no row, sorted, as [first, last].
+        function gaps() {
+            const rows = [];
             for (let i = 0; i < stripRows.count; ++i)
-                next = Math.max(next, rowAt(i).last + 1);
-            next = Math.min(next, Math.max(1, leds));
-            stripRows.append({ label: "", first: next, last: leds, toEnd: true });
+                rows.push(rowAt(i));
+            rows.sort((a, b) => a.first - b.first);
+            const out = [];
+            let next = 1;
+            for (const row of rows) {
+                if (row.first > next)
+                    out.push([next, row.first - 1]);
+                next = Math.max(next, row.last + 1);
+            }
+            if (next <= leds)
+                out.push([next, leds]);
+            return out;
+        }
+
+        // The row "Add Strip" divides when every LED is taken: the last on
+        // the channel, or the longest when that one has a single LED.
+        function rowToDivide() {
+            let last = -1, longest = -1;
+            for (let i = 0; i < stripRows.count; ++i) {
+                const row = rowAt(i);
+                if (last < 0 || row.first > rowAt(last).first)
+                    last = i;
+                if (longest < 0 || row.last - row.first > rowAt(longest).last - rowAt(longest).first)
+                    longest = i;
+            }
+            const row = last < 0 || rowAt(last).last === rowAt(last).first ? longest : last;
+            return row >= 0 && rowAt(row).last > rowAt(row).first ? row : -1;
+        }
+
+        // Why "Add Strip" is disabled, or what it will do ("" = add the
+        // free LEDs).
+        readonly property bool canAdd: {
+            revision;
+            return rowsValid && stripRows.count < 64 && (gaps().length > 0 || rowToDivide() >= 0);
+        }
+        readonly property string addHint: {
+            revision;
+            if (!rowsValid)
+                return qsTr("Fix the marked strips before adding another.");
+            if (stripRows.count >= 64)
+                return qsTr("A channel can have at most 64 strips.");
+            if (gaps().length > 0)
+                return "";
+            return rowToDivide() >= 0 ? qsTr("Every LED is in a strip: adding one divides an existing strip in two.")
+                                      : qsTr("Every LED already has its own strip.");
+        }
+
+        // The new row takes the free LEDs after the last strip, else the
+        // first gap, else half of an existing strip: never an overlap.
+        function addRow() {
+            const free = gaps();
+            if (free.length > 0) {
+                const [first, last] = free[free.length - 1][1] === leds ? free[free.length - 1] : free[0];
+                stripRows.append({ label: "", first: first, last: last, toEnd: last === leds });
+            } else {
+                const i = rowToDivide();
+                if (i < 0)
+                    return;
+                const row = rowAt(i);
+                const last = row.last;
+                const toEnd = row.toEnd;
+                const middle = row.first + Math.floor((last - row.first + 1) / 2) - 1;
+                stripRows.setProperty(i, "last", middle);
+                stripRows.setProperty(i, "toEnd", false);
+                stripRows.append({ label: "", first: middle + 1, last: last, toEnd: toEnd });
+            }
             splitDialog.applyError = "";
             ++splitDialog.revision;
+        }
+
+        function removeRow(i) {
+            stripRows.remove(i);
+            splitDialog.applyError = "";
+            ++splitDialog.revision;
+            // The focused row is gone.
+            const row = stripRepeater.itemAt(Math.min(i, stripRows.count - 1));
+            if (row !== null)
+                row.focusName();
         }
 
         function rowName(row, i) {
@@ -644,9 +1036,9 @@ Kirigami.Page {
                 else if (row.last < row.first)
                     error = qsTr("The last LED comes before the first.");
                 else if (row.first > leds)
-                    error = qsTr("The zone has only %1 LEDs.").arg(leds);
+                    error = qsTr("The channel has only %n LED(s).", "", leds);
                 else if (row.last > leds)
-                    error = qsTr("Ends after the zone's last LED (%1).").arg(leds);
+                    error = qsTr("Ends after the channel's last LED (%1).").arg(leds);
                 else {
                     for (let j = 0; j < stripRows.count; ++j) {
                         const other = rowAt(j);
@@ -672,20 +1064,8 @@ Kirigami.Page {
             revision;
             if (!rowsValid)
                 return "";
-            const rows = [];
-            for (let i = 0; i < stripRows.count; ++i)
-                rows.push(rowAt(i));
-            rows.sort((a, b) => a.first - b.first);
-            const gaps = [];
-            let next = 1;
-            for (const row of rows) {
-                if (row.first > next)
-                    gaps.push(row.first - 1 === next ? qsTr("LED %1").arg(next) : qsTr("LEDs %1–%2").arg(next).arg(row.first - 1));
-                next = Math.max(next, row.last + 1);
-            }
-            if (next <= leds)
-                gaps.push(next === leds ? qsTr("LED %1").arg(next) : qsTr("LEDs %1–%2").arg(next).arg(leds));
-            return gaps.join(", ");
+            return lightingPage.uncoveredText(gaps().map(
+                ([first, last]) => lightingPage.rangeText(first - 1, last - first + 1, leds)));
         }
 
         // [{label, first, count}] for the client. A row reaching the last
@@ -712,7 +1092,13 @@ Kirigami.Page {
             }
             const split = ledSync.isZoneSplit(device, zone);
             lightingPage.select(device, zone, split ? -1 : 0, true);
+            splitDialog.applied = true;
             close();
+        }
+        // The button that opened it may be gone (other panel).
+        onClosed: {
+            if (applied)
+                lightingPage.selectRow(device, zone, lightingPage.selectedFirst);
         }
 
         customFooterActions: [
@@ -734,11 +1120,36 @@ Kirigami.Page {
 
             Controls.Label {
                 Layout.fillWidth: true
+                // Without it the unwrapped text sets the dialog's width.
+                Layout.preferredWidth: Kirigami.Units.gridUnit * 30
                 wrapMode: Text.Wrap
-                text: qsTr("One channel can feed several strips chained together. Give each strip its LEDs (counted from 1 at the connector, %1 in this zone) and a name; each is then placed and rotated on its own.").arg(splitDialog.leds)
+                text: qsTr("One channel can feed several strips chained together. Give each strip its LEDs, counted from 1 at the connector, and a name; each is then placed and rotated on its own. This channel has %n LED(s).", "", splitDialog.leds)
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: Kirigami.Units.smallSpacing
+                spacing: Kirigami.Units.smallSpacing
+                SecondaryLabel {
+                    Layout.fillWidth: true
+                    text: qsTr("Name")
+                    Accessible.ignored: true
+                }
+                SecondaryLabel {
+                    Layout.preferredWidth: splitDialog.spinWidth
+                    text: qsTr("First LED")
+                    Accessible.ignored: true
+                }
+                SecondaryLabel {
+                    Layout.preferredWidth: splitDialog.spinWidth
+                    text: qsTr("Last LED")
+                    Accessible.ignored: true
+                }
+                Item { Layout.preferredWidth: splitDialog.buttonWidth }
             }
 
             Repeater {
+                id: stripRepeater
                 model: stripRows
                 delegate: ColumnLayout {
                     id: stripRow
@@ -747,6 +1158,7 @@ Kirigami.Page {
                     required property int first
                     required property int last
                     readonly property string error: splitDialog.rowErrors[index] !== undefined ? splitDialog.rowErrors[index] : ""
+                    function focusName() { stripNameEdit.forceActiveFocus(Qt.TabFocusReason); }
                     Layout.fillWidth: true
                     spacing: 0
 
@@ -754,48 +1166,38 @@ Kirigami.Page {
                         Layout.fillWidth: true
                         spacing: Kirigami.Units.smallSpacing
                         Controls.TextField {
+                            id: stripNameEdit
                             Layout.fillWidth: true
                             text: stripRow.label
                             maximumLength: 160
-                            placeholderText: qsTr("Name, e.g. Front Panel")
+                            placeholderText: qsTr("For example Front Panel")
                             Accessible.name: qsTr("Name of strip %1").arg(stripRow.index + 1)
                             onTextEdited: splitDialog.edit(stripRow.index, "label", text)
                         }
-                        Controls.Label {
-                            text: qsTr("LEDs")
-                            Accessible.ignored: true
-                        }
                         Controls.SpinBox {
+                            Layout.preferredWidth: splitDialog.spinWidth
                             from: 1
-                            to: 8192
+                            to: Math.max(1, splitDialog.leds)
                             editable: true
                             value: stripRow.first
                             Accessible.name: qsTr("First LED of strip %1").arg(stripRow.index + 1)
                             onValueModified: splitDialog.edit(stripRow.index, "first", value)
                         }
-                        Controls.Label {
-                            text: "–"
-                            Accessible.ignored: true
-                        }
                         Controls.SpinBox {
+                            Layout.preferredWidth: splitDialog.spinWidth
                             from: 1
-                            to: 8192
+                            to: Math.max(1, splitDialog.leds)
                             editable: true
                             value: stripRow.last
                             Accessible.name: qsTr("Last LED of strip %1").arg(stripRow.index + 1)
                             onValueModified: splitDialog.edit(stripRow.index, "last", value)
                         }
-                        Controls.ToolButton {
+                        IconButton {
+                            Layout.preferredWidth: splitDialog.buttonWidth
                             icon.name: "list-remove"
                             enabled: stripRows.count > 1
-                            Accessible.name: qsTr("Remove strip %1").arg(stripRow.index + 1)
-                            Controls.ToolTip.visible: hovered
-                            Controls.ToolTip.text: Accessible.name
-                            onClicked: {
-                                stripRows.remove(stripRow.index);
-                                splitDialog.applyError = "";
-                                ++splitDialog.revision;
-                            }
+                            text: qsTr("Remove strip %1").arg(stripRow.index + 1)
+                            onClicked: splitDialog.removeRow(stripRow.index)
                         }
                     }
                     RowLayout {
@@ -808,11 +1210,8 @@ Kirigami.Page {
                             Layout.preferredHeight: Kirigami.Units.iconSizes.small
                             Accessible.ignored: true
                         }
-                        Controls.Label {
+                        SecondaryLabel {
                             Layout.fillWidth: true
-                            wrapMode: Text.Wrap
-                            font: Kirigami.Theme.smallFont
-                            color: Kirigami.Theme.negativeTextColor
                             text: stripRow.error
                             Accessible.role: Accessible.AlertMessage
                         }
@@ -820,20 +1219,27 @@ Kirigami.Page {
                 }
             }
 
-            Controls.Button {
-                text: qsTr("Add strip")
-                icon.name: "list-add"
-                enabled: stripRows.count < 64
-                Accessible.name: qsTr("Add a strip to this zone")
-                onClicked: splitDialog.addRow()
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.largeSpacing
+                Controls.Button {
+                    objectName: "addStripButton"
+                    text: qsTr("Add Strip")
+                    icon.name: "list-add"
+                    enabled: splitDialog.canAdd
+                    Accessible.description: splitDialog.addHint
+                    onClicked: splitDialog.addRow()
+                }
+                SecondaryLabel {
+                    Layout.fillWidth: true
+                    text: splitDialog.addHint
+                }
             }
 
-            Controls.Label {
+            SecondaryLabel {
                 Layout.fillWidth: true
-                visible: splitDialog.uncoveredText !== ""
-                wrapMode: Text.Wrap
-                opacity: 0.8
-                text: qsTr("Rest of the zone: %1 are in no strip and take the colours of the whole wallpaper.").arg(splitDialog.uncoveredText)
+                visible: text !== ""
+                text: splitDialog.uncoveredText
             }
 
             Kirigami.InlineMessage {
@@ -845,20 +1251,17 @@ Kirigami.Page {
         }
     }
 
+
     // The expand / collapse toggle of the selected row.
-    component ExpandToggle: Controls.ToolButton {
+    component ExpandToggle: IconButton {
         property bool expanded: false
         property string rowName: ""
         objectName: "expandToggle"
-        display: Controls.AbstractButton.IconOnly
         icon.name: expanded ? "arrow-down" : (mirrored ? "arrow-left" : "arrow-right")
         text: expanded ? qsTr("Hide the properties of %1").arg(rowName)
                        : qsTr("Show the properties of %1").arg(rowName)
-        Accessible.name: text
         Accessible.expandable: true
         Accessible.expanded: expanded
-        Controls.ToolTip.visible: hovered
-        Controls.ToolTip.text: text
     }
 
     // Scrolls the list so the row (and its nested properties) is visible;
@@ -872,7 +1275,7 @@ Kirigami.Page {
         property Item row: null
         interval: 0
         onTriggered: {
-            if (row === null)
+            if (row === null || !lightingPage.isInside(row, listColumn))
                 return;
             const flick = listScroll.contentItem;
             const top = row.mapToItem(listColumn, 0, 0).y;
@@ -890,7 +1293,7 @@ Kirigami.Page {
         }
     }
 
-    // "Rename channel…": the user's name of one zone (canvas zone_names),
+    // "Rename Channel…": the user's name of one zone (canvas zone_names),
     // whether it is placed, split or neither.
     Kirigami.Dialog {
         id: renameDialog
@@ -899,9 +1302,9 @@ Kirigami.Page {
         property int zone: -1
         readonly property string openRgbName: lightingPage.openRgbZoneName(device, zone)
         readonly property bool hasName: lightingPage.fresh() && device !== ""
-            && (ledSync.channelName(device, zone) !== "" || ledSync.isChannelNameStale(device, zone))
+            && (lightingPage.userName(device, zone) !== "" || ledSync.isChannelNameStale(device, zone))
 
-        title: qsTr("Rename channel")
+        title: qsTr("Rename Channel")
         preferredWidth: Kirigami.Units.gridUnit * 24
         standardButtons: Controls.Dialog.NoButton
         padding: Kirigami.Units.largeSpacing
@@ -909,7 +1312,7 @@ Kirigami.Page {
         function openFor(device, zone) {
             renameDialog.device = device;
             renameDialog.zone = zone;
-            channelNameField.text = ledSync.channelName(device, zone);
+            channelNameField.text = lightingPage.userName(device, zone);
             open();
             channelNameField.forceActiveFocus();
             channelNameField.selectAll();
@@ -918,7 +1321,7 @@ Kirigami.Page {
         function accept() {
             if (channelNameField.text.trim() === "")
                 return;
-            ledSync.setChannelName(device, zone, channelNameField.text);
+            lightingPage.renameChannel(device, zone, channelNameField.text);
             close();
         }
 
@@ -930,12 +1333,12 @@ Kirigami.Page {
                 onTriggered: renameDialog.accept()
             },
             Kirigami.Action {
-                text: qsTr("Reset name")
+                text: qsTr("Reset Name")
                 icon.name: "edit-reset"
                 visible: renameDialog.hasName
                 tooltip: qsTr("Show this channel under its OpenRGB name again")
                 onTriggered: {
-                    ledSync.clearChannelName(renameDialog.device, renameDialog.zone);
+                    lightingPage.renameChannel(renameDialog.device, renameDialog.zone, "");
                     renameDialog.close();
                 }
             },
@@ -950,6 +1353,7 @@ Kirigami.Page {
             spacing: Kirigami.Units.smallSpacing
             Controls.Label {
                 Layout.fillWidth: true
+                Layout.preferredWidth: Kirigami.Units.gridUnit * 22
                 wrapMode: Text.Wrap
                 text: qsTr("OpenRGB calls this channel “%1”. Your name is shown in this list and on the canvas; LED sync itself is not affected.")
                     .arg(renameDialog.openRgbName)
@@ -981,20 +1385,36 @@ Kirigami.Page {
             id: stripPanel
             spacing: Kirigami.Units.smallSpacing
 
+            // The placement this panel was opened for. The selection moves on
+            // before the panel is destroyed, and a name still being typed is
+            // finished then: it must reach this one.
+            property var target: null
+            // An unsplit channel has one name, the channel's; a strip has
+            // its own.
+            function storedName(p) {
+                return lightingPage.isWhole(p) ? lightingPage.userName(p.device, p.zone) : p.label;
+            }
+
             function sync() {
                 const p = lightingPage.selectedPlacement;
                 if (p.device === undefined)
+                    return;
+                if (target === null)
+                    target = { device: p.device, zone: p.zone, first: p.first };
+                else if (target.device !== p.device || target.zone !== p.zone || target.first !== p.first)
                     return;
                 rotationCombo.currentIndex = Math.max(0, rotationCombo.indexOfValue(p.rotation));
                 shapeCombo.currentIndex = Math.max(0, shapeCombo.indexOfValue(p.layout));
                 reverseCheck.checked = p.reverse;
                 if (!labelField.activeFocus)
-                    labelField.text = p.label;
+                    labelField.text = storedName(p);
             }
             Component.onCompleted: sync()
             Connections {
                 target: lightingPage
                 function onSelectedPlacementChanged() { stripPanel.sync(); }
+                // The channel's name is not part of the placement.
+                function onCanvasRevisionChanged() { stripPanel.sync(); }
             }
 
             Kirigami.FormLayout {
@@ -1006,12 +1426,22 @@ Kirigami.Page {
                     Kirigami.FormData.label: qsTr("Name:")
                     Layout.fillWidth: true
                     maximumLength: 160 // UTF-16 units; the client cuts to 80 code points
-                    placeholderText: lightingPage.channelTitle(lightingPage.selectedDevice, lightingPage.selectedZone)
-                    Accessible.name: qsTr("Name of the selected strip")
-                    Accessible.description: qsTr("Shown on the canvas and in the list, for example “Front Panel”. Leave empty to use the channel name.")
+                    placeholderText: lightingPage.selectedSplit
+                        ? lightingPage.channelTitle(lightingPage.selectedDevice, lightingPage.selectedZone)
+                        : lightingPage.openRgbZoneName(lightingPage.selectedDevice, lightingPage.selectedZone)
+                    Accessible.name: lightingPage.selectedSplit
+                        ? qsTr("Name of the selected strip") : qsTr("Name of the selected channel")
+                    Accessible.description: lightingPage.selectedSplit
+                        ? qsTr("Shown on the canvas and in the list, for example “Front Panel”. Leave empty to use the channel name.")
+                        : qsTr("Shown on the canvas and in the list. Leave empty to use the OpenRGB name.")
                     onEditingFinished: {
-                        const p = lightingPage.selectedPlacement;
-                        if (p.device !== undefined && text !== p.label)
+                        const t = stripPanel.target;
+                        const p = t !== null ? ledSync.placement(t.device, t.zone, t.first) : ({});
+                        if (p.device === undefined || text === stripPanel.storedName(p))
+                            return;
+                        if (lightingPage.isWhole(p))
+                            lightingPage.renameChannel(p.device, p.zone, text);
+                        else
                             ledSync.setPartLabel(p.device, p.zone, p.first, text);
                     }
                 }
@@ -1030,17 +1460,15 @@ Kirigami.Page {
                             const info = lightingPage.selectedZoneInfo;
                             const range = lightingPage.placementRange(p);
                             if (info === null)
-                                return range === "" ? qsTr("The whole zone") : range;
-                            return range === "" ? qsTr("All %1 of the zone").arg(info.leds)
+                                return range === "" ? qsTr("The whole channel") : range;
+                            return range === "" ? qsTr("All %n LED(s)", "", info.leds)
                                                 : qsTr("%1 of %2").arg(range).arg(info.leds);
                         }
                     }
                     Controls.Button {
                         visible: lightingPage.canSplit(lightingPage.selectedZoneInfo)
-                        text: lightingPage.selectedSplit ? qsTr("Edit strips…") : qsTr("Split…")
+                        text: lightingPage.selectedSplit ? qsTr("Edit Strips…") : qsTr("Split Into Strips…")
                         icon.name: "view-split-left-right"
-                        Accessible.name: lightingPage.selectedSplit
-                            ? qsTr("Edit the strips of this channel") : qsTr("Split this channel into strips")
                         Accessible.description: rangeSummary.text
                         onClicked: splitDialog.openFor(lightingPage.selectedDevice, lightingPage.selectedZone)
                     }
@@ -1059,16 +1487,16 @@ Kirigami.Page {
                     ]
                     // A wheel over the list must scroll it, not rotate.
                     wheelEnabled: false
-                    Accessible.name: qsTr("Rotation of the selected strip")
+                    Accessible.name: qsTr("Rotation of the selected placement")
                     Accessible.description: directionLabel.text
                     onActivated: function(index) { lightingPage.setSelectedRotation(valueAt(index)); }
                 }
-                // Single-type and 1-LED zones are one block of colour
+                // Single-type and 1-LED channels are one block of colour
                 // whatever the layout: no choice to offer.
                 Controls.Label {
                     Kirigami.FormData.label: qsTr("Shape:")
                     visible: lightingPage.selectedIsBlock
-                    text: qsTr("One block (the whole rectangle shows one colour)")
+                    text: qsTr("One block (the whole rectangle shows one color)")
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
                 }
@@ -1080,13 +1508,13 @@ Kirigami.Page {
                     textRole: "text"
                     valueRole: "value"
                     model: [
-                        { text: qsTr("Auto (from the zone type)"), value: "auto" },
+                        { text: qsTr("Auto (from the channel type)"), value: "auto" },
                         { text: qsTr("Line"), value: "line" },
                         { text: qsTr("Ring (fan)"), value: "ring" }
                     ]
                     wheelEnabled: false
-                    Accessible.name: qsTr("LED layout of the selected strip")
-                    Accessible.description: qsTr("Auto follows the zone type; Ring places the LEDs on a circle, for fans and coolers.")
+                    Accessible.name: qsTr("Shape of the selected placement")
+                    Accessible.description: qsTr("Auto follows the channel type; Ring places the LEDs on a circle, for fans and coolers.")
                     onActivated: function(index) { lightingPage.setSelectedLayout(valueAt(index)); }
                 }
                 Controls.CheckBox {
@@ -1094,7 +1522,6 @@ Kirigami.Page {
                     objectName: "reverseCheck"
                     Kirigami.FormData.label: qsTr("Order:")
                     text: qsTr("Reverse LED order")
-                    Accessible.name: qsTr("Reverse the LED order of the selected strip")
                     Accessible.description: directionLabel.text
                     onToggled: lightingPage.updateSelected({ reverse: checked })
                 }
@@ -1134,7 +1561,7 @@ Kirigami.Page {
                 Controls.Button {
                     text: qsTr("Rotate")
                     icon.name: "object-rotate-right"
-                    Accessible.name: qsTr("Rotate the selected strip by 90°")
+                    Accessible.name: qsTr("Rotate the selected placement by 90°")
                     Accessible.description: axisHint.text
                     // 0↔90 and 180↔270 keep the first LED at the start
                     // (left/top) or the end (right/bottom). The rectangle
@@ -1163,9 +1590,8 @@ Kirigami.Page {
                     wrapMode: Text.Wrap
                     font: Kirigami.Theme.smallFont
                     text: lightingPage.selectedClamped
-                        ? qsTr("This strip reaches past the zone's %1 LEDs; LED sync drives the %2 that exist.")
-                            .arg(lightingPage.selectedZoneInfo.leds)
-                            .arg(lightingPage.partLeds(lightingPage.selectedPlacement))
+                        ? qsTr("This strip reaches past the end of the channel. LED sync drives the %n LED(s) that exist.", "",
+                               lightingPage.partLeds(lightingPage.selectedPlacement))
                         : ""
                 }
             }
@@ -1182,17 +1608,20 @@ Kirigami.Page {
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
                     text: lightingPage.selectedBeyondZone
-                        ? qsTr("This strip starts at LED %1, but the zone has only %2 LEDs now. LED sync ignores it until its LEDs are edited.")
-                            .arg(lightingPage.selectedPlacement.first + 1).arg(lightingPage.selectedZoneInfo.leds)
-                        : qsTr("This placement was made for “%1”, but this zone is now “%2”. LED sync ignores it until it is re-linked.")
-                            .arg(lightingPage.selectedPlaced ? lightingPage.selectedPlacement.zoneName : "")
-                            .arg(lightingPage.selectedZoneInfo !== null ? lightingPage.selectedZoneInfo.name : qsTr("not listed"))
+                        ? qsTr("This strip starts at LED %1, but the channel has only %n LED(s) now. LED sync ignores it until its LEDs are edited.", "",
+                               lightingPage.selectedZoneInfo.leds).arg(lightingPage.selectedPlacement.first + 1)
+                        : !lightingPage.selectedStale ? ""
+                        : lightingPage.selectedZoneInfo === null
+                        ? qsTr("This placement was made for “%1”, which OpenRGB no longer lists. LED sync ignores it.")
+                            .arg(lightingPage.selectedPlacement.zoneName)
+                        : qsTr("This placement was made for “%1”, but this channel is now “%2”. LED sync ignores it until it is re-linked.")
+                            .arg(lightingPage.selectedPlacement.zoneName).arg(lightingPage.selectedZoneInfo.name)
                 }
                 Controls.Button {
-                    visible: !lightingPage.selectedBeyondZone
-                    text: qsTr("Re-link to this zone")
+                    visible: !lightingPage.selectedBeyondZone && lightingPage.selectedZoneInfo !== null
+                        && lightingPage.selectedZoneInfo.hasName
+                    text: qsTr("Re-link to This Channel")
                     icon.name: "insert-link"
-                    enabled: lightingPage.selectedZoneInfo !== null && lightingPage.selectedZoneInfo.hasName
                     Accessible.description: staleNote.text
                     onClicked: ledSync.relinkPlacement(lightingPage.selectedDevice, lightingPage.selectedZone)
                 }
@@ -1207,8 +1636,8 @@ Kirigami.Page {
                     enabled: lightingPage.identifyEnabled
                     Accessible.name: lightingPage.identifyName
                     Accessible.description: lightingPage.identifyDescription
-                    Controls.ToolTip.visible: hovered
-                    Controls.ToolTip.text: Accessible.description
+                    Controls.ToolTip.visible: hovered || visualFocus
+                    Controls.ToolTip.text: lightingPage.identifyDescription
                     onClicked: lightingPage.identifySelected()
                 }
                 Controls.Button {
@@ -1218,16 +1647,13 @@ Kirigami.Page {
                         ? qsTr("Remove the selected strip from the canvas")
                         : qsTr("Remove the selected channel from the canvas")
                     Accessible.description: lightingPage.selectedSplit
-                        ? qsTr("Its LEDs then take the colours of the whole wallpaper. Edit strips adds it back.") : ""
+                        ? qsTr("Its LEDs then take the colors of the whole wallpaper. Edit Strips adds it back.") : ""
                     onClicked: lightingPage.removeSelected()
                 }
             }
-            Controls.Label {
+            Loader {
                 Layout.fillWidth: true
-                visible: identifyTimer.running
-                wrapMode: Text.Wrap
-                text: qsTr("Flashing the LEDs…")
-                Accessible.role: Accessible.AlertMessage
+                sourceComponent: identifyNoteComponent
             }
         }
     }
@@ -1246,13 +1672,13 @@ Kirigami.Page {
                 wrapMode: Text.Wrap
                 text: {
                     const parts = lightingPage.selectedParts;
-                    let text = parts.length === 1 ? qsTr("Split into 1 strip:")
-                                                  : qsTr("Split into %1 strips:").arg(parts.length);
+                    let text = qsTr("Split into %n strip(s):", "", parts.length);
                     for (const p of parts)
                         text += "\n• " + qsTr("%1 (%2)").arg(lightingPage.partTitle(p)).arg(lightingPage.placementRange(p));
-                    const rest = lightingPage.uncoveredRanges(lightingPage.selectedDevice, lightingPage.selectedZone);
-                    if (rest.length > 0)
-                        text += "\n" + qsTr("%1 are in no strip: they take the colours of the whole wallpaper.").arg(rest.join(", "));
+                    const rest = lightingPage.uncoveredText(
+                        lightingPage.uncoveredRanges(lightingPage.selectedDevice, lightingPage.selectedZone));
+                    if (rest !== "")
+                        text += "\n" + rest;
                     return text;
                 }
             }
@@ -1260,7 +1686,7 @@ Kirigami.Page {
                 Layout.fillWidth: true
                 visible: lightingPage.selectedFirst >= 0
                 wrapMode: Text.Wrap
-                text: qsTr("Not placed: this channel takes the colours of the whole wallpaper.")
+                text: qsTr("Not placed: this channel takes the colors of the whole wallpaper.")
             }
             Flow {
                 Layout.fillWidth: true
@@ -1269,32 +1695,29 @@ Kirigami.Page {
                     visible: lightingPage.selectedFirst >= 0 && lightingPage.selectedZoneInfo !== null
                     text: qsTr("Place")
                     icon.name: "list-add"
+                    highlighted: true
+                    // The desktop style draws the accent from this, not from `highlighted`.
+                    Accessible.defaultButton: true
                     enabled: ledSync.placements.length < ledSync.maxPlacements
                     Accessible.name: qsTr("Place the selected channel on the canvas")
                     onClicked: lightingPage.place(lightingPage.selectedDevice, lightingPage.selectedZone)
                 }
                 Controls.Button {
                     visible: lightingPage.canSplit(lightingPage.selectedZoneInfo)
-                    text: lightingPage.selectedSplit ? qsTr("Edit strips…") : qsTr("Split into strips…")
+                    text: lightingPage.selectedSplit ? qsTr("Edit Strips…") : qsTr("Split Into Strips…")
                     icon.name: "view-split-left-right"
-                    Accessible.name: lightingPage.selectedSplit
-                        ? qsTr("Edit the strips of this channel")
-                        : qsTr("Split this channel into strips, each placed on its own")
+                    Accessible.description: qsTr("Each strip is placed on its own.")
                     onClicked: splitDialog.openFor(lightingPage.selectedDevice, lightingPage.selectedZone)
                 }
                 Controls.Button {
                     visible: lightingPage.selectedSplit && lightingPage.selectedFirst < 0
-                    text: qsTr("Merge into one")
+                    text: qsTr("Merge Into One")
                     icon.name: "merge"
-                    Accessible.name: qsTr("Merge the strips back into one channel")
                     Accessible.description: qsTr("The channel becomes one placement again, where its first strip is.")
-                    onClicked: {
-                        ledSync.mergeZone(lightingPage.selectedDevice, lightingPage.selectedZone);
-                        lightingPage.selectedFirst = 0;
-                    }
+                    onClicked: lightingPage.mergeSelected()
                 }
                 Controls.Button {
-                    text: qsTr("Rename channel…")
+                    text: qsTr("Rename Channel…")
                     icon.name: "edit-rename"
                     onClicked: renameDialog.openFor(lightingPage.selectedDevice, lightingPage.selectedZone)
                 }
@@ -1304,17 +1727,14 @@ Kirigami.Page {
                     enabled: lightingPage.identifyEnabled
                     Accessible.name: lightingPage.identifyName
                     Accessible.description: lightingPage.identifyDescription
-                    Controls.ToolTip.visible: hovered
-                    Controls.ToolTip.text: Accessible.description
+                    Controls.ToolTip.visible: hovered || visualFocus
+                    Controls.ToolTip.text: lightingPage.identifyDescription
                     onClicked: lightingPage.identifySelected()
                 }
             }
-            Controls.Label {
+            Loader {
                 Layout.fillWidth: true
-                visible: identifyTimer.running
-                wrapMode: Text.Wrap
-                text: qsTr("Flashing the LEDs…")
-                Accessible.role: Accessible.AlertMessage
+                sourceComponent: identifyNoteComponent
             }
         }
     }
@@ -1324,11 +1744,39 @@ Kirigami.Page {
         && selectedDeviceSynced
     readonly property string identifyName: selectedPlaced && placementRange(selectedPlacement) !== ""
         ? qsTr("Identify the selected strip") : qsTr("Identify the selected channel")
-    readonly property string identifyDescription: !selectedDeviceSynced
-        ? qsTr("Not available: LED sync leaves this device alone. Turn it on in Settings to identify its zones.")
-        : ledSync.state !== "active"
-        ? qsTr("Available while LED sync is connected to OpenRGB and not paused.")
+    // Why it is disabled ("" = it is not): shown under the buttons.
+    readonly property string identifyProblem: identifyEnabled ? ""
+        : selectedZoneInfo === null
+        ? qsTr("Identify is not available: OpenRGB does not list this channel right now.")
+        : !selectedDeviceSynced
+        ? qsTr("Identify is not available: this device is not synced. Turn it on in Settings.")
+        : qsTr("Identify is available while LED sync is connected to OpenRGB and not paused.")
+    readonly property string identifyDescription: identifyProblem !== "" ? identifyProblem
         : qsTr("Flashes these LEDs for about two seconds so you can see which ones they are.")
+    Component {
+        id: identifyNoteComponent
+
+        ColumnLayout {
+            spacing: 0
+            SecondaryLabel {
+                objectName: "identifyNote"
+                Layout.fillWidth: true
+                visible: text !== ""
+                text: identifyTimer.running ? qsTr("Flashing the LEDs…") : lightingPage.identifyProblem
+                Accessible.role: identifyTimer.running ? Accessible.AlertMessage : Accessible.StaticText
+            }
+            Kirigami.LinkButton {
+                visible: !lightingPage.selectedDeviceSynced
+                text: qsTr("Open Settings")
+                onClicked: lightingPage.openSettingsRequested()
+            }
+            SecondaryLabel {
+                Layout.fillWidth: true
+                visible: !lightingPage.selectedPlaced && ledSync.placements.length >= ledSync.maxPlacements
+                text: qsTr("The canvas is full. Remove a placement to place another.")
+            }
+        }
+    }
     function identifySelected() {
         const p = selectedPlacement;
         if (p.device !== undefined)
@@ -1345,8 +1793,248 @@ Kirigami.Page {
         function onIdentifySent() { identifyTimer.restart(); }
     }
 
+    // One channel of the list: its row, its nested properties, its strips.
+    Component {
+        id: channelRowComponent
+
+        ColumnLayout {
+            id: zoneColumn
+            required property string modelData // "device/zone"
+            readonly property string deviceId: modelData.split("/")[0]
+            readonly property int zoneIndex: parseInt(modelData.split("/")[1])
+            readonly property var info: lightingPage.zoneInfo(deviceId, zoneIndex)
+            readonly property string openRgbName: lightingPage.openRgbZoneName(deviceId, zoneIndex)
+            readonly property var parts: lightingPage.fresh()
+                ? ledSync.zoneParts(deviceId, zoneIndex) : []
+            readonly property bool split: lightingPage.fresh()
+                && ledSync.isZoneSplit(deviceId, zoneIndex)
+            // The whole-zone placement (unsplit), or undefined.
+            readonly property var whole: !split && parts.length === 1 ? parts[0] : undefined
+            readonly property bool placed: parts.length > 0
+            // The strips' first LEDs ("0,7"): a string, so it
+            // notifies only when the set of strips changes and
+            // the strip rows (and an open properties panel) are
+            // not rebuilt by every edit.
+            readonly property string stripFirsts: split
+                ? parts.map(p => p.first).join(",") : ""
+            readonly property var uncovered: split ? lightingPage.uncoveredRanges(deviceId, zoneIndex) : []
+            // The user's channel name, else OpenRGB's.
+            readonly property string title: lightingPage.channelTitle(deviceId, zoneIndex)
+            readonly property bool stale: lightingPage.fresh() && whole !== undefined
+                && ledSync.isPlacementStale(deviceId, zoneIndex, 0)
+            readonly property string stateText: split ? qsTr("%n strip(s)", "", parts.length)
+                : stale ? qsTr("Ignored by LED sync")
+                : placed ? qsTr("Placed") : qsTr("Not placed")
+            readonly property bool rowSelected: lightingPage.isSelected(deviceId, zoneIndex, split ? -1 : 0)
+            readonly property bool expanded: rowSelected && lightingPage.selectionExpanded
+            Layout.fillWidth: true
+            spacing: 0
+
+            Connections {
+                target: lightingPage
+                function onRevealSerialChanged() {
+                    if (!zoneColumn.rowSelected)
+                        return;
+                    if (lightingPage.focusSelectedRow)
+                        zoneDelegate.forceActiveFocus(Qt.TabFocusReason);
+                    lightingPage.reveal(zoneColumn);
+                }
+            }
+
+            Controls.ItemDelegate {
+                id: zoneDelegate
+                // An ItemDelegate is no Tab stop by itself.
+                focusPolicy: Qt.StrongFocus
+                objectName: "zoneRow/" + zoneColumn.deviceId + "/" + zoneColumn.zoneIndex
+                Layout.fillWidth: true
+                highlighted: zoneColumn.rowSelected
+                text: zoneColumn.title
+                Accessible.name: zoneColumn.title === zoneColumn.openRgbName
+                    ? qsTr("%1, %2").arg(zoneColumn.title).arg(zoneColumn.stateText)
+                    : qsTr("%1 (%2), %3").arg(zoneColumn.title).arg(zoneColumn.openRgbName).arg(zoneColumn.stateText)
+                Accessible.description: lightingPage.kindText(zoneColumn.info)
+                Accessible.selectable: true
+                Accessible.selected: zoneColumn.rowSelected
+                onClicked: lightingPage.selectZone(zoneColumn.deviceId, zoneColumn.zoneIndex)
+
+                contentItem: RowLayout {
+                    spacing: Kirigami.Units.smallSpacing
+                    Kirigami.Icon {
+                        // Placed state is also in the text below.
+                        source: zoneColumn.split ? "view-split-left-right"
+                            : zoneColumn.stale ? "emblem-warning"
+                            : zoneColumn.placed ? "checkmark" : ""
+                        Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                        Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                        Accessible.ignored: true
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 0
+                        Controls.Label {
+                            Layout.fillWidth: true
+                            text: zoneColumn.title
+                            elide: Text.ElideRight
+                            color: zoneDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+                        }
+                        // The state first: the end is what gets elided.
+                        SecondaryLabel {
+                            objectName: "zoneSubtitle"
+                            Layout.fillWidth: true
+                            text: zoneColumn.title !== zoneColumn.openRgbName
+                                ? qsTr("%1 · %2 · %3").arg(zoneColumn.stateText)
+                                    .arg(lightingPage.kindText(zoneColumn.info)).arg(zoneColumn.openRgbName)
+                                : qsTr("%1 · %2").arg(zoneColumn.stateText)
+                                    .arg(lightingPage.kindText(zoneColumn.info))
+                            wrapMode: Text.NoWrap
+                            elide: Text.ElideRight
+                            color: zoneDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+                        }
+                    }
+                    IconButton {
+                        objectName: "renameButton"
+                        icon.name: "edit-rename"
+                        text: qsTr("Rename channel %1").arg(zoneColumn.title)
+                        onClicked: renameDialog.openFor(zoneColumn.deviceId, zoneColumn.zoneIndex)
+                    }
+                    Controls.Button {
+                        // The open panel offers it too.
+                        visible: !zoneColumn.placed && !zoneColumn.expanded
+                        text: qsTr("Place")
+                        icon.name: "list-add"
+                        enabled: ledSync.placements.length < ledSync.maxPlacements
+                        Accessible.name: qsTr("Place %1 on the canvas").arg(zoneColumn.title)
+                        onClicked: lightingPage.place(zoneColumn.deviceId, zoneColumn.zoneIndex)
+                    }
+                    ExpandToggle {
+                        visible: zoneColumn.rowSelected
+                        expanded: zoneColumn.expanded
+                        onClicked: lightingPage.selectionExpanded = !lightingPage.selectionExpanded
+                        rowName: zoneColumn.title
+                    }
+                }
+            }
+
+            // The channel's own properties: its
+            // whole-zone placement, or (unplaced /
+            // split) the channel's actions.
+            Loader {
+                Layout.fillWidth: true
+                Layout.leftMargin: lightingPage.listIndent
+                active: zoneColumn.expanded
+                visible: active
+                sourceComponent: lightingPage.selectedPlaced ? stripPanelComponent : zonePanelComponent
+            }
+
+            // Strips of a split zone, by first LED.
+            Repeater {
+                model: zoneColumn.stripFirsts === "" ? [] : zoneColumn.stripFirsts.split(",")
+                delegate: ColumnLayout {
+                    id: partColumn
+                    required property string modelData
+                    readonly property int firstLed: parseInt(modelData)
+                    // The strip itself, live.
+                    readonly property var part: lightingPage.fresh()
+                        ? ledSync.placement(zoneColumn.deviceId, zoneColumn.zoneIndex, firstLed) : ({})
+                    readonly property string range: partColumn.part.device !== undefined ? lightingPage.placementRange(partColumn.part) : ""
+                    readonly property bool stale: lightingPage.fresh()
+                        && ledSync.isPlacementStale(zoneColumn.deviceId, zoneColumn.zoneIndex, firstLed)
+                    readonly property bool clamped: lightingPage.fresh()
+                        && ledSync.isPartClamped(zoneColumn.deviceId, zoneColumn.zoneIndex, firstLed)
+                    readonly property string stateText: stale ? qsTr("Ignored by LED sync")
+                        : clamped ? qsTr("Placed, shortened to the channel")
+                        : qsTr("Placed")
+                    readonly property string title: partColumn.part.device !== undefined ? lightingPage.partTitle(partColumn.part) : ""
+                    readonly property bool rowSelected: lightingPage.isSelected(zoneColumn.deviceId, zoneColumn.zoneIndex, firstLed)
+                    readonly property bool expanded: rowSelected && lightingPage.selectionExpanded
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    Connections {
+                        target: lightingPage
+                        function onRevealSerialChanged() {
+                            if (!partColumn.rowSelected)
+                                return;
+                            if (lightingPage.focusSelectedRow)
+                                partDelegate.forceActiveFocus(Qt.TabFocusReason);
+                            lightingPage.reveal(partColumn);
+                        }
+                    }
+
+                    Controls.ItemDelegate {
+                        id: partDelegate
+                        focusPolicy: Qt.StrongFocus
+                        objectName: "stripRow/" + zoneColumn.deviceId + "/"
+                            + zoneColumn.zoneIndex + "/" + partColumn.firstLed
+                        Layout.fillWidth: true
+                        Layout.leftMargin: lightingPage.listIndent
+                        highlighted: partColumn.rowSelected
+                        text: partColumn.title
+                        Accessible.name: qsTr("%1, %2, %3").arg(text).arg(partColumn.range).arg(partColumn.stateText)
+                        Accessible.selectable: true
+                        Accessible.selected: partColumn.rowSelected
+                        Accessible.description: qsTr("Strip of %1").arg(zoneColumn.title)
+                        onClicked: lightingPage.select(zoneColumn.deviceId, zoneColumn.zoneIndex,
+                                                       partColumn.firstLed, true)
+
+                        contentItem: RowLayout {
+                            spacing: Kirigami.Units.smallSpacing
+                            Kirigami.Icon {
+                                source: partColumn.stale ? "emblem-warning" : "checkmark"
+                                Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                                Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                                Accessible.ignored: true
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 0
+                                Controls.Label {
+                                    Layout.fillWidth: true
+                                    text: partColumn.title
+                                    elide: Text.ElideRight
+                                    color: partDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+                                }
+                                SecondaryLabel {
+                                    Layout.fillWidth: true
+                                    text: qsTr("%1 · %2").arg(partColumn.stateText).arg(partColumn.range)
+                                    wrapMode: Text.NoWrap
+                                    elide: Text.ElideRight
+                                    color: partDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+                                }
+                            }
+                            ExpandToggle {
+                                visible: partColumn.rowSelected
+                                expanded: partColumn.expanded
+                                onClicked: lightingPage.selectionExpanded = !lightingPage.selectionExpanded
+                                rowName: partColumn.title
+                            }
+                        }
+                    }
+
+                    Loader {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: lightingPage.listIndent * 2
+                        active: partColumn.expanded
+                        visible: active
+                        sourceComponent: stripPanelComponent
+                    }
+                }
+            }
+
+            SecondaryLabel {
+                Layout.fillWidth: true
+                Layout.leftMargin: lightingPage.listIndent * 2
+                // The open panel of the channel says it too.
+                visible: text !== "" && !zoneColumn.expanded
+                text: lightingPage.uncoveredText(zoneColumn.uncovered)
+            }
+        }
+    }
+
     // ---- Content -------------------------------------------------------------
     Kirigami.PlaceholderMessage {
+        id: placeholderMessage
+        objectName: "placeholderMessage"
         anchors.centerIn: parent
         width: parent.width - Kirigami.Units.gridUnit * 4
         visible: lightingPage.placeholder !== null
@@ -1364,7 +2052,7 @@ Kirigami.Page {
                 if (p === null)
                     return "";
                 return p.action === "settings" ? qsTr("Open Settings")
-                     : p.action === "retry" ? qsTr("Try again") : qsTr("Check again");
+                     : p.action === "retry" ? qsTr("Try Again") : qsTr("Check Again");
             }
             onTriggered: {
                 const p = lightingPage.placeholder;
@@ -1398,14 +2086,14 @@ Kirigami.Page {
         ColumnLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.minimumHeight: Kirigami.Units.gridUnit * 10
+            Layout.minimumHeight: Kirigami.Units.gridUnit * 8
             spacing: Kirigami.Units.smallSpacing
 
             Controls.Label {
                 Layout.fillWidth: true
+                visible: ledSync.placements.length === 0
                 wrapMode: Text.Wrap
-                opacity: 0.8
-                text: qsTr("Place each zone where it sits next to your screen: it then takes the colours of that part of the wallpaper. Zones you do not place take the colours of the whole wallpaper.")
+                text: qsTr("Place each channel where it sits next to your screen: it then takes the colors of that part of the wallpaper. Channels you do not place take the colors of the whole wallpaper.")
             }
 
             Kirigami.InlineMessage {
@@ -1422,34 +2110,39 @@ Kirigami.Page {
                 text: ledSync.canvasError
             }
 
-            // The worker's own verdict on the canvas (led.status canvas).
+            // The worker's own verdict on the canvas (led.status canvas):
+            // one message for both of its problems.
             Kirigami.InlineMessage {
+                objectName: "workerWarning"
                 Layout.fillWidth: true
                 type: Kirigami.MessageType.Warning
-                visible: ledSync.canvasLoadError !== ""
-                text: qsTr("LED sync could not load the latest lighting layout and keeps using the previous one: %1")
-                    .arg(ledSync.canvasLoadError)
-            }
-            Kirigami.InlineMessage {
-                Layout.fillWidth: true
-                type: Kirigami.MessageType.Warning
-                visible: lightingPage.unmatchedPlacements > 0
-                text: lightingPage.unmatchedPlacements === 1
-                    ? qsTr("1 placed zone no longer matches a zone OpenRGB lists (renamed or reordered?). LED sync ignores it, so that zone takes the colours of the whole wallpaper. Select it to re-link or move it.")
-                    : qsTr("%1 placed zones no longer match zones OpenRGB lists (renamed or reordered?). LED sync ignores them, so those zones take the colours of the whole wallpaper. Select one to re-link or move it.").arg(lightingPage.unmatchedPlacements)
+                visible: ledSync.canvasLoadError !== "" || lightingPage.unmatchedPlacements > 0
+                text: {
+                    const problems = [];
+                    if (ledSync.canvasLoadError !== "")
+                        problems.push(qsTr("LED sync could not load the latest lighting layout and keeps using the previous one: %1")
+                            .arg(ledSync.canvasLoadError));
+                    if (lightingPage.unmatchedPlacements > 0)
+                        problems.push(qsTr("Ignored by LED sync: %n placement(s) made for a channel that OpenRGB now lists differently. Select a marked placement to re-link or move it.", "",
+                            lightingPage.unmatchedPlacements));
+                    return problems.join("\n");
+                }
             }
 
             Item {
                 id: canvasContainer
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                // Room for the focus ring around the frame.
+                readonly property real ringSpace: 4
 
                 FocusScope {
                     id: canvasArea
                     objectName: "canvasArea"
 
-                    readonly property real fitWidth: Math.min(canvasContainer.width,
-                                                              canvasContainer.height * lightingPage.frameAspect)
+                    readonly property real fitWidth: Math.max(1, Math.min(
+                        canvasContainer.width - 2 * canvasContainer.ringSpace,
+                        (canvasContainer.height - 2 * canvasContainer.ringSpace) * lightingPage.frameAspect))
                     width: fitWidth
                     height: fitWidth / lightingPage.frameAspect
                     anchors.centerIn: parent
@@ -1457,11 +2150,34 @@ Kirigami.Page {
 
                     Accessible.role: Accessible.Pane
                     Accessible.name: qsTr("Wallpaper frame")
-                    Accessible.description: qsTr("Arrow keys move the selected zone or strip, Shift and arrow keys resize it, Delete removes it.")
+                    Accessible.description: qsTr("Tab and Shift+Tab select the next and previous placement. Arrow keys move it, Shift and arrow keys resize it, Delete removes it, Escape clears the selection.")
 
+                    // Tab / Shift+Tab walk through the placements and leave
+                    // the canvas at the ends; Page Down / Page Up walk
+                    // without leaving; Escape clears the selection.
                     // Arrow keys move the selected placement by 1 % of the
                     // frame, Shift+arrows resize it.
                     Keys.onPressed: function(event) {
+                        switch (event.key) {
+                        case Qt.Key_Tab:
+                        case Qt.Key_Backtab:
+                            if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier))
+                                return;
+                            event.accepted = lightingPage.selectNextPlacement(
+                                event.key === Qt.Key_Tab && !(event.modifiers & Qt.ShiftModifier));
+                            return;
+                        case Qt.Key_PageDown:
+                        case Qt.Key_PageUp:
+                            lightingPage.selectNextPlacement(event.key === Qt.Key_PageDown);
+                            event.accepted = true;
+                            return;
+                        case Qt.Key_Escape:
+                            if (lightingPage.selectedDevice === "")
+                                return;
+                            lightingPage.clearSelection();
+                            event.accepted = true;
+                            return;
+                        }
                         const p = lightingPage.selectedPlacement;
                         if (p.device === undefined)
                             return;
@@ -1489,9 +2205,8 @@ Kirigami.Page {
                     Rectangle {
                         anchors.fill: parent
                         color: Kirigami.Theme.alternateBackgroundColor
-                        border.width: canvasArea.activeFocus ? 2 : 1
-                        border.color: canvasArea.activeFocus ? Kirigami.Theme.focusColor
-                                                             : Qt.alpha(Kirigami.Theme.textColor, 0.3)
+                        border.width: 1
+                        border.color: Qt.alpha(Kirigami.Theme.textColor, 0.3)
                         clip: true
 
                         Image {
@@ -1528,12 +2243,25 @@ Kirigami.Page {
                         }
                     }
 
+                    // The focus ring: around the frame, over everything in
+                    // it, so no wallpaper can hide it.
+                    Rectangle {
+                        objectName: "canvasFocusRing"
+                        anchors.fill: parent
+                        anchors.margins: -3
+                        z: 10
+                        visible: canvasArea.activeFocus
+                        color: "transparent"
+                        border.width: 2
+                        border.color: lightingPage.focusRingColor
+                    }
+
                     // Clicking empty canvas clears the selection.
                     MouseArea {
                         anchors.fill: parent
                         onClicked: {
-                            lightingPage.clearSelection();
                             canvasArea.forceActiveFocus();
+                            lightingPage.clearSelection();
                         }
                     }
 
@@ -1541,7 +2269,9 @@ Kirigami.Page {
                     // updates the existing delegates instead of rebuilding
                     // them, so a save answer never cancels a drag.
                     Repeater {
+                        id: placementRepeater
                         model: ledSync.placementKeys
+                        onItemRemoved: Qt.callLater(lightingPage.layoutLabels)
                         delegate: PlacementItem {
                             required property string modelData
                             objectName: "placement/" + modelData
@@ -1558,15 +2288,19 @@ Kirigami.Page {
                             partLeds: lightingPage.partLeds(livePlacement)
                             label: lightingPage.canvasLabel(livePlacement)
                             direction: lightingPage.directionText(livePlacement, shape)
+                            accentColor: lightingPage.accentColor
                             connected: lightingPage.deviceInfo(device) !== null
                             stale: lightingPage.fresh() && ledSync.isPlacementStale(device, zoneIndex, firstLed)
                             clamped: lightingPage.fresh() && ledSync.isPartClamped(device, zoneIndex, firstLed)
                             selected: device === lightingPage.selectedDevice
                                 && zoneIndex === lightingPage.selectedZone
                                 && firstLed === lightingPage.selectedFirst
-                            // The other strips of a selected zone are outlined.
+                            // The other strips of a selected channel are outlined.
                             sibling: !selected && device === lightingPage.selectedDevice
                                 && zoneIndex === lightingPage.selectedZone
+                            onLabelCandidatesChanged: Qt.callLater(lightingPage.layoutLabels)
+                            onMarkerRectChanged: Qt.callLater(lightingPage.layoutLabels)
+                            onEmphasisedChanged: Qt.callLater(lightingPage.layoutLabels)
                             onSelectRequested: lightingPage.select(device, zoneIndex, firstLed)
                             onGeometryCommitted: function(x, y, w, h) {
                                 const p = ledSync.placement(device, zoneIndex, firstLed);
@@ -1580,13 +2314,41 @@ Kirigami.Page {
                 }
             }
 
-            Controls.Label {
+            RowLayout {
                 Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                opacity: 0.7
-                text: lightingPage.backgroundUrl.toString() === ""
-                    ? qsTr("Frame shown as a grid: apply a wallpaper to see it here.")
-                    : qsTr("Background: the wallpaper applied most recently.")
+                spacing: Kirigami.Units.smallSpacing
+
+                // The caption, or the keys while the canvas has the focus.
+                // As high as the taller one: the canvas does not jump.
+                Item {
+                    Layout.fillWidth: true
+                    implicitHeight: Math.max(backgroundCaption.implicitHeight, keyHint.implicitHeight)
+                    readonly property bool showsKeys: canvasArea.activeFocus && ledSync.placements.length > 0
+                    SecondaryLabel {
+                        id: backgroundCaption
+                        width: parent.width
+                        visible: !parent.showsKeys
+                        text: lightingPage.backgroundUrl.toString() === ""
+                            ? qsTr("Frame shown as a grid: apply a wallpaper to see it here.")
+                            : qsTr("Background: the wallpaper applied most recently.")
+                    }
+                    SecondaryLabel {
+                        id: keyHint
+                        objectName: "keyHint"
+                        width: parent.width
+                        visible: parent.showsKeys
+                        text: qsTr("Tab: next · Arrows: move · Shift+Arrows: resize · Delete: remove · Esc: deselect")
+                    }
+                }
+                Controls.BusyIndicator {
+                    // Always in the layout: a save does not move the text.
+                    opacity: ledSync.canvasBusy ? 1 : 0
+                    running: ledSync.canvasBusy
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                    Accessible.name: qsTr("Saving the lighting layout")
+                    Accessible.ignored: !ledSync.canvasBusy
+                }
             }
         }
 
@@ -1596,8 +2358,9 @@ Kirigami.Page {
         ColumnLayout {
             Layout.fillHeight: true
             Layout.fillWidth: !lightingPage.wide
-            Layout.preferredWidth: lightingPage.wide ? Kirigami.Units.gridUnit * 22 : -1
-            Layout.maximumWidth: lightingPage.wide ? Kirigami.Units.gridUnit * 22 : Number.POSITIVE_INFINITY
+            readonly property real wideWidth: Math.min(Kirigami.Units.gridUnit * 22, lightingPage.width * 0.45)
+            Layout.preferredWidth: lightingPage.wide ? wideWidth : -1
+            Layout.maximumWidth: lightingPage.wide ? wideWidth : Number.POSITIVE_INFINITY
             Layout.maximumHeight: lightingPage.wide ? Number.POSITIVE_INFINITY : lightingPage.height * 0.5
             spacing: Kirigami.Units.smallSpacing
 
@@ -1605,7 +2368,7 @@ Kirigami.Page {
                 id: listScroll
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.minimumHeight: Kirigami.Units.gridUnit * 6
+                Layout.minimumHeight: Kirigami.Units.gridUnit * 5
                 contentWidth: availableWidth
                 Accessible.name: qsTr("Devices and channels")
 
@@ -1620,6 +2383,25 @@ Kirigami.Page {
                             id: deviceDelegate
                             required property var modelData
                             readonly property bool synced: ledSync.disabledDevices.indexOf(modelData.id) < 0
+                            // "device/zone" of its channels, joined: strings, so
+                            // that the rows are rebuilt only when a channel is
+                            // placed or removed, not on every edit.
+                            readonly property string placedKeys: channelKeys(true)
+                            readonly property string unplacedKeys: channelKeys(false)
+                            readonly property int unplacedCount: unplacedKeys === "" ? 0 : unplacedKeys.split(",").length
+                            readonly property bool grouped: unplacedCount > 3
+                            readonly property bool groupOpen: lightingPage.groupOpen(modelData.id)
+                            function channelKeys(placed) {
+                                if (!lightingPage.fresh())
+                                    return "";
+                                const zones = modelData.zones.filter(
+                                    zone => (ledSync.zoneParts(modelData.id, zone.index).length > 0) === placed);
+                                // Not placed: those without LEDs last. (The
+                                // engine's sort is not stable: ties by index.)
+                                if (!placed)
+                                    zones.sort((a, b) => (a.leds === 0) - (b.leds === 0) || a.index - b.index);
+                                return zones.map(zone => modelData.id + "/" + zone.index).join(",");
+                            }
                             Layout.fillWidth: true
                             spacing: 0
 
@@ -1627,292 +2409,56 @@ Kirigami.Page {
                                 Layout.fillWidth: true
                                 text: deviceDelegate.modelData.name
                             }
-                            Controls.Label {
+                            SecondaryLabel {
                                 Layout.fillWidth: true
-                                Layout.leftMargin: Kirigami.Units.largeSpacing
+                                Layout.leftMargin: lightingPage.listIndent
                                 visible: !deviceDelegate.synced
-                                wrapMode: Text.Wrap
-                                opacity: 0.7
                                 text: qsTr("Not synced: LED sync leaves this device alone. Turn it on in Settings.")
                             }
-                            Controls.Label {
+                            SecondaryLabel {
                                 Layout.fillWidth: true
-                                Layout.leftMargin: Kirigami.Units.largeSpacing
+                                Layout.leftMargin: lightingPage.listIndent
                                 visible: deviceDelegate.modelData.zones.length === 0
-                                wrapMode: Text.Wrap
-                                opacity: 0.7
-                                text: qsTr("OpenRGB lists no zones for this device.")
+                                text: qsTr("OpenRGB lists no channels for this device.")
                             }
 
                             Repeater {
-                                model: deviceDelegate.modelData.zones
-                                delegate: ColumnLayout {
-                                    id: zoneColumn
-                                    required property var modelData
-                                    readonly property string deviceId: deviceDelegate.modelData.id
-                                    readonly property int zoneIndex: modelData.index
-                                    readonly property var parts: lightingPage.fresh()
-                                        ? ledSync.zoneParts(deviceId, zoneIndex) : []
-                                    readonly property bool split: lightingPage.fresh()
-                                        && ledSync.isZoneSplit(deviceId, zoneIndex)
-                                    // The whole-zone placement (unsplit), or undefined.
-                                    readonly property var whole: !split && parts.length === 1 ? parts[0] : undefined
-                                    readonly property bool placed: parts.length > 0
-                                    // The strips' first LEDs ("0,7"): a string, so it
-                                    // notifies only when the set of strips changes and
-                                    // the strip rows (and an open properties panel) are
-                                    // not rebuilt by every edit.
-                                    readonly property string stripFirsts: split
-                                        ? parts.map(p => p.first).join(",") : ""
-                                    readonly property var uncovered: split ? lightingPage.uncoveredRanges(deviceId, zoneIndex) : []
-                                    readonly property string userName: lightingPage.channelName(deviceId, zoneIndex)
-                                    // The user's channel name, else a whole placement's
-                                    // label, else OpenRGB's name.
-                                    readonly property string title: userName !== "" ? userName
-                                        : whole !== undefined && whole.label !== "" ? whole.label : modelData.name
-                                    readonly property string stateText: split
-                                        ? (parts.length === 1 ? qsTr("1 strip") : qsTr("%1 strips").arg(parts.length))
-                                        : placed ? qsTr("Placed") : qsTr("Not placed")
-                                    readonly property bool rowSelected: lightingPage.isSelected(deviceId, zoneIndex, split ? -1 : 0)
-                                    readonly property bool expanded: rowSelected && lightingPage.selectionExpanded
-                                    Layout.fillWidth: true
-                                    spacing: 0
+                                model: deviceDelegate.placedKeys === "" ? [] : deviceDelegate.placedKeys.split(",")
+                                delegate: channelRowComponent
+                            }
 
-                                    Connections {
-                                        target: lightingPage
-                                        function onRevealSerialChanged() {
-                                            if (zoneColumn.rowSelected)
-                                                lightingPage.reveal(zoneColumn);
-                                        }
-                                    }
-
-                                    Controls.ItemDelegate {
-                                        id: zoneDelegate
-                                        objectName: "zoneRow/" + zoneColumn.deviceId + "/" + zoneColumn.zoneIndex
-                                        Layout.fillWidth: true
-                                        highlighted: zoneColumn.rowSelected
-                                        text: zoneColumn.title
-                                        Accessible.name: zoneColumn.title === zoneColumn.modelData.name
-                                            ? qsTr("%1, %2").arg(zoneColumn.title).arg(zoneColumn.stateText)
-                                            : qsTr("%1 (%2), %3").arg(zoneColumn.title).arg(zoneColumn.modelData.name).arg(zoneColumn.stateText)
-                                        Accessible.description: lightingPage.kindText(zoneColumn.modelData)
-                                        onClicked: lightingPage.selectZone(zoneColumn.deviceId, zoneColumn.zoneIndex)
-
-                                        contentItem: RowLayout {
-                                            spacing: Kirigami.Units.smallSpacing
-                                            Kirigami.Icon {
-                                                // Placed state is also in the text below.
-                                                source: zoneColumn.split ? "view-split-left-right"
-                                                    : zoneColumn.placed ? "checkmark" : ""
-                                                Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                                                Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                                                Accessible.ignored: true
-                                            }
-                                            ColumnLayout {
-                                                Layout.fillWidth: true
-                                                spacing: 0
-                                                Controls.Label {
-                                                    Layout.fillWidth: true
-                                                    text: zoneColumn.title
-                                                    elide: Text.ElideRight
-                                                    color: zoneDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
-                                                }
-                                                Controls.Label {
-                                                    objectName: "zoneSubtitle"
-                                                    Layout.fillWidth: true
-                                                    text: zoneColumn.title !== zoneColumn.modelData.name
-                                                        ? qsTr("%1 · %2 · %3").arg(zoneColumn.modelData.name)
-                                                            .arg(lightingPage.kindText(zoneColumn.modelData)).arg(zoneColumn.stateText)
-                                                        : qsTr("%1 · %2").arg(lightingPage.kindText(zoneColumn.modelData))
-                                                            .arg(zoneColumn.stateText)
-                                                    elide: Text.ElideRight
-                                                    font: Kirigami.Theme.smallFont
-                                                    opacity: 0.7
-                                                    color: zoneDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
-                                                }
-                                            }
-                                            Controls.ToolButton {
-                                                objectName: "renameButton"
-                                                icon.name: "edit-rename"
-                                                display: Controls.AbstractButton.IconOnly
-                                                text: qsTr("Rename channel…")
-                                                Accessible.name: qsTr("Rename channel %1").arg(zoneColumn.title)
-                                                Controls.ToolTip.visible: hovered
-                                                Controls.ToolTip.text: text
-                                                onClicked: renameDialog.openFor(zoneColumn.deviceId, zoneColumn.zoneIndex)
-                                            }
-                                            Controls.Button {
-                                                // The open panel offers it too.
-                                                visible: !zoneColumn.placed && !zoneColumn.expanded
-                                                text: qsTr("Place")
-                                                icon.name: "list-add"
-                                                enabled: ledSync.placements.length < ledSync.maxPlacements
-                                                Accessible.name: qsTr("Place %1 on the canvas").arg(zoneColumn.title)
-                                                onClicked: lightingPage.place(zoneColumn.deviceId, zoneColumn.zoneIndex)
-                                            }
-                                            ExpandToggle {
-                                                visible: zoneColumn.rowSelected
-                                                expanded: zoneColumn.expanded
-                                                onClicked: lightingPage.selectionExpanded = !lightingPage.selectionExpanded
-                                                rowName: zoneColumn.title
-                                            }
-                                        }
-                                    }
-
-                                    // The channel's own properties: its
-                                    // whole-zone placement, or (unplaced /
-                                    // split) the channel's actions.
-                                    Loader {
-                                        Layout.fillWidth: true
-                                        Layout.leftMargin: Kirigami.Units.gridUnit
-                                        active: zoneColumn.expanded
-                                        visible: active
-                                        sourceComponent: lightingPage.selectedPlaced ? stripPanelComponent : zonePanelComponent
-                                    }
-
-                                    // Strips of a split zone, by first LED.
-                                    Repeater {
-                                        model: zoneColumn.stripFirsts === "" ? [] : zoneColumn.stripFirsts.split(",")
-                                        delegate: ColumnLayout {
-                                            id: partColumn
-                                            required property string modelData
-                                            readonly property int firstLed: parseInt(modelData)
-                                            // The strip itself, live.
-                                            readonly property var part: lightingPage.fresh()
-                                                ? ledSync.placement(zoneColumn.deviceId, zoneColumn.zoneIndex, firstLed) : ({})
-                                            readonly property string range: partColumn.part.device !== undefined ? lightingPage.placementRange(partColumn.part) : ""
-                                            readonly property bool stale: lightingPage.fresh()
-                                                && ledSync.isPlacementStale(zoneColumn.deviceId, zoneColumn.zoneIndex, firstLed)
-                                            readonly property bool clamped: lightingPage.fresh()
-                                                && ledSync.isPartClamped(zoneColumn.deviceId, zoneColumn.zoneIndex, firstLed)
-                                            readonly property string stateText: stale ? qsTr("Ignored by LED sync")
-                                                : clamped ? qsTr("Placed, shortened to the zone")
-                                                : qsTr("Placed")
-                                            readonly property string title: partColumn.part.device !== undefined ? lightingPage.partTitle(partColumn.part) : ""
-                                            readonly property bool rowSelected: lightingPage.isSelected(zoneColumn.deviceId, zoneColumn.zoneIndex, firstLed)
-                                            readonly property bool expanded: rowSelected && lightingPage.selectionExpanded
-                                            Layout.fillWidth: true
-                                            spacing: 0
-
-                                            Connections {
-                                                target: lightingPage
-                                                function onRevealSerialChanged() {
-                                                    if (partColumn.rowSelected)
-                                                        lightingPage.reveal(partColumn);
-                                                }
-                                            }
-
-                                            Controls.ItemDelegate {
-                                                id: partDelegate
-                                                objectName: "stripRow/" + zoneColumn.deviceId + "/"
-                                                    + zoneColumn.zoneIndex + "/" + partColumn.firstLed
-                                                Layout.fillWidth: true
-                                                leftPadding: Kirigami.Units.gridUnit * 1.5
-                                                highlighted: partColumn.rowSelected
-                                                text: partColumn.title
-                                                Accessible.name: qsTr("%1, %2, %3").arg(text).arg(partColumn.range).arg(partColumn.stateText)
-                                                Accessible.description: qsTr("Strip of %1").arg(zoneColumn.title)
-                                                onClicked: lightingPage.select(zoneColumn.deviceId, zoneColumn.zoneIndex,
-                                                                               partColumn.firstLed, true)
-
-                                                contentItem: RowLayout {
-                                                    spacing: Kirigami.Units.smallSpacing
-                                                    Kirigami.Icon {
-                                                        source: partColumn.stale ? "emblem-warning" : "checkmark"
-                                                        Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                                                        Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                                                        Accessible.ignored: true
-                                                    }
-                                                    ColumnLayout {
-                                                        Layout.fillWidth: true
-                                                        spacing: 0
-                                                        Controls.Label {
-                                                            Layout.fillWidth: true
-                                                            text: partColumn.title
-                                                            elide: Text.ElideRight
-                                                            color: partDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
-                                                        }
-                                                        Controls.Label {
-                                                            Layout.fillWidth: true
-                                                            text: qsTr("%1 · %2").arg(partColumn.range).arg(partColumn.stateText)
-                                                            elide: Text.ElideRight
-                                                            font: Kirigami.Theme.smallFont
-                                                            opacity: 0.7
-                                                            color: partDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
-                                                        }
-                                                    }
-                                                    ExpandToggle {
-                                                        visible: partColumn.rowSelected
-                                                        expanded: partColumn.expanded
-                                                        onClicked: lightingPage.selectionExpanded = !lightingPage.selectionExpanded
-                                                        rowName: partColumn.title
-                                                    }
-                                                }
-                                            }
-
-                                            Loader {
-                                                Layout.fillWidth: true
-                                                Layout.leftMargin: Kirigami.Units.gridUnit * 2
-                                                active: partColumn.expanded
-                                                visible: active
-                                                sourceComponent: stripPanelComponent
-                                            }
-                                        }
-                                    }
-
-                                    Controls.Label {
-                                        Layout.fillWidth: true
-                                        Layout.leftMargin: Kirigami.Units.gridUnit * 1.5 + Kirigami.Units.iconSizes.small
-                                        visible: zoneColumn.uncovered.length > 0
-                                        wrapMode: Text.Wrap
-                                        font: Kirigami.Theme.smallFont
-                                        opacity: 0.7
-                                        text: qsTr("%1: in no strip (whole wallpaper)").arg(zoneColumn.uncovered.join(", "))
-                                    }
-                                }
+                            // Many channels that are not placed (an ARGB hub's
+                            // empty connectors) do not bury the placed ones.
+                            Controls.ItemDelegate {
+                                id: groupToggle
+                                focusPolicy: Qt.StrongFocus
+                                objectName: "unplacedGroup/" + deviceDelegate.modelData.id
+                                Layout.fillWidth: true
+                                visible: deviceDelegate.grouped
+                                icon.name: deviceDelegate.groupOpen ? "arrow-down" : (mirrored ? "arrow-left" : "arrow-right")
+                                icon.width: Kirigami.Units.iconSizes.small
+                                icon.height: Kirigami.Units.iconSizes.small
+                                text: qsTr("Not placed (%1)").arg(deviceDelegate.unplacedCount)
+                                Accessible.description: deviceDelegate.modelData.name
+                                Accessible.expandable: true
+                                Accessible.expanded: deviceDelegate.groupOpen
+                                onClicked: lightingPage.setGroupOpen(deviceDelegate.modelData.id, !deviceDelegate.groupOpen)
+                            }
+                            Repeater {
+                                model: deviceDelegate.unplacedKeys === ""
+                                    || (deviceDelegate.grouped && !deviceDelegate.groupOpen)
+                                    ? [] : deviceDelegate.unplacedKeys.split(",")
+                                delegate: channelRowComponent
                             }
                         }
                     }
                 }
             }
 
-            Controls.Label {
+            SecondaryLabel {
                 Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                opacity: 0.7
-                readonly property int unlisted: lightingPage.unlistedPlacements
-                visible: unlisted > 0
-                text: unlisted === 1
-                    ? qsTr("1 placed zone belongs to a device that is not connected right now. It is kept.")
-                    : qsTr("%1 placed zones belong to devices that are not connected right now. They are kept.").arg(unlisted)
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-
-                Controls.Button {
-                    text: qsTr("Reset all…")
-                    icon.name: "edit-reset"
-                    enabled: ledSync.placements.length > 0
-                    Accessible.name: qsTr("Reset the lighting layout")
-                    onClicked: resetDialog.open()
-                }
-                Item { Layout.fillWidth: true }
-                Controls.BusyIndicator {
-                    visible: ledSync.canvasBusy
-                    running: visible
-                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                    Accessible.name: qsTr("Saving the lighting layout")
-                }
-            }
-
-            Kirigami.LinkButton {
-                Layout.fillWidth: true
-                text: qsTr("Choose which devices are synced in Settings")
-                Accessible.name: text
-                onClicked: lightingPage.openSettingsRequested()
+                visible: lightingPage.unlistedPlacements > 0
+                text: qsTr("Kept for devices that are not connected right now: %n placement(s)", "", lightingPage.unlistedPlacements)
             }
         }
     }

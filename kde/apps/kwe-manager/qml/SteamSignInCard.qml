@@ -15,6 +15,12 @@ Kirigami.AbstractCard {
     readonly property bool pending: authState === WorkshopClient.Starting
         || authState === WorkshopClient.AwaitingScan
         || authState === WorkshopClient.AwaitingConfirmation
+    readonly property bool busy: authState === WorkshopClient.Unknown
+        || authState === WorkshopClient.Starting
+
+    function focusPrimaryAction() {
+        actionButton.forceActiveFocus(Qt.TabFocusReason)
+    }
 
     contentItem: ColumnLayout {
         spacing: Kirigami.Units.largeSpacing
@@ -23,16 +29,29 @@ Kirigami.AbstractCard {
             Layout.fillWidth: true
             spacing: Kirigami.Units.largeSpacing
 
-            Kirigami.Icon {
+            Item {
                 Layout.alignment: Qt.AlignTop
                 implicitWidth: Kirigami.Units.iconSizes.large
                 implicitHeight: implicitWidth
-                source: card.authState === WorkshopClient.SignedIn ? "user-online-symbolic"
-                      : card.authState === WorkshopClient.WorkerUnavailable ? "dialog-warning-symbolic"
-                      : card.authState === WorkshopClient.Failed ? "dialog-error-symbolic"
-                      : card.authState === WorkshopClient.AwaitingConfirmation ? "smartphone-symbolic"
-                      : card.authState === WorkshopClient.AwaitingScan ? "view-barcode-qr-symbolic"
-                      : "user-offline-symbolic"
+
+                Kirigami.Icon {
+                    anchors.fill: parent
+                    visible: !card.busy
+                    source: card.authState === WorkshopClient.SignedIn ? "user-online-symbolic"
+                          : card.authState === WorkshopClient.WorkerUnavailable ? "dialog-warning-symbolic"
+                          : card.authState === WorkshopClient.Failed ? "dialog-error-symbolic"
+                          : card.authState === WorkshopClient.AwaitingConfirmation ? "smartphone-symbolic"
+                          : card.authState === WorkshopClient.AwaitingScan ? "view-barcode-qr-symbolic"
+                          : "user-offline-symbolic"
+                    Accessible.ignored: true
+                }
+                Controls.BusyIndicator {
+                    anchors.fill: parent
+                    visible: card.busy
+                    running: visible
+                    // The heading beside it says what is being waited for.
+                    Accessible.ignored: true
+                }
             }
 
             ColumnLayout {
@@ -81,13 +100,6 @@ Kirigami.AbstractCard {
             }
         }
 
-        Controls.BusyIndicator {
-            Layout.alignment: Qt.AlignHCenter
-            visible: card.authState === WorkshopClient.Starting
-            running: visible
-            Accessible.name: qsTr("Starting Steam sign-in")
-        }
-
         QrCodeItem {
             Layout.alignment: Qt.AlignHCenter
             implicitWidth: Kirigami.Units.gridUnit * 13
@@ -100,49 +112,44 @@ Kirigami.AbstractCard {
             Accessible.description: qsTr("Scan with the Steam mobile app to sign in")
         }
 
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: Kirigami.Units.smallSpacing
-
-            Controls.Button {
-                visible: card.authState === WorkshopClient.SignedOut
-                    || card.authState === WorkshopClient.Unknown
-                text: qsTr("Sign in with QR code")
-                icon.name: "view-barcode-qr-symbolic"
-                onClicked: workshopClient.beginSignIn()
-            }
-            Controls.Button {
-                visible: card.authState === WorkshopClient.Failed
-                text: qsTr("Try again")
-                icon.name: "view-refresh-symbolic"
-                onClicked: workshopClient.beginSignIn()
-            }
-            Controls.Button {
-                visible: card.authState === WorkshopClient.WorkerUnavailable
-                text: qsTr("Check again")
-                icon.name: "view-refresh-symbolic"
-                onClicked: workshopClient.refreshAuthStatus()
-            }
-            Controls.Button {
-                visible: card.pending
-                text: qsTr("Cancel")
-                icon.name: "dialog-cancel-symbolic"
-                onClicked: workshopClient.cancelSignIn()
-            }
-            Controls.Button {
-                visible: card.authState === WorkshopClient.SignedIn
-                text: qsTr("Sign out")
-                icon.name: "system-log-out-symbolic"
-                onClicked: workshopClient.signOut()
+        // One button whose label and action follow the state, so keyboard
+        // focus is not lost when the state changes.
+        Controls.Button {
+            id: actionButton
+            objectName: "signInActionButton"
+            readonly property bool offersSignIn: card.authState === WorkshopClient.SignedOut
+                || card.authState === WorkshopClient.Unknown
+                || card.authState === WorkshopClient.Failed
+            // Disabled only while checking; the heading says so.
+            enabled: card.authState !== WorkshopClient.Unknown
+            highlighted: offersSignIn
+            // The desktop style draws the accent from this, not from `highlighted`.
+            Accessible.defaultButton: offersSignIn
+            text: card.pending ? qsTr("Cancel")
+                : card.authState === WorkshopClient.Failed ? qsTr("Try Again")
+                : card.authState === WorkshopClient.WorkerUnavailable ? qsTr("Check Again")
+                : card.authState === WorkshopClient.SignedIn ? qsTr("Sign Out")
+                : qsTr("Sign In with QR Code")
+            icon.name: card.pending ? "dialog-cancel-symbolic"
+                : card.authState === WorkshopClient.Failed
+                    || card.authState === WorkshopClient.WorkerUnavailable ? "view-refresh-symbolic"
+                : card.authState === WorkshopClient.SignedIn ? "system-log-out-symbolic"
+                : "view-barcode-qr-symbolic"
+            onClicked: {
+                if (card.pending)
+                    workshopClient.cancelSignIn()
+                else if (card.authState === WorkshopClient.WorkerUnavailable)
+                    workshopClient.refreshAuthStatus()
+                else if (card.authState === WorkshopClient.SignedIn)
+                    workshopClient.signOut()
+                else
+                    workshopClient.beginSignIn()
             }
         }
 
-        Controls.Label {
+        SecondaryLabel {
             Layout.fillWidth: true
-            wrapMode: Text.WordWrap
-            font: Kirigami.Theme.smallFont
-            opacity: 0.75
-            text: qsTr("You can revoke this sign-in at any time from Steam's authorized-devices page (Steam account settings).")
+            text: qsTr("You can revoke this sign-in at any time from Steam’s authorized-devices page (Steam account settings).")
         }
     }
 }

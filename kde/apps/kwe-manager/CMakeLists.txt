@@ -73,6 +73,7 @@ qt_add_qml_module(kwe-manager
         qml/Main.qml
         qml/GalleryPage.qml
         qml/PlaylistPanel.qml
+        qml/PlaylistsPage.qml
         qml/SettingsPage.qml
         qml/LedSyncSection.qml
         qml/LightingPage.qml
@@ -81,9 +82,25 @@ qt_add_qml_module(kwe-manager
         qml/RemoteItemCard.qml
         qml/WorkshopBrowsePage.qml
         qml/WallpaperCard.qml
+        qml/MediaCard.qml
+        qml/CardGrid.qml
+        qml/SecondaryLabel.qml
+        qml/IconButton.qml
         qml/WallpaperDetail.qml
         qml/UnsubscribeDialog.qml
         qml/WallpaperSelection.qml
+)
+
+# Plural forms. Qt needs a catalogue even for English to turn
+# qsTr("%n wallpaper(s)", "", n) into "1 wallpaper" / "2 wallpapers";
+# i18n/kwe-manager_en.ts carries only those strings (lupdate -pluralonly).
+# Other languages add i18n/kwe-manager_<locale>.ts here; main.cpp loads them
+# from the :/i18n resource.
+find_package(Qt6 REQUIRED COMPONENTS LinguistTools)
+qt_add_translations(kwe-manager
+    TS_FILES i18n/kwe-manager_en.ts
+    RESOURCE_PREFIX "/i18n"
+    LUPDATE_OPTIONS -pluralonly -locations none
 )
 
 # The generated kwe-manager_qmltyperegistrations.cpp includes each registered

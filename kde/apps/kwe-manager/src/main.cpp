@@ -24,6 +24,8 @@
 #include <QQuickStyle>
 #include <QStandardPaths>
 #include <QTimer>
+#include <QTranslator>
+#include <QLocale>
 
 int main(int argc, char *argv[]) {
     if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) {
@@ -37,6 +39,16 @@ int main(int argc, char *argv[]) {
     // kde-wallpaper-engine` is unavailable (a dev build, or a non-Arch
     // checkout).
     application.setApplicationVersion(QStringLiteral(KWE_APP_VERSION));
+
+    // English plural forms first (the fallback for every locale), then the
+    // user's language when a catalogue for it is bundled.
+    QTranslator pluralTranslator;
+    if (pluralTranslator.load(QStringLiteral(":/i18n/kwe-manager_en.qm")))
+        application.installTranslator(&pluralTranslator);
+    QTranslator localeTranslator;
+    if (localeTranslator.load(QLocale(), QStringLiteral("kwe-manager"), QStringLiteral("_"), QStringLiteral(":/i18n"))
+            && localeTranslator.language() != QStringLiteral("en"))
+        application.installTranslator(&localeTranslator);
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("KDE Wallpaper Engine Alpha gallery"));
@@ -79,7 +91,7 @@ int main(int argc, char *argv[]) {
     parser.addOption(daemonActivationOption);
     QCommandLineOption startPageOption(
         QStringLiteral("start-page"),
-        QStringLiteral("Page shown first: installed, workshop, settings, led (Settings scrolled to LED sync) or lighting (Lighting canvas; development and screenshots)"),
+        QStringLiteral("Page shown first: installed (the Library), workshop, playlists, settings, led (Settings scrolled to LED sync) or lighting (Lighting canvas; development and screenshots)"),
         QStringLiteral("page"));
     parser.addOption(startPageOption);
     parser.process(application);

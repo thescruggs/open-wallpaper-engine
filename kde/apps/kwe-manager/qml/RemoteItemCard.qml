@@ -4,11 +4,12 @@ import QtQuick.Controls as Controls
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 
-// Browse-grid card for a remote Workshop item. Same visual language and
-// proportions as WallpaperCard; the model roles are required properties.
-Item {
+// Browse-grid card for a remote Workshop item; a CardGrid delegate with the
+// same look as WallpaperCard. The model roles are required properties.
+FocusScope {
     id: cardRoot
 
+    required property int index
     required property real cellWidth
     required property real cellHeight
 
@@ -25,120 +26,97 @@ Item {
 
     signal opened(string workshopId)
 
+    readonly property string subscriptionText: subscriptionPending
+            ? (subscribed ? qsTr("Unsubscribing…") : qsTr("Subscribing…"))
+        : subscribed ? qsTr("Subscribed") : ""
+
+    // CardGrid contract.
+    function activate(extendRange) {
+        opened(workshopId)
+    }
+
     width: cardRoot.cellWidth
     height: cardRoot.cellHeight
 
-    Controls.AbstractButton {
+    MediaCard {
         id: card
         anchors.fill: parent
         anchors.margins: Kirigami.Units.smallSpacing
-        hoverEnabled: true
-        activeFocusOnTab: true
-        Accessible.name: cardRoot.subscribed
-            ? qsTr("%1, %2 wallpaper, subscribed").arg(cardRoot.title).arg(cardRoot.kind)
-            : cardRoot.subscriptionPending
-                ? qsTr("%1, %2 wallpaper, subscribing").arg(cardRoot.title).arg(cardRoot.kind)
-                : qsTr("%1, %2 wallpaper").arg(cardRoot.title).arg(cardRoot.kind)
-        onClicked: cardRoot.opened(cardRoot.workshopId)
+        focus: true
+        title: cardRoot.title
+        previewUrl: cardRoot.previewUrl
+        fallbackIcon: WallpaperSelection.kindIcon(cardRoot.kind)
+        current: cardRoot.GridView.isCurrentItem && cardRoot.GridView.view.activeFocus
+            && cardRoot.GridView.view.keyboardNavigation === true
 
-        background: Rectangle {
-            radius: Kirigami.Units.cornerRadius
-            color: card.down ? Kirigami.Theme.alternateBackgroundColor
-                 : card.hovered ? Kirigami.Theme.hoverColor
-                 : Kirigami.Theme.backgroundColor
-            border.width: card.activeFocus ? 2 : 1
-            border.color: card.activeFocus ? Kirigami.Theme.focusColor
-                : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g,
-                          Kirigami.Theme.textColor.b, 0.2)
+        Accessible.name: qsTr("%1, %2").arg(cardRoot.title).arg(WallpaperSelection.kindLabel(cardRoot.kind))
+        Accessible.description: {
+            const parts = [qsTr("%n subscriber(s)", "", cardRoot.subscriptions)]
+            if (cardRoot.subscriptionText !== "")
+                parts.push(cardRoot.subscriptionText)
+            return parts.join(", ")
         }
 
-        contentItem: ColumnLayout {
-            spacing: Kirigami.Units.smallSpacing
+        onClicked: {
+            cardRoot.GridView.view.pointerSelect(cardRoot.index)
+            cardRoot.activate(false)
+        }
+        Keys.onSpacePressed: cardRoot.activate(false)
+        Keys.onReturnPressed: cardRoot.activate(false)
+        Keys.onEnterPressed: cardRoot.activate(false)
 
-            Item {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                Layout.minimumHeight: Kirigami.Units.gridUnit * 6
-
-                Image {
-                    id: previewImage
+        overlay: [
+            // Subscription badge over the artwork: icon and text on a solid
+            // backing, so it reads on any image and costs no extra row.
+            Rectangle {
+                visible: cardRoot.subscriptionText !== ""
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.margins: Kirigami.Units.smallSpacing
+                width: Math.min(badgeRow.implicitWidth + Kirigami.Units.smallSpacing * 2,
+                                parent.width - Kirigami.Units.smallSpacing * 2)
+                height: badgeRow.implicitHeight + Kirigami.Units.smallSpacing
+                radius: Kirigami.Units.cornerRadius
+                color: Kirigami.Theme.backgroundColor
+                RowLayout {
+                    id: badgeRow
                     anchors.fill: parent
-                    source: cardRoot.previewUrl
-                    fillMode: Image.PreserveAspectCrop
-                    asynchronous: true
-                    cache: true
-                    sourceSize.width: 384
-                    sourceSize.height: 216
-                    visible: status === Image.Ready
-                }
-                Kirigami.Icon {
-                    anchors.centerIn: parent
-                    width: Kirigami.Units.iconSizes.huge
-                    height: width
-                    source: cardRoot.kind === "video" ? "video-x-generic-symbolic"
-                          : cardRoot.kind === "web" ? "internet-web-browser-symbolic"
-                          : "preferences-desktop-wallpaper-symbolic"
-                    opacity: 0.55
-                    visible: previewImage.status !== Image.Ready
-                }
-            }
-
-            Kirigami.Heading {
-                Layout.fillWidth: true
-                level: 4
-                text: cardRoot.title
-                elide: Text.ElideRight
-                maximumLineCount: 1
-                textFormat: Text.PlainText
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-
-                Controls.Label {
-                    Layout.fillWidth: true
-                    elide: Text.ElideRight
-                    textFormat: Text.PlainText
-                    text: {
-                        const extra = cardRoot.tags.filter(t => t.toLowerCase() !== cardRoot.kind)
-                        const kindLabel = cardRoot.kind === "" ? "" : cardRoot.kind.charAt(0).toUpperCase() + cardRoot.kind.slice(1)
-                        return [kindLabel].concat(extra.slice(0, 2)).filter(t => t !== "").join(" · ")
+                    anchors.leftMargin: Kirigami.Units.smallSpacing
+                    anchors.rightMargin: Kirigami.Units.smallSpacing
+                    spacing: Kirigami.Units.smallSpacing
+                    Kirigami.Icon {
+                        implicitWidth: Kirigami.Units.iconSizes.small
+                        implicitHeight: implicitWidth
+                        source: cardRoot.subscriptionPending ? "view-refresh-symbolic" : "emblem-ok-symbolic"
+                        Accessible.ignored: true
+                    }
+                    SecondaryLabel {
+                        Layout.fillWidth: true
+                        wrapMode: Text.NoWrap
+                        elide: Text.ElideRight
+                        text: cardRoot.subscriptionText
                     }
                 }
-                Kirigami.Icon {
-                    implicitWidth: Kirigami.Units.iconSizes.small
-                    implicitHeight: implicitWidth
-                    source: "user-symbolic"
-                }
-                Controls.Label {
-                    text: Number(cardRoot.subscriptions).toLocaleString(Qt.locale(), "f", 0)
-                    Accessible.name: qsTr("%1 subscribers").arg(text)
+            }
+        ]
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            SecondaryLabel {
+                Layout.fillWidth: true
+                wrapMode: Text.NoWrap
+                elide: Text.ElideRight
+                text: {
+                    const extra = cardRoot.tags.filter(t => t.toLowerCase() !== cardRoot.kind)
+                    const kindLabel = cardRoot.kind === "" ? "" : WallpaperSelection.kindLabel(cardRoot.kind)
+                    return [kindLabel].concat(extra.slice(0, 2)).filter(t => t !== "").join(" · ")
                 }
             }
-            RowLayout {
-                Layout.fillWidth: true
-                // Reserve the row so the grid does not shift when the badge
-                // appears.
-                Layout.preferredHeight: badgeLabel.implicitHeight
-                spacing: Kirigami.Units.smallSpacing
-                visible: true
-
-                Kirigami.Icon {
-                    implicitWidth: Kirigami.Units.iconSizes.small
-                    implicitHeight: implicitWidth
-                    visible: cardRoot.subscribed || cardRoot.subscriptionPending
-                    source: cardRoot.subscribed ? "emblem-ok-symbolic" : "view-refresh-symbolic"
-                }
-                Controls.Label {
-                    id: badgeLabel
-                    Layout.fillWidth: true
-                    text: cardRoot.subscriptionPending
-                        ? (cardRoot.subscribed ? qsTr("Unsubscribing…") : qsTr("Subscribing…"))
-                        : cardRoot.subscribed ? qsTr("Subscribed") : ""
-                    color: cardRoot.subscribed && !cardRoot.subscriptionPending
-                        ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.neutralTextColor
-                    elide: Text.ElideRight
-                }
+            SecondaryLabel {
+                wrapMode: Text.NoWrap
+                text: qsTr("%Ln subscriber(s)", "", cardRoot.subscriptions)
             }
         }
     }
