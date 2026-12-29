@@ -327,6 +327,11 @@ bool LedSyncClient::offWhenDisplayOff() const {
     return effective.value(QStringLiteral("off_when_display_off")).toBool(true);
 }
 
+bool LedSyncClient::gameMode() const {
+    const auto effective = merged(merged(m_settings, m_sentPatch), m_patch);
+    return effective.value(QStringLiteral("game_mode")).toBool(false);
+}
+
 QStringList LedSyncClient::disabledDevices() const {
     const auto effective = merged(merged(m_settings, m_sentPatch), m_patch);
     QStringList ids;
@@ -377,6 +382,11 @@ void LedSyncClient::setRateHz(int hz) {
 
 void LedSyncClient::setOffWhenDisplayOff(bool enabled) {
     editPatch(QStringLiteral("off_when_display_off"), enabled);
+    flush();
+}
+
+void LedSyncClient::setGameMode(bool enabled) {
+    editPatch(QStringLiteral("game_mode"), enabled);
     flush();
 }
 
@@ -795,7 +805,8 @@ void LedSyncClient::applySettings(const QJsonObject &led) {
     for (const auto &key : {QStringLiteral("enabled"), QStringLiteral("mode"),
                             QStringLiteral("brightness"), QStringLiteral("rate_hz"),
                             QStringLiteral("disabled_devices"),
-                            QStringLiteral("off_when_display_off")}) {
+                            QStringLiteral("off_when_display_off"),
+                            QStringLiteral("game_mode")}) {
         if (led.contains(key))
             settings.insert(key, led.value(key));
     }

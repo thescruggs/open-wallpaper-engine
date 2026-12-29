@@ -92,6 +92,8 @@ class LedSyncClient final : public QObject {
     Q_PROPERTY(QStringList disabledDevices READ disabledDevices NOTIFY settingsChanged)
     // Lights go off (black) while every display is powered down.
     Q_PROPERTY(bool offWhenDisplayOff READ offWhenDisplayOff NOTIFY settingsChanged)
+    // Game mode: the lights follow the screen while an app is fullscreen.
+    Q_PROPERTY(bool gameMode READ gameMode NOTIFY settingsChanged)
 
     // Review fixes C2 (R7): the state row shows "Paused" only for the
     // documented `off` + reason `paused`; `off` with no reason is the user's
@@ -181,6 +183,7 @@ public:
     int brightness() const;
     int rateHz() const;
     bool offWhenDisplayOff() const;
+    bool gameMode() const;
     QStringList disabledDevices() const;
     bool canReprobe() const { return !m_reprobeInFlight && !m_reprobeCooldown.isActive(); }
     QString canvasState() const { return m_canvasState; }
@@ -201,6 +204,7 @@ public:
     Q_INVOKABLE void setBrightness(int percent);
     Q_INVOKABLE void setRateHz(int hz);
     Q_INVOKABLE void setOffWhenDisplayOff(bool enabled);
+    Q_INVOKABLE void setGameMode(bool enabled);
     Q_INVOKABLE void setDeviceEnabled(const QString &id, bool enabled);
     Q_INVOKABLE bool isDeviceEnabled(const QString &id) const;
     // Sends any debounced edit (settings and canvas) now (tests; the pages

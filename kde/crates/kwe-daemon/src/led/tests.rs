@@ -1612,6 +1612,7 @@ fn display_off_blacks_out_in_one_line_and_wins_over_pause() {
     // Setting off while asleep: the pause verdict takes over.
     led.set_settings(LedSettings {
         off_when_display_off: false,
+        game_mode: false,
         ..settings.clone()
     });
     let lines = stdin_lines(&worker, 6);

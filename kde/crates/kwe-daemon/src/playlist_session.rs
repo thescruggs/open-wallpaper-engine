@@ -1843,6 +1843,7 @@ mod tests {
             shader_helper_path: None,
             occlusion_worker: None,
             display_power_worker: None,
+            capture_worker: None,
             led_worker: None,
             led_audio_demand: Default::default(),
         }
@@ -2221,6 +2222,12 @@ mod tests {
             displays_asleep: false,
             display_power_detector: crate::occlusion::OcclusionDetectorStatus {
                 enabled: false,
+                pid: None,
+                restarts: 0,
+                disabled_reason: None,
+            },
+            screen_capture: crate::capture::ScreenCaptureStatus {
+                wanted: false,
                 pid: None,
                 restarts: 0,
                 disabled_reason: None,

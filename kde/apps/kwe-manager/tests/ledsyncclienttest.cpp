@@ -364,6 +364,14 @@ private slots:
                  (QJsonObject{{QStringLiteral("off_when_display_off"), false}}));
         QTRY_VERIFY(!client.busy());
         QVERIFY(!client.offWhenDisplayOff());
+        // Game mode: default off, sent at once.
+        QVERIFY(!client.gameMode());
+        client.setGameMode(true);
+        QTRY_COMPARE(m_daemon.sets.size(), 4);
+        QCOMPARE(m_daemon.sets.at(3).value(QStringLiteral("led")).toObject(),
+                 (QJsonObject{{QStringLiteral("game_mode"), true}}));
+        QTRY_VERIFY(!client.busy());
+        QVERIFY(client.gameMode());
     }
 
     void deviceToggleReplacesTheWholeListKeepingUnknownIds() {

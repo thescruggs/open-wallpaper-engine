@@ -115,6 +115,12 @@ pub struct LedSettings {
     /// display power helper while this and `enabled` are on.
     #[serde(default = "default_true")]
     pub off_when_display_off: bool,
+    /// Game mode (default off): while a fullscreen window covers every
+    /// display the lights follow the screen instead of being handed back.
+    /// The daemon runs its occlusion helper and, while covered, its screen
+    /// capture helper for it.
+    #[serde(default)]
+    pub game_mode: bool,
 }
 
 impl Default for LedSettings {
@@ -126,6 +132,7 @@ impl Default for LedSettings {
             rate_hz: RATE_DEFAULT_HZ,
             disabled_devices: Vec::new(),
             off_when_display_off: true,
+            game_mode: false,
         }
     }
 }
@@ -135,6 +142,12 @@ impl LedSettings {
     /// with the displays).
     pub fn wants_display_power(&self) -> bool {
         self.enabled && self.off_when_display_off
+    }
+
+    /// Game mode needs the occlusion verdict (a fullscreen window covers
+    /// every display).
+    pub fn wants_occlusion(&self) -> bool {
+        self.enabled && self.game_mode && self.mode != Mode::Off
     }
 
     /// Daemon-side bounds (the worker re-checks every line it receives).
@@ -178,6 +191,9 @@ impl LedSettings {
         if let Some(off) = patch.off_when_display_off {
             next.off_when_display_off = off;
         }
+        if let Some(game_mode) = patch.game_mode {
+            next.game_mode = game_mode;
+        }
         next.validate()?;
         Ok(next)
     }
@@ -194,6 +210,7 @@ pub struct LedPatch {
     pub rate_hz: Option<u8>,
     pub disabled_devices: Option<Vec<String>>,
     pub off_when_display_off: Option<bool>,
+    pub game_mode: Option<bool>,
 }
 
 impl LedPatch {
@@ -508,6 +525,10 @@ fn recover_led(raw: &serde_json::Value) -> LedSettings {
         .get("off_when_display_off")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(defaults.off_when_display_off);
+    let game_mode = object
+        .get("game_mode")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(defaults.game_mode);
     LedSettings {
         enabled,
         mode,
@@ -515,6 +536,7 @@ fn recover_led(raw: &serde_json::Value) -> LedSettings {
         rate_hz,
         disabled_devices,
         off_when_display_off,
+        game_mode,
     }
 }
 
@@ -992,10 +1014,26 @@ mod tests {
                     "ffffffffffffffff".into(),
                 ]),
                 off_when_display_off: Some(false),
+                game_mode: None,
             })
             .unwrap();
         assert!(!next.off_when_display_off);
         assert!(LedSettings::default().off_when_display_off, "default on");
+        assert!(!LedSettings::default().game_mode, "game mode defaults off");
+        let game = LedSettings::default()
+            .patched(&LedPatch {
+                game_mode: Some(true),
+                ..LedPatch::default()
+            })
+            .unwrap();
+        assert!(game.game_mode && game.wants_occlusion());
+        assert!(
+            !LedSettings {
+                enabled: false,
+                ..game.clone()
+            }
+            .wants_occlusion()
+        );
         assert_eq!(
             next.disabled_devices,
             vec![

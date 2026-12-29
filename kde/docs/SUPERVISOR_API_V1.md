@@ -387,6 +387,37 @@ last frame is what the display shows on wake. The verdict is dropped
 `renderer.status` carries `pause_when_display_off`, `displays_asleep` and
 `display_power_detector`.
 
+### Game mode *(LED sync from the screen)*
+
+With `led.enabled`, `led.game_mode` and a `led.mode` other than `off`, the
+supervisor keeps the occlusion helper running (whether or not
+`pause_when_covered` is on) and, while every output is covered by a
+fullscreen window and the displays are awake, runs `kwe-capture-worker`
+(resolved beside the daemon, `--capture-worker` overrides,
+`--no-capture-worker` disables; own process group, parent-death SIGTERM,
+three restarts per ten minutes, then unavailable until the desktop is
+uncovered and covered again).
+
+The helper asks KWin for a region screencast of the whole workspace
+(`zkde_screencast_unstable_v1`, pointer hidden), scaled by the compositor
+to about 256 pixels wide, at no more than `led.rate_hz` frames a second,
+and publishes each PipeWire frame (shared-memory buffers only) into
+`<runtime>/capture-<daemon pid>-<n>.bin`, a frame file of
+[frame protocol v1](FRAME_PROTOCOL_V1.md). While the helper runs:
+
+- the LED worker's `led_frame` is that file instead of the active
+  renderer's, so the canvas layout applies to the screen unchanged;
+- the covered desktop no longer sends the LED worker `mode: off`.
+
+The renderer's own pause (`pause_when_covered`) is not affected: game mode
+does not keep the wallpaper rendering. When the window leaves fullscreen
+the helper is stopped, its file removed, and `led_frame` returns to the
+renderer. If the helper is missing, refused by the compositor, or out of
+restarts, everything behaves as with `game_mode` off.
+
+`renderer.status` carries `screen_capture`:
+`{"wanted": bool, "pid": number|null, "restarts": number, "disabled_reason": string|null}`.
+
 ### LED sync *(OpenRGB, slice L3)*
 
 Optional hardware lighting through OpenRGB's SDK server on 127.0.0.1
@@ -399,7 +430,7 @@ Settings record (`settings-v1.json` key `led`, every field optional on
 load and in `settings.set`):
 
 ```json
-{"enabled": true, "mode": "ambient", "brightness": 100, "rate_hz": 10, "disabled_devices": [], "off_when_display_off": true}
+{"enabled": true, "mode": "ambient", "brightness": 100, "rate_hz": 10, "disabled_devices": [], "off_when_display_off": true, "game_mode": false}
 ```
 
 | Field | Default | Bounds (daemon-side; the worker re-checks) |
@@ -410,6 +441,7 @@ load and in `settings.set`):
 | `rate_hz` | 10 | 1..=20 |
 | `disabled_devices` | `[]` | ≤ 128 device ids (16 lowercase hex, `led.status` `worker_status.devices[].id`); `settings.set` **replaces** the list; stored sorted and unique |
 | `off_when_display_off` | `true` | bool — while every display is powered down the driven devices are held at black (worker `blackout`), and resume on wake; keeps the display power helper running while `enabled` |
+| `game_mode` | `false` | bool — while a fullscreen window covers every display (and the displays are awake) the lights follow the screen instead of being handed back; see Game mode below. Runs the occlusion helper even with `pause_when_covered` off |
 
 An invalid `led` record in the file is repaired field by field, never
 turning `enabled` on (see Global settings above); unknown fields inside it

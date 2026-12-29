@@ -360,6 +360,17 @@ ColumnLayout {
             Controls.ToolTip.text: Accessible.description
             onToggled: ledSync.setOffWhenDisplayOff(checked)
         }
+
+        Controls.CheckBox {
+            Kirigami.FormData.label: qsTr("Game mode:")
+            text: qsTr("Follow the screen while an app is fullscreen")
+            checked: ledSync.gameMode
+            Accessible.name: qsTr("Game mode: follow the screen while an app is fullscreen")
+            Accessible.description: qsTr("While a game or video fills every display, the lights take their colors from the screen instead of the wallpaper, using the same layout. Without this they go back to their own lighting.")
+            Controls.ToolTip.visible: hovered
+            Controls.ToolTip.text: Accessible.description
+            onToggled: ledSync.setGameMode(checked)
+        }
     }
 
     Kirigami.Heading {

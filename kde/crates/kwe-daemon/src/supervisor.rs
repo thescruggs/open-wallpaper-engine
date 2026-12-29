@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::capture::{ScreenCapture, ScreenCaptureStatus};
 use crate::grants::{Grant, GrantPatch, GrantStore};
 use crate::led::{IdentifyRefusal, LedManager, LedStatusReport, LedWorkerConfig, ReprobeOutcome};
 use crate::led_canvas::CanvasStore;
@@ -163,6 +164,10 @@ pub struct SupervisorConfig {
     /// reports back to. `None` disables the automatic detector; the policy
     /// then only reacts to explicit `display.power.report` calls.
     pub display_power_worker: Option<OcclusionWorkerConfig>,
+    /// Game mode: the `kwe-capture-worker` helper. `None`
+    /// (`--no-capture-worker`) leaves game mode without a screen source:
+    /// a covered desktop then hands the lights back as it always did.
+    pub capture_worker: Option<PathBuf>,
     /// OpenRGB L3: the `kwe-led-worker` launch parameters. `None`
     /// (`--no-led-worker`) leaves LED sync permanently `worker_unavailable`
     /// (`not_configured`); the settings still persist.
@@ -592,6 +597,8 @@ pub struct WorkerStatus {
     /// never freeze the wallpaper.
     pub displays_asleep: bool,
     pub display_power_detector: OcclusionDetectorStatus,
+    /// Game mode's screen source (`led.game_mode`).
+    pub screen_capture: ScreenCaptureStatus,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -1184,6 +1191,8 @@ struct SupervisorRuntime {
     desktop_covered: bool,
     /// F4: display power helper + latest verdict.
     display_power: OcclusionDetector,
+    /// Game mode: the screen capture helper, run while covered.
+    capture: ScreenCapture,
     displays_asleep: bool,
     /// OpenRGB L3: `kwe-led-worker` lifecycle, fed the active frame file,
     /// the pause verdict, and a tee of every accepted audio frame.
@@ -1216,7 +1225,10 @@ impl SupervisorRuntime {
                 .unwrap_or_default(),
         );
         // The policy persists; the detector follows it from the first tick.
-        occlusion.set_enabled(settings_store.pause_when_covered());
+        occlusion.set_enabled(
+            settings_store.pause_when_covered() || settings_store.led().wants_occlusion(),
+        );
+        let capture = ScreenCapture::new(config.capture_worker.clone(), config.runtime_dir.clone());
         let mut display_power = OcclusionDetector::with_label(
             "display_power",
             config
@@ -1256,6 +1268,7 @@ impl SupervisorRuntime {
             occlusion,
             desktop_covered: false,
             display_power,
+            capture,
             displays_asleep: false,
             led,
             led_canvas,
@@ -1430,6 +1443,7 @@ impl SupervisorRuntime {
                     self.stop_all(false);
                     self.occlusion.shutdown();
                     self.display_power.shutdown();
+                    self.capture.shutdown();
                     self.led.finish_shutdown();
                     return;
                 }
@@ -1489,9 +1503,10 @@ impl SupervisorRuntime {
         let next = self.settings_store.led().patched(patch)?;
         if self.settings_store.set_led(next.clone())? {
             eprintln!(
-                "event=led.settings enabled={} off_when_display_off={} mode={} brightness={} rate_hz={} disabled_devices={}",
+                "event=led.settings enabled={} off_when_display_off={} game_mode={} mode={} brightness={} rate_hz={} disabled_devices={}",
                 next.enabled,
                 next.off_when_display_off,
+                next.game_mode,
                 next.mode.as_str(),
                 next.brightness,
                 next.rate_hz,
@@ -1499,6 +1514,7 @@ impl SupervisorRuntime {
             );
             self.led.set_settings(next.clone());
             self.sync_display_power_detector();
+            self.sync_occlusion_detector();
         }
         Ok(next)
     }
@@ -1556,10 +1572,27 @@ impl SupervisorRuntime {
     /// non-blocking lifecycle tick. Runs at the end of every supervisor
     /// tick, so apply, playlist advance, restart, rollback, stop, and every
     /// pause transition reach the worker without hooks in those paths.
+    ///
+    /// Game mode (`led.game_mode`): while a fullscreen window covers every
+    /// display and the displays are awake, the screen capture helper runs
+    /// and its frame file takes the renderer's place, so the lights follow
+    /// the screen instead of being handed back. The renderer's own pause is
+    /// untouched. Without a running helper everything is as without game
+    /// mode.
     fn sync_led(&mut self) {
-        let frame = self.active.as_ref().map(|worker| worker.frame_path.clone());
+        let led = self.settings_store.led();
+        let game = led.wants_occlusion() && self.desktop_covered && !self.displays_asleep;
+        let rate_hz = led.rate_hz;
+        self.capture.set_wanted(game, rate_hz);
+        self.capture.tick();
+        let captured = self.capture.frame().map(Path::to_path_buf);
+        let frame = captured
+            .clone()
+            .or_else(|| self.active.as_ref().map(|worker| worker.frame_path.clone()));
         self.led.set_frame(frame.as_deref());
-        let paused = self.effective_render_pause();
+        // `game` implies the displays are awake, so the only pause reason
+        // left is the covered desktop, which the capture answers.
+        let paused = captured.is_none() && self.effective_render_pause();
         self.led.set_verdicts(paused, self.displays_asleep);
         self.led.tick();
         self.migrate_led_ids();
@@ -1573,14 +1606,23 @@ impl SupervisorRuntime {
     /// policy off while paused resumes immediately).
     fn set_pause_when_covered(&mut self, enabled: bool) -> Result<bool> {
         self.settings_store.set_pause_when_covered(enabled)?;
-        self.occlusion.set_enabled(enabled);
-        if !enabled {
-            // No detector → no verdict. A stale "covered" must not survive
-            // the policy being switched off and on again.
-            self.desktop_covered = false;
-        }
+        self.sync_occlusion_detector();
         self.sync_render_pause();
         Ok(self.settings_store.pause_when_covered())
+    }
+
+    /// The occlusion helper runs while anything consumes its verdict: the
+    /// F3 pause policy, or LED game mode. No detector → no verdict (a stale
+    /// "covered" must not survive its consumers being switched off and on
+    /// again).
+    fn sync_occlusion_detector(&mut self) {
+        let enabled =
+            self.settings_store.pause_when_covered() || self.settings_store.led().wants_occlusion();
+        self.occlusion.set_enabled(enabled);
+        if !enabled && self.desktop_covered {
+            self.desktop_covered = false;
+            self.sync_render_pause();
+        }
     }
 
     #[cfg(test)]
@@ -2659,6 +2701,7 @@ impl SupervisorRuntime {
             pause_when_display_off: self.settings_store.pause_when_display_off(),
             displays_asleep: self.displays_asleep,
             display_power_detector: self.display_power.status(),
+            screen_capture: self.capture.status(),
         }
     }
 }
@@ -3580,6 +3623,7 @@ mod tests {
             shader_helper_path: None,
             occlusion_worker: None,
             display_power_worker: None,
+            capture_worker: None,
             led_worker: None,
             led_audio_demand: Default::default(),
         }
@@ -4454,6 +4498,87 @@ mod tests {
             })
             .unwrap();
         assert!(!runtime.status().displays_asleep);
+
+        runtime.stop_all(false);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn game_mode_captures_the_screen_only_while_covered_and_awake() {
+        let root = temporary_directory("game-mode");
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("capture-worker");
+        // `$2` is the `--output` path.
+        fs::write(&script, "#!/bin/sh\ntouch \"$2\"\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = validated_config(&root);
+        config.capture_worker = Some(script);
+        let config = config.validate().unwrap();
+        let settings_store = SettingsStore::open(&root.join("state")).unwrap();
+        let (store, state) = StateStore::open(root.join("state")).unwrap();
+        let mut runtime = SupervisorRuntime::new(
+            config,
+            store,
+            state,
+            GrantStore::open(&root.join("state")).unwrap(),
+            settings_store,
+        );
+
+        // Off by default: a covered desktop starts nothing, and nothing
+        // asks for the occlusion verdict.
+        assert!(!runtime.status().occlusion_detector.enabled);
+        runtime.desktop_covered = true;
+        runtime.sync_led();
+        assert!(runtime.status().screen_capture.pid.is_none());
+        runtime.desktop_covered = false;
+
+        // On: the detector is wanted even without the pause policy.
+        runtime
+            .set_led_settings(&LedPatch {
+                game_mode: Some(true),
+                ..LedPatch::default()
+            })
+            .unwrap();
+        assert!(runtime.status().occlusion_detector.enabled);
+        runtime.sync_led();
+        assert!(!runtime.status().screen_capture.wanted);
+
+        // Covered: the helper runs and its file is the LED frame.
+        runtime.desktop_covered = true;
+        runtime.sync_led();
+        let status = runtime.status().screen_capture;
+        assert!(status.wanted && status.pid.is_some());
+        let frame = runtime.capture.frame().unwrap().to_path_buf();
+        assert!(frame.starts_with(&runtime.config.runtime_dir));
+
+        // Displays asleep: no capture, the blackout rules apply instead.
+        runtime.displays_asleep = true;
+        runtime.sync_led();
+        assert!(runtime.status().screen_capture.pid.is_none());
+        runtime.displays_asleep = false;
+        runtime.sync_led();
+        assert!(runtime.status().screen_capture.pid.is_some());
+
+        // Uncovered: stopped, file gone.
+        runtime.desktop_covered = false;
+        runtime.sync_led();
+        assert!(runtime.status().screen_capture.pid.is_none());
+        assert!(runtime.capture.frame().is_none());
+
+        // Setting off while covered: stopped, and the verdict nobody
+        // consumes any more is dropped.
+        runtime.desktop_covered = true;
+        runtime.sync_led();
+        assert!(runtime.status().screen_capture.pid.is_some());
+        runtime
+            .set_led_settings(&LedPatch {
+                game_mode: Some(false),
+                ..LedPatch::default()
+            })
+            .unwrap();
+        runtime.sync_led();
+        assert!(runtime.status().screen_capture.pid.is_none());
+        assert!(!runtime.status().desktop_covered);
 
         runtime.stop_all(false);
         fs::remove_dir_all(root).unwrap();

@@ -4,6 +4,7 @@
 
 mod apply;
 mod audio;
+mod capture;
 mod grants;
 mod inspect;
 mod led;
@@ -147,6 +148,15 @@ struct Arguments {
     display_power_worker: Option<PathBuf>,
     #[arg(long)]
     no_display_power_worker: bool,
+    /// Game mode: screen capture helper (`kwe-capture-worker`, asks KWin
+    /// for a downscaled PipeWire feed of the screen for LED sync). Default:
+    /// beside the daemon executable. Spawned only while `led.game_mode` is
+    /// on and a fullscreen window covers every display;
+    /// `--no-capture-worker` leaves game mode without a screen source.
+    #[arg(long = "capture-worker")]
+    capture_worker: Option<PathBuf>,
+    #[arg(long)]
+    no_capture_worker: bool,
     /// OpenRGB L3: LED sync worker (`kwe-led-worker`). Default: beside the
     /// daemon executable. Spawned while the `led.enabled` setting is on
     /// (default on); a missing binary is the quiet `worker_unavailable`
@@ -510,6 +520,14 @@ fn main() -> Result<()> {
                     worker_path,
                     socket: socket.clone(),
                 })
+        },
+        capture_worker: if arguments.no_capture_worker {
+            None
+        } else {
+            arguments
+                .capture_worker
+                .clone()
+                .or_else(default_capture_worker_path)
         },
         led_worker: if arguments.no_led_worker {
             None
@@ -2138,6 +2156,14 @@ fn default_display_power_worker_path() -> Option<PathBuf> {
     Some(directory.join("kwe-display-power-worker"))
 }
 
+/// Default `kwe-capture-worker` beside the daemon executable (game mode);
+/// optional — a missing file leaves game mode without a screen source.
+fn default_capture_worker_path() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let directory = executable.parent()?;
+    Some(directory.join("kwe-capture-worker"))
+}
+
 /// Default `kwe-led-worker` beside the daemon executable (OpenRGB L3);
 /// optional — a missing file is reported as `worker_unavailable`.
 fn default_led_worker_path() -> Option<PathBuf> {
@@ -2373,6 +2399,7 @@ mod tests {
             shader_helper_path: None,
             occlusion_worker: None,
             display_power_worker: None,
+            capture_worker: None,
             led_worker,
             led_audio_demand: Default::default(),
         })
@@ -2558,7 +2585,7 @@ mod tests {
         assert!(ok, "{result}");
         assert_eq!(
             result["led"],
-            json!({"enabled":true,"mode":"ambient","brightness":100,"rate_hz":10,"disabled_devices":[],"off_when_display_off":true})
+            json!({"enabled":true,"mode":"ambient","brightness":100,"rate_hz":10,"disabled_devices":[],"off_when_display_off":true,"game_mode":false})
         );
         let (ok, result) = process_with_supervisor(
             r#"{"version":1,"method":"settings.set","params":{"led":{"mode":"ambient+pulse","brightness":40,"disabled_devices":["ffffffffffffffff","0123456789abcdef"]}}}"#,
@@ -4136,6 +4163,7 @@ with open(args.output, "wb") as frame:
             shader_helper_path: None,
             occlusion_worker: None,
             display_power_worker: None,
+            capture_worker: None,
             led_worker: None,
             led_audio_demand: Default::default(),
         }
@@ -5627,6 +5655,7 @@ args = parser.parse_args()
             shader_helper_path: None,
             occlusion_worker: None,
             display_power_worker: None,
+            capture_worker: None,
             led_worker: None,
             led_audio_demand: Default::default(),
         })

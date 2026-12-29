@@ -191,7 +191,8 @@ private:
         static const QStringList fields{QStringLiteral("enabled"), QStringLiteral("mode"),
                                         QStringLiteral("brightness"), QStringLiteral("rate_hz"),
                                         QStringLiteral("disabled_devices"),
-                                        QStringLiteral("off_when_display_off")};
+                                        QStringLiteral("off_when_display_off"),
+                                        QStringLiteral("game_mode")};
         if (patch.isEmpty())
             return QStringLiteral("settings.set needs at least one of ...");
         for (auto it = patch.begin(); it != patch.end(); ++it) {

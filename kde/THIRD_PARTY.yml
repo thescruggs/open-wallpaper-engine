@@ -429,6 +429,24 @@ entries:
     approved_for_code_use: true
     notes: kwe-audio-worker spawns pw-record --raw and pw-dump as separate processes and parses their bounded raw f32 output and JSON dump only; it never links libpipewire and no upstream code is copied. Revision pinned to the installed pipewire package; flag/property shapes verified empirically on 1.6.8 (--target accepts a node serial or name; monitor nodes are created on demand and do not appear in pw-dump).
 
+  - id: kde-screencast-protocol
+    project: plasma-wayland-protocols (zkde-screencast-unstable-v1.xml)
+    url: https://invent.kde.org/libraries/plasma-wayland-protocols
+    revision: master as fetched 2026-12-29 (interface version 6)
+    license_observed: LGPL-2.1-or-later (SPDX header in the file)
+    use: vendored-source
+    approved_for_code_use: true
+    notes: Game mode. The protocol description is vendored unmodified at apps/kwe-capture-worker/protocols/zkde-screencast-unstable-v1.xml and turned into client glue by wayland-scanner at build time; kwe-capture-worker binds it at version 3..=5 (region streams; below 6, where the node id still arrives in the `created` event). The protocol is a KWin implementation detail marked unstable by upstream: a future KWin may change it, in which case the helper exits and game mode falls back to handing the lights back. Used only by the separate-process helper, never in plasmashell.
+
+  - id: pipewire-wayland-client-libs
+    project: libpipewire-0.3, libwayland-client, wayland-protocols (xdg-output-unstable-v1.xml)
+    url: https://gitlab.freedesktop.org/pipewire/pipewire ; https://gitlab.freedesktop.org/wayland/wayland ; https://gitlab.freedesktop.org/wayland/wayland-protocols
+    revision: pipewire 1.6.12, wayland 1.26.0, wayland-protocols 1.50 (installed packages on the development machine)
+    license_observed: MIT (all three)
+    use: dependency
+    approved_for_code_use: true
+    notes: Game mode. kwe-capture-worker (apps/kwe-capture-worker, original C) links libpipewire-0.3 and libwayland-client dynamically and generates xdg-output client glue from the system wayland-protocols XML at build time (not vendored). No upstream code is copied. Used only by the separate-process helper, never in plasmashell.
+
   - id: valve-steamworks
     project: Valve Steamworks SDK / ISteamUGC
     url: https://partner.steamgames.com/doc/features/workshop/implementation

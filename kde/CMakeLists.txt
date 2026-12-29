@@ -33,5 +33,17 @@ if(KWE_BUILD_MANAGER)
     else()
         message(STATUS "KF6::ScreenDpms not found: kwe-display-power-worker will not be built")
     endif()
+    # Game mode: optional, the only target that links libpipewire and
+    # libwayland directly. Without it the daemon finds no helper beside
+    # itself and game mode leaves the lights as a covered desktop always did.
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(KWE_CAPTURE_PROBE QUIET libpipewire-0.3 wayland-client wayland-protocols)
+    endif()
+    if(KWE_CAPTURE_PROBE_FOUND)
+        add_subdirectory(apps/kwe-capture-worker)
+    else()
+        message(STATUS "libpipewire/wayland-client/wayland-protocols not found: kwe-capture-worker will not be built")
+    endif()
     add_subdirectory(plasma/wallpapers/org.kde.kwe.wallpaper)
 endif()
