@@ -637,6 +637,13 @@ impl LedManager {
         if previous.disabled_devices != self.settings.disabled_devices {
             patch.disabled_devices = Some(self.settings.disabled_devices.clone());
         }
+        // The white light hold reaches the worker as the effective set, and
+        // is never cleared by a pause or blackout.
+        if previous.white != self.settings.white
+            || previous.white_devices != self.settings.white_devices
+        {
+            patch.white_devices = Some(self.settings.effective_white_devices().to_vec());
+        }
         // Mode and `off_when_display_off` reach the worker as the
         // effective pair.
         self.push_effective(patch);
@@ -1392,6 +1399,9 @@ impl LedManager {
         }
         for id in &self.settings.disabled_devices {
             command.arg("--disable-device").arg(id);
+        }
+        for id in self.settings.effective_white_devices() {
+            command.arg("--white-device").arg(id);
         }
         let expected_parent = i32::try_from(std::process::id()).context("daemon pid overflow")?;
         // SAFETY: runs in the child between fork and exec; only

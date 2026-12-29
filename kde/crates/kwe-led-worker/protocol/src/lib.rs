@@ -44,6 +44,9 @@ pub const RATE_DEFAULT_HZ: u8 = 10;
 pub const BRIGHTNESS_MAX: u8 = 100;
 pub const BRIGHTNESS_DEFAULT: u8 = 100;
 pub const MAX_DISABLED_DEVICES: usize = 128;
+/// `led_config.white_devices` cap. Small on purpose: with 128 disabled ids
+/// (19 bytes each on the wire) the line still fits [`MAX_LINE_BYTES`].
+pub const MAX_WHITE_DEVICES: usize = 32;
 pub const MAX_PATH_BYTES: usize = 4096;
 /// Devices listed in one status line (the rest are counted, not listed).
 pub const MAX_STATUS_DEVICES: usize = 32;
@@ -217,6 +220,11 @@ pub struct ConfigPatch {
     /// every enabled device is taken and held at black, source or not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blackout: Option<bool>,
+    /// White hold: the devices to keep at steady white, outside the mode,
+    /// the blackout and the release rules (`[]` ends every hold). Replaces
+    /// the whole set. A disabled device is never touched, listed or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_devices: Option<Vec<String>>,
 }
 
 impl ConfigPatch {
@@ -241,6 +249,16 @@ impl ConfigPatch {
                 ));
             }
         }
+        if let Some(list) = &self.white_devices {
+            if list.len() > MAX_WHITE_DEVICES {
+                return Err(ControlError::Invalid("too many white_devices"));
+            }
+            if !list.iter().all(|id| is_device_id(id)) {
+                return Err(ControlError::Invalid(
+                    "white_devices entries must be 16 lowercase hex digits",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -260,6 +278,9 @@ impl ConfigPatch {
         }
         if newer.blackout.is_some() {
             self.blackout = newer.blackout;
+        }
+        if newer.white_devices.is_some() {
+            self.white_devices = newer.white_devices;
         }
     }
 
@@ -332,6 +353,8 @@ struct ConfigLine {
     disabled_devices: Option<Vec<String>>,
     #[serde(default)]
     blackout: Option<bool>,
+    #[serde(default)]
+    white_devices: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -496,6 +519,7 @@ pub fn decode_control(bytes: &[u8]) -> Result<Control, ControlError> {
                 rate_hz: line.rate_hz,
                 disabled_devices: line.disabled_devices,
                 blackout: line.blackout,
+                white_devices: line.white_devices,
             };
             patch.validate()?;
             Ok(Control::Config(patch))
@@ -729,6 +753,10 @@ pub struct DeviceInfo {
     pub enabled: bool,
     /// True while this worker holds the device in its per-LED mode.
     pub controlled: bool,
+    /// White hold: the device is in `led_config.white_devices` and steady
+    /// white was sent to it. Additive: `false` from an older worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub white: bool,
     pub zones: Vec<ZoneInfo>,
     #[serde(default)]
     pub zones_truncated: bool,
@@ -1024,6 +1052,7 @@ mod tests {
             rate_hz: Some(20),
             disabled_devices: Some(vec!["0123456789abcdef".into()]),
             blackout: Some(true),
+            white_devices: Some(vec!["fedcba9876543210".into()]),
         };
         let bytes = encode_config(&patch).unwrap();
         assert_eq!(decode_control(&bytes).unwrap(), Control::Config(patch));
@@ -1042,6 +1071,7 @@ mod tests {
             br#"{"version":1,"type":"led_config","mode":"disco"}"#,
             br#"{"version":1,"type":"led_config","extra":1}"#,
             br#"{"version":1,"type":"led_config","disabled_devices":["ABC"]}"#,
+            br#"{"version":1,"type":"led_config","white_devices":["ABC"]}"#,
             br#"{"version":2,"type":"led_config"}"#,
         ] {
             assert!(
@@ -1119,6 +1149,7 @@ mod tests {
             leds: 1,
             enabled: true,
             controlled: false,
+            white: false,
             zones: (0..zones)
                 .map(|_| ZoneInfo {
                     name: "z".repeat(MAX_STATUS_TEXT),

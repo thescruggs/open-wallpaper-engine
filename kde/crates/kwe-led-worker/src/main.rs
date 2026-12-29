@@ -57,6 +57,10 @@ struct Args {
     /// Initially disabled device id (16 hex digits); repeatable.
     #[arg(long = "disable-device", value_parser = parse_device_id)]
     disable_device: Vec<String>,
+    /// Device id held at steady white from the start (16 hex digits);
+    /// repeatable, at most 32.
+    #[arg(long = "white-device", value_parser = parse_device_id)]
+    white_device: Vec<String>,
     /// Start in blackout (displays asleep): hold every enabled device at
     /// black until a `led_config` line clears it.
     #[arg(long)]
@@ -195,6 +199,13 @@ fn main() {
         eprintln!("--backoff-max-ms must be >= --backoff-min-ms");
         std::process::exit(2);
     }
+    if args.white_device.len() > kwe_led_protocol::MAX_WHITE_DEVICES {
+        eprintln!(
+            "--white-device may be given at most {} times",
+            kwe_led_protocol::MAX_WHITE_DEVICES
+        );
+        std::process::exit(2);
+    }
     if args.probe {
         std::process::exit(probe(&args));
     }
@@ -244,6 +255,7 @@ fn main() {
         rate_hz: args.rate_hz,
         disabled: args.disable_device.iter().cloned().collect(),
         blackout: args.blackout,
+        white: args.white_device.iter().cloned().collect(),
     };
     let mut engine = Engine::new(cfg, settings, args.frame.clone(), now, LogLimiter::new(now));
     if let Some(path) = args.saved_modes.clone() {

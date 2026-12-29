@@ -92,6 +92,16 @@ enum Command {
     },
     /// Probe the user MPRIS bus without controlling a player.
     MediaStatus,
+    /// Switch the LED white light hold: the devices selected in Settings ->
+    /// LED sync are held at steady white, or rejoin LED sync. Meant for a
+    /// global shortcut.
+    LedWhite {
+        #[arg(value_enum, default_value_t = WhiteAction::Toggle)]
+        action: WhiteAction,
+        /// Daemon socket; defaults to $XDG_RUNTIME_DIR/kwe/daemon-v1.sock.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Call a bounded daemon API method (alpha diagnostics and smoke tests).
     DaemonCall {
         #[arg(long)]
@@ -154,6 +164,13 @@ enum Command {
         #[arg(long)]
         verbose: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum WhiteAction {
+    On,
+    Off,
+    Toggle,
 }
 
 fn main() -> Result<()> {
@@ -337,6 +354,15 @@ fn main() -> Result<()> {
                     .collect::<Vec<_>>()
                     .join(" ")
             );
+        }
+        Command::LedWhite { action, socket } => {
+            match default_socket_path(socket).and_then(|socket| led_white(&socket, action)) {
+                Ok(text) => println!("{text}"),
+                Err(error) => {
+                    eprintln!("white light: {error:#}");
+                    std::process::exit(1);
+                }
+            }
         }
         Command::DaemonCall {
             socket,
@@ -734,6 +760,48 @@ fn call_daemon(
     Ok(serde_json::from_slice(&response)?)
 }
 
+/// The given socket, else the daemon's own default
+/// (`$XDG_RUNTIME_DIR/kwe/daemon-v1.sock`, also what the manager uses).
+fn default_socket_path(socket: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(socket) = socket {
+        return Ok(socket);
+    }
+    let runtime =
+        std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set; pass --socket")?;
+    Ok(PathBuf::from(runtime).join("kwe/daemon-v1.sock"))
+}
+
+/// `led-white`: read `led.white`, set the new value, and describe the result.
+fn led_white(socket: &PathBuf, action: WhiteAction) -> Result<String> {
+    let call = |method: &str, params: serde_json::Value| -> Result<serde_json::Value> {
+        let mut response = call_daemon(socket, method, params)?;
+        if response["ok"] != true {
+            let result = &response["result"];
+            let reason = result["detail"]
+                .as_str()
+                .or_else(|| result["error"].as_str())
+                .unwrap_or("no reason given");
+            anyhow::bail!("daemon rejected {method}: {reason}");
+        }
+        Ok(response["result"]["led"].take())
+    };
+    let unsupported = "daemon does not report led.white; restart kwe-daemon after upgrading";
+    let current = call("settings.get", serde_json::json!({}))?["white"]
+        .as_bool()
+        .context(unsupported)?;
+    let white = match action {
+        WhiteAction::On => true,
+        WhiteAction::Off => false,
+        WhiteAction::Toggle => !current,
+    };
+    let led = call("settings.set", serde_json::json!({"led": {"white": white}}))?;
+    let mut text = format!("white light: {}", if white { "on" } else { "off" });
+    if led["white_devices"].as_array().is_none_or(Vec::is_empty) {
+        text.push_str(" (no devices selected: Settings -> LED sync)");
+    }
+    Ok(text)
+}
+
 fn roots_or_default(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     if roots.is_empty() {
         default_steam_roots()
@@ -767,6 +835,80 @@ fn shell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-thread stub daemon on a temporary socket: answers each request
+    /// with the next reply and returns the requests it saw.
+    fn stub_daemon(
+        name: &str,
+        replies: Vec<&'static str>,
+    ) -> (PathBuf, std::thread::JoinHandle<Vec<serde_json::Value>>) {
+        let socket = std::env::temp_dir().join(format!("kwe-{name}-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            replies
+                .into_iter()
+                .map(|reply| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    stream.write_all(reply.as_bytes()).unwrap();
+                    stream.write_all(b"\n").unwrap();
+                    serde_json::from_str(&line).unwrap()
+                })
+                .collect()
+        });
+        (socket, server)
+    }
+
+    #[test]
+    fn led_white_toggles_and_hints_when_no_device_is_selected() {
+        let (socket, server) = stub_daemon(
+            "white-toggle",
+            vec![
+                r#"{"ok":true,"result":{"led":{"white":false,"white_devices":[]}}}"#,
+                r#"{"ok":true,"result":{"led":{"white":true,"white_devices":[]}}}"#,
+                r#"{"ok":true,"result":{"led":{"white":true,"white_devices":["0123456789abcdef"]}}}"#,
+                r#"{"ok":true,"result":{"led":{"white":false,"white_devices":["0123456789abcdef"]}}}"#,
+            ],
+        );
+        let text = led_white(&socket, WhiteAction::Toggle).unwrap();
+        assert!(text.starts_with("white light: on (no devices"), "{text}");
+        assert_eq!(
+            led_white(&socket, WhiteAction::Off).unwrap(),
+            "white light: off"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0]["method"], "settings.get");
+        assert_eq!(requests[1]["method"], "settings.set");
+        assert_eq!(
+            requests[1]["params"],
+            serde_json::json!({"led":{"white":true}})
+        );
+        assert_eq!(
+            requests[3]["params"],
+            serde_json::json!({"led":{"white":false}})
+        );
+        fs::remove_file(socket).unwrap();
+    }
+
+    #[test]
+    fn led_white_fails_in_one_line_when_rejected_or_unreachable() {
+        let (socket, server) = stub_daemon(
+            "white-reject",
+            vec![r#"{"ok":false,"result":{"error":"settings_failed","detail":"nope"}}"#],
+        );
+        let error = led_white(&socket, WhiteAction::On).unwrap_err();
+        assert_eq!(format!("{error:#}"), "daemon rejected settings.get: nope");
+        server.join().unwrap();
+        fs::remove_file(&socket).unwrap();
+        let error = led_white(&socket, WhiteAction::On).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with("connect to daemon") && !text.contains('\n'),
+            "{text}"
+        );
+    }
 
     #[test]
     fn led_lane_names_each_probe_outcome() {

@@ -1503,14 +1503,16 @@ impl SupervisorRuntime {
         let next = self.settings_store.led().patched(patch)?;
         if self.settings_store.set_led(next.clone())? {
             eprintln!(
-                "event=led.settings enabled={} off_when_display_off={} game_mode={} mode={} brightness={} rate_hz={} disabled_devices={}",
+                "event=led.settings enabled={} off_when_display_off={} game_mode={} mode={} brightness={} rate_hz={} disabled_devices={} white={} white_devices={}",
                 next.enabled,
                 next.off_when_display_off,
                 next.game_mode,
                 next.mode.as_str(),
                 next.brightness,
                 next.rate_hz,
-                next.disabled_devices.len()
+                next.disabled_devices.len(),
+                next.white,
+                next.white_devices.len()
             );
             self.led.set_settings(next.clone());
             self.sync_display_power_detector();
@@ -1529,7 +1531,8 @@ impl SupervisorRuntime {
         Ok(effective)
     }
 
-    /// Moves stored device ids (canvas, `led.disabled_devices`) written
+    /// Moves stored device ids (canvas, `led.disabled_devices`,
+    /// `led.white_devices`) written
     /// under the old serial-less derivation to the ids the worker reports
     /// now (`led_ids`). Checked once per new worker status line; a failed
     /// write is logged and tried again with the next line.
@@ -1542,8 +1545,9 @@ impl SupervisorRuntime {
         }
         self.led_ids_checked = Some(at);
         let canvas = crate::led_ids::migrate_canvas(self.led_canvas.canvas(), devices);
-        let disabled =
-            crate::led_ids::migrate_disabled(&self.settings_store.led().disabled_devices, devices);
+        let led = self.settings_store.led();
+        let disabled = crate::led_ids::migrate_ids(&led.disabled_devices, devices);
+        let white = crate::led_ids::migrate_ids(&led.white_devices, devices);
         if let Some(canvas) = canvas {
             match self.set_led_canvas(&canvas) {
                 Ok(_) => eprintln!("event=led.ids_migrated store=canvas"),
@@ -1552,9 +1556,10 @@ impl SupervisorRuntime {
                 }
             }
         }
-        if let Some(disabled_devices) = disabled {
+        if disabled.is_some() || white.is_some() {
             let patch = LedPatch {
-                disabled_devices: Some(disabled_devices),
+                disabled_devices: disabled,
+                white_devices: white,
                 ..LedPatch::default()
             };
             match self.set_led_settings(&patch) {

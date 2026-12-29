@@ -2585,7 +2585,7 @@ mod tests {
         assert!(ok, "{result}");
         assert_eq!(
             result["led"],
-            json!({"enabled":true,"mode":"ambient","brightness":100,"rate_hz":10,"disabled_devices":[],"off_when_display_off":true,"game_mode":false})
+            json!({"enabled":true,"mode":"ambient","brightness":100,"rate_hz":10,"disabled_devices":[],"off_when_display_off":true,"game_mode":false,"white":false,"white_devices":[]})
         );
         let (ok, result) = process_with_supervisor(
             r#"{"version":1,"method":"settings.set","params":{"led":{"mode":"ambient+pulse","brightness":40,"disabled_devices":["ffffffffffffffff","0123456789abcdef"]}}}"#,
@@ -2599,6 +2599,28 @@ mod tests {
             result["led"]["disabled_devices"],
             json!(["0123456789abcdef", "ffffffffffffffff"])
         );
+        // White light hold: each field is a partial patch of its own.
+        let (ok, result) = process_with_supervisor(
+            r#"{"version":1,"method":"settings.set","params":{"led":{"white_devices":["ffffffffffffffff","0123456789abcdef","ffffffffffffffff"]}}}"#,
+            &handle,
+        );
+        assert!(ok, "{result}");
+        assert_eq!(result["led"]["white"], false);
+        assert_eq!(
+            result["led"]["white_devices"],
+            json!(["0123456789abcdef", "ffffffffffffffff"])
+        );
+        let (ok, result) = process_with_supervisor(
+            r#"{"version":1,"method":"settings.set","params":{"led":{"white":true}}}"#,
+            &handle,
+        );
+        assert!(ok, "{result}");
+        assert_eq!(result["led"]["white"], true);
+        assert_eq!(
+            result["led"]["white_devices"],
+            json!(["0123456789abcdef", "ffffffffffffffff"])
+        );
+        assert_eq!(result["led"]["brightness"], 40);
         // A bad LED value rejects the whole request: audio_output in the
         // same request must not be applied.
         for bad in [
@@ -2606,6 +2628,8 @@ mod tests {
             r#"{"version":1,"method":"settings.set","params":{"audio_output":false,"led":{"brightness":101}}}"#,
             r#"{"version":1,"method":"settings.set","params":{"audio_output":false,"led":{"mode":"disco"}}}"#,
             r#"{"version":1,"method":"settings.set","params":{"audio_output":false,"led":{"disabled_devices":["XYZ"]}}}"#,
+            r#"{"version":1,"method":"settings.set","params":{"audio_output":false,"led":{"white_devices":["XYZ"]}}}"#,
+            r#"{"version":1,"method":"settings.set","params":{"audio_output":false,"led":{"white":"on"}}}"#,
             r#"{"version":1,"method":"settings.set","params":{"audio_output":false,"led":{"bogus":1}}}"#,
             r#"{"version":1,"method":"settings.set","params":{"led":{}}}"#,
         ] {

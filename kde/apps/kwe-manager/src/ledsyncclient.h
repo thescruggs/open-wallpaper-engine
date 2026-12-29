@@ -72,8 +72,9 @@ class LedSyncClient final : public QObject {
     // worker does not report it (older worker).
     Q_PROPERTY(int drivenCount READ drivenCount NOTIFY statusChanged)
     Q_PROPERTY(bool devicesTruncated READ devicesTruncated NOTIFY statusChanged)
-    // [{id, name, vendor, leds, controlled, zones}], at most what the daemon
-    // lists. zones: [{index, name, hasName, kind ("single"|"linear"|"matrix"|
+    // [{id, name, vendor, leds, controlled, whiteActive, zones}], at most
+    // what the daemon lists. whiteActive: white was sent to this held device.
+    // zones: [{index, name, hasName, kind ("single"|"linear"|"matrix"|
     // "unknown"), leds, ledsMin, ledsMax, matrixHeight, matrixWidth}]; name
     // falls back to "Zone N" (hasName false) for an older daemon.
     // Notified only when the list really changed, so a view built on it
@@ -94,6 +95,11 @@ class LedSyncClient final : public QObject {
     Q_PROPERTY(bool offWhenDisplayOff READ offWhenDisplayOff NOTIFY settingsChanged)
     // Game mode: the lights follow the screen while an app is fullscreen.
     Q_PROPERTY(bool gameMode READ gameMode NOTIFY settingsChanged)
+    // White light hold: the devices in whiteDevices leave LED sync and stay
+    // white while on. Also toggled outside the manager (global shortcut); the
+    // status poll picks that up. A disabled device is never touched.
+    Q_PROPERTY(bool whiteLight READ whiteLight WRITE setWhiteLight NOTIFY settingsChanged)
+    Q_PROPERTY(QStringList whiteDevices READ whiteDevices NOTIFY settingsChanged)
 
     // Review fixes C2 (R7): the state row shows "Paused" only for the
     // documented `off` + reason `paused`; `off` with no reason is the user's
@@ -141,6 +147,7 @@ public:
     static constexpr int ReprobeCooldownMilliseconds = 2000;
     static constexpr int MaxReprobeCooldownMilliseconds = 10000;
     static constexpr int MaxPlacements = 256;
+    static constexpr int MaxWhiteDevices = 32;
     static constexpr double MinPlacementSize = 0.01;
     // Protocol MAX_ZONE_INDEX: zone indexes 0..=63.
     static constexpr int MaxZoneIndex = 63;
@@ -184,6 +191,8 @@ public:
     int rateHz() const;
     bool offWhenDisplayOff() const;
     bool gameMode() const;
+    bool whiteLight() const;
+    QStringList whiteDevices() const;
     QStringList disabledDevices() const;
     bool canReprobe() const { return !m_reprobeInFlight && !m_reprobeCooldown.isActive(); }
     QString canvasState() const { return m_canvasState; }
@@ -205,6 +214,9 @@ public:
     Q_INVOKABLE void setRateHz(int hz);
     Q_INVOKABLE void setOffWhenDisplayOff(bool enabled);
     Q_INVOKABLE void setGameMode(bool enabled);
+    Q_INVOKABLE void setWhiteLight(bool on);
+    // In or out of whiteDevices; refused (errorMessage) past MaxWhiteDevices.
+    Q_INVOKABLE void setWhiteDevice(const QString &id, bool selected);
     Q_INVOKABLE void setDeviceEnabled(const QString &id, bool enabled);
     Q_INVOKABLE bool isDeviceEnabled(const QString &id) const;
     // Sends any debounced edit (settings and canvas) now (tests; the pages

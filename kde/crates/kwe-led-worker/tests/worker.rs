@@ -556,6 +556,36 @@ fn disabled_device_gets_no_packets_and_runtime_toggle_restores() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// White hold through the real binary: `--white-device` holds from the
+/// start with no source, a `led_config` line ends it, and nothing gives the
+/// device back on the way.
+#[test]
+fn white_device_flag_holds_white_and_a_config_line_ends_it() {
+    let stub = StubServer::start(StubConfig::default()).unwrap();
+    let strip_id = id_of(&stub.controllers()[1]);
+    let white = Rgb::new(255, 255, 255);
+    let mut w = Worker::spawn(stub.port(), &["--mode", "off", "--white-device", &strip_id]);
+    let st = w.wait_status("strip held white", |s| {
+        s.devices.iter().any(|d| d.id == strip_id && d.white)
+    });
+    assert!(st.devices.iter().all(|d| !d.controlled));
+    assert!(wait_until(WAIT, || all_near(&colors(&stub, 1), white, 0)));
+    assert_eq!(stub.controllers()[1].active_mode, 0);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(count(&stub, 1, packet_id::UPDATE_LEDS), 1, "sent once");
+    for id in [packet_id::SET_CUSTOM_MODE, packet_id::UPDATE_LEDS] {
+        assert_eq!(count(&stub, 0, id), 0, "keyboard got packet {id}");
+    }
+    w.config(ConfigPatch {
+        white_devices: Some(Vec::new()),
+        ..ConfigPatch::default()
+    });
+    w.wait_new_status("hold ended", |s| s.devices.iter().all(|d| !d.white));
+    thread::sleep(Duration::from_millis(300));
+    assert!(all_near(&colors(&stub, 1), white, 0), "left as it is");
+    assert_eq!(count(&stub, 1, packet_id::UPDATE_LEDS), 1);
+}
+
 #[test]
 fn sigterm_restores_every_device_and_exits_zero() {
     let stub = StubServer::start(StubConfig::default()).unwrap();

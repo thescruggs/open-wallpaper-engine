@@ -97,6 +97,14 @@ pub const IDLE_TICK: Duration = Duration::from_millis(250);
 /// Tick period in mode `off` (drains server notifications, retries a
 /// failed restore).
 pub const OFF_TICK: Duration = Duration::from_secs(1);
+/// White hold: a device whose white could not be sent is tried again after
+/// this long, not every tick.
+pub const WHITE_RETRY: Duration = Duration::from_secs(2);
+const WHITE: Rgb = Rgb {
+    r: 255,
+    g: 255,
+    b: 255,
+};
 /// A tick stops starting device operations (take-control, restore) after
 /// this long; the remaining devices are handled from the next tick on.
 pub const TICK_BUDGET: Duration = Duration::from_millis(500);
@@ -196,6 +204,9 @@ pub struct Settings {
     /// Displays asleep: hold every enabled device at black (unless the
     /// mode is `off`), whatever the source does.
     pub blackout: bool,
+    /// White hold: devices kept at steady white, outside the mode, the
+    /// blackout and the release rules. A disabled device is not touched.
+    pub white: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -206,6 +217,7 @@ impl Default for Settings {
             rate_hz: kwe_led_protocol::RATE_DEFAULT_HZ,
             disabled: BTreeSet::new(),
             blackout: false,
+            white: BTreeSet::new(),
         }
     }
 }
@@ -228,6 +240,14 @@ impl Settings {
         if let Some(b) = patch.blackout {
             self.blackout = b;
         }
+        if let Some(list) = patch.white_devices {
+            self.white = list.into_iter().collect();
+        }
+    }
+
+    /// The device is held white right now (disabled wins).
+    pub fn holds_white(&self, id: &str) -> bool {
+        self.white.contains(id) && !self.disabled.contains(id)
     }
 
     pub fn tick_interval(&self) -> Duration {
@@ -642,6 +662,11 @@ pub struct Engine {
     /// The last completed blackout tick sent (or held) black on every
     /// driven device: the tick rate can drop to keepalives.
     blackout_dark: bool,
+    /// White hold: slots white was sent to (sent once per hold and per
+    /// connection, not kept alive: the device then belongs to the user),
+    /// and when a slot whose send failed may be tried again.
+    white_done: HashSet<String>,
+    white_retry: HashMap<String, Instant>,
     smoothers: HashMap<String, Smoother>,
     last_sent: HashMap<String, (Instant, Vec<Rgb>)>,
     state: State,
@@ -701,6 +726,8 @@ impl Engine {
             identify: None,
             identify_took: false,
             blackout_dark: false,
+            white_done: HashSet::new(),
+            white_retry: HashMap::new(),
             smoothers: HashMap::new(),
             last_sent: HashMap::new(),
             state: State::Connecting,
@@ -818,6 +845,7 @@ impl Engine {
 
     pub fn apply_config(&mut self, patch: ConfigPatch) {
         let (old_mode, old_disabled) = (self.settings.mode, self.settings.disabled.clone());
+        let old_white = self.settings.white.clone();
         self.settings.apply(patch);
         let mode = self.settings.mode;
         let switched = old_mode != mode && old_mode != Mode::Off && mode != Mode::Off;
@@ -825,9 +853,11 @@ impl Engine {
             .difference(&self.settings.disabled)
             .next()
             .is_some();
+        // A device leaving the white hold rejoins like an enabled one.
+        let unheld_one = old_white.difference(&self.settings.white).next().is_some();
         // Mode off → on is not a bypass: the daemon's pause uses exactly
         // that, and it must stay bounded.
-        if switched || enabled_one {
+        if switched || enabled_one || unheld_one {
             self.retake_bypass = true;
         }
         if mode == Mode::Off {
@@ -1235,6 +1265,8 @@ impl Engine {
         self.driving = false;
         self.identify = None;
         self.identify_took = false;
+        self.white_done.clear();
+        self.white_retry.clear();
         self.plans.clear();
         self.canvas_stale = 0;
         self.counters.disconnects = self.counters.disconnects.saturating_add(1);
@@ -1397,6 +1429,66 @@ impl Engine {
         Ok(())
     }
 
+    /// White hold (`led_config.white_devices`): every listed, enabled
+    /// device not yet done is switched to its per-LED mode showing white
+    /// and left there as its own lighting — nothing remembered, so no
+    /// release, mode `off` or stop touches it again. Runs every connected
+    /// tick, whatever the mode and the source. `Ok(false)`: the device list
+    /// changed, the tick ends here (re-enumerated next tick).
+    fn hold_white(
+        &mut self,
+        client: &mut Client,
+        now: Instant,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, Error> {
+        if self.settings.white.is_empty() {
+            self.white_done.clear();
+            self.white_retry.clear();
+            return Ok(true);
+        }
+        let devices = device_slots(client);
+        let held: HashSet<&str> = devices
+            .iter()
+            .filter(|(_, id, _, _)| self.settings.holds_white(id))
+            .map(|(_, _, slot, _)| slot.as_str())
+            .collect();
+        self.white_done.retain(|slot| held.contains(slot.as_str()));
+        self.white_retry
+            .retain(|slot, _| held.contains(slot.as_str()));
+        let budget_end = Instant::now() + TICK_BUDGET;
+        for (cid, id, slot, leds) in &devices {
+            if *leds == 0
+                || !held.contains(slot.as_str())
+                || self.white_done.contains(slot)
+                || self.white_retry.get(slot).is_some_and(|t| now < *t)
+            {
+                continue;
+            }
+            if stop() || Instant::now() >= budget_end {
+                break;
+            }
+            match client.set_own_lighting(*cid, &vec![WHITE; *leds]) {
+                Ok(()) => {
+                    self.counters.updates_sent = self.counters.updates_sent.saturating_add(1);
+                    self.white_done.insert(slot.clone());
+                    self.white_retry.remove(slot);
+                    self.controlled.remove(slot);
+                    self.last_sent.remove(slot);
+                    self.smoothers.remove(slot);
+                    self.log
+                        .log(now, "white", &format!("device={id} leds={leds}"));
+                }
+                Err(e) if e.is_connection_lost() => return Err(e),
+                Err(Error::DeviceListChanged) => return Ok(false),
+                Err(e) => {
+                    self.white_retry.insert(slot.clone(), now + WHITE_RETRY);
+                    device_error(&mut self.counters, &mut self.log, now, id, "white", &e);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn drive(
         &mut self,
         client: &mut Client,
@@ -1411,6 +1503,9 @@ impl Engine {
             self.last_sent.clear();
             self.after_refresh(now, client);
             (self.plans, self.canvas_stale) = resolve_canvas(self.canvas.as_ref(), client);
+        }
+        if !self.hold_white(client, now, stop)? {
+            return Ok(());
         }
         let identifying = self.identifying(now);
         if !identifying {
@@ -1508,7 +1603,8 @@ impl Engine {
                 self.smoothers.remove(slot);
                 continue;
             }
-            if leds == 0 {
+            if leds == 0 || self.settings.white.contains(id) {
+                // Held white ([`Engine::hold_white`]): outside the sink.
                 continue;
             }
             let target = ident.as_ref().filter(|x| x.device == *id);
@@ -1706,8 +1802,9 @@ impl Engine {
                     c.controllers()
                         .iter()
                         .zip(slots)
-                        .map(|(c, (_, id, slot, _))| {
-                            device_info(
+                        .map(|(c, (_, id, slot, _))| DeviceInfo {
+                            white: self.white_done.contains(&slot),
+                            ..device_info(
                                 c,
                                 !self.settings.disabled.contains(&id),
                                 self.controlled.contains(&slot),
@@ -1822,6 +1919,7 @@ pub fn device_info(c: &Controller, enabled: bool, controlled: bool) -> DeviceInf
         leds: c.leds.len() as u32,
         enabled,
         controlled,
+        white: false,
         zones_truncated: c.zones.len() > zones.len(),
         zones,
     }

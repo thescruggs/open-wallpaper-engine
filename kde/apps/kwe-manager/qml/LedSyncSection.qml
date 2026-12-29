@@ -371,6 +371,41 @@ ColumnLayout {
             Controls.ToolTip.text: Accessible.description
             onToggled: ledSync.setGameMode(checked)
         }
+
+        ColumnLayout {
+            Kirigami.FormData.label: qsTr("White light:")
+            spacing: Kirigami.Units.smallSpacing
+
+            Controls.Switch {
+                text: qsTr("Hold selected lights white")
+                checked: ledSync.whiteLight
+                Accessible.name: text
+                Accessible.description: whiteHelp.text
+                onToggled: ledSync.setWhiteLight(checked)
+            }
+            Controls.Label {
+                id: whiteHelp
+                Layout.fillWidth: true
+                Layout.maximumWidth: Kirigami.Units.gridUnit * 24
+                text: qsTr("Selected lights leave sync and stay white until switched back. Shortcut: Meta+Ctrl+Alt+L. To change it, open System Settings → Shortcuts → KDE Wallpaper Engine → “Toggle White Light”.")
+                wrapMode: Text.Wrap
+                opacity: 0.8
+            }
+            RowLayout {
+                visible: ledSync.whiteDevices.length === 0
+                spacing: Kirigami.Units.smallSpacing
+
+                Kirigami.Icon {
+                    source: "dialog-information"
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                    Accessible.ignored: true
+                }
+                Controls.Label {
+                    text: qsTr("No lights selected")
+                }
+            }
+        }
     }
 
     Kirigami.Heading {
@@ -389,24 +424,77 @@ ColumnLayout {
         Repeater {
             model: ledSync.devices
 
-            delegate: Controls.CheckBox {
-                id: deviceBox
+            delegate: ColumnLayout {
+                id: deviceRow
 
                 required property var modelData
 
+                readonly property bool synced: ledSync.disabledDevices.indexOf(modelData.id) < 0
+                readonly property bool holdingWhite: synced && ledSync.enabled
+                    && ledSync.whiteLight && modelData.whiteActive
+
                 Layout.fillWidth: true
-                readonly property string details: {
-                    const count = deviceBox.modelData.leds;
-                    const leds = count === 1 ? qsTr("1 LED") : qsTr("%1 LEDs").arg(count);
-                    return deviceBox.modelData.vendor !== ""
-                        ? qsTr("%1 · %2").arg(deviceBox.modelData.vendor).arg(leds)
-                        : leds;
+                spacing: 0
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.largeSpacing
+
+                    Controls.CheckBox {
+                        id: deviceBox
+
+                        Layout.fillWidth: true
+                        readonly property string details: {
+                            const count = deviceRow.modelData.leds;
+                            const leds = count === 1 ? qsTr("1 LED") : qsTr("%1 LEDs").arg(count);
+                            return deviceRow.modelData.vendor !== ""
+                                ? qsTr("%1 · %2").arg(deviceRow.modelData.vendor).arg(leds)
+                                : leds;
+                        }
+                        text: qsTr("%1 (%2)").arg(deviceRow.modelData.name).arg(deviceBox.details)
+                        checked: deviceRow.synced
+                        Accessible.name: deviceRow.modelData.name
+                        Accessible.description: qsTr("%1. When unchecked, LED sync leaves this device's lighting alone.").arg(deviceBox.details)
+                        onToggled: ledSync.setDeviceEnabled(deviceRow.modelData.id, checked)
+                    }
+
+                    RowLayout {
+                        visible: deviceRow.holdingWhite
+                        spacing: Kirigami.Units.smallSpacing
+
+                        Kirigami.Icon {
+                            source: "brightness-high"
+                            Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                            Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                            Accessible.ignored: true
+                        }
+                        Controls.Label {
+                            text: qsTr("Holding white")
+                            Accessible.name: qsTr("%1: holding white").arg(deviceRow.modelData.name)
+                        }
+                    }
+
+                    Controls.CheckBox {
+                        text: qsTr("White light")
+                        enabled: deviceRow.synced
+                        checked: ledSync.whiteDevices.indexOf(deviceRow.modelData.id) >= 0
+                        Accessible.name: qsTr("Use %1 for white light").arg(deviceRow.modelData.name)
+                        Accessible.description: deviceRow.synced
+                            ? qsTr("While white light is on, this device leaves sync and stays white.")
+                            : unsyncedHint.text
+                        onToggled: ledSync.setWhiteDevice(deviceRow.modelData.id, checked)
+                    }
                 }
-                text: qsTr("%1 (%2)").arg(deviceBox.modelData.name).arg(deviceBox.details)
-                checked: ledSync.disabledDevices.indexOf(deviceBox.modelData.id) < 0
-                Accessible.name: deviceBox.modelData.name
-                Accessible.description: qsTr("%1. When unchecked, LED sync leaves this device's lighting alone.").arg(deviceBox.details)
-                onToggled: ledSync.setDeviceEnabled(deviceBox.modelData.id, checked)
+
+                Controls.Label {
+                    id: unsyncedHint
+                    Layout.fillWidth: true
+                    visible: !deviceRow.synced
+                    text: qsTr("Not synced, so white light leaves this device alone too.")
+                    horizontalAlignment: Text.AlignRight
+                    wrapMode: Text.Wrap
+                    opacity: 0.8
+                }
             }
         }
 

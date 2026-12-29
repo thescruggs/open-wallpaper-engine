@@ -5,7 +5,7 @@
 //! `/dev/hidrawN` number, a replug or reboot gave such a device a new id:
 //! its canvas placements went stale and a disabled device came back
 //! enabled. Ids written under that derivation are still in
-//! `led-canvas-v1.json` and `led.disabled_devices`. Once the worker reports
+//! `led-canvas-v1.json`, `led.disabled_devices` and `led.white_devices`. Once the worker reports
 //! its inventory, a stored id that no live device has and that is a legacy
 //! id of a live device (`is_legacy_device_id`) is replaced by that device's
 //! id. Only ever driven by a live device, so an id whose device is not
@@ -48,17 +48,17 @@ pub fn migrate_canvas(canvas: &Canvas, devices: &[DeviceInfo]) -> Option<Canvas>
     (next != *canvas).then_some(next)
 }
 
-/// `disabled_devices` with legacy ids replaced (order kept, no
-/// duplicates), or `None` when nothing changes.
-pub fn migrate_disabled(disabled: &[String], devices: &[DeviceInfo]) -> Option<Vec<String>> {
-    let mut next: Vec<String> = Vec::with_capacity(disabled.len());
-    for id in disabled {
+/// A stored id list (`disabled_devices`, `white_devices`) with legacy ids
+/// replaced (order kept, no duplicates), or `None` when nothing changes.
+pub fn migrate_ids(ids: &[String], devices: &[DeviceInfo]) -> Option<Vec<String>> {
+    let mut next: Vec<String> = Vec::with_capacity(ids.len());
+    for id in ids {
         let id = current_id(id, devices).unwrap_or(id);
         if !next.iter().any(|seen| seen == id) {
             next.push(id.to_owned());
         }
     }
-    (next != disabled).then_some(next)
+    (next != ids).then_some(next)
 }
 
 #[cfg(test)]
@@ -77,6 +77,7 @@ mod tests {
             leds: 1,
             enabled: true,
             controlled: true,
+            white: false,
             zones: Vec::new(),
             zones_truncated: false,
         }
@@ -144,9 +145,9 @@ mod tests {
 
         let disabled = vec![old.clone(), hub.id.clone(), kbd.id.clone(), gone.clone()];
         assert_eq!(
-            migrate_disabled(&disabled, &devices),
+            migrate_ids(&disabled, &devices),
             Some(vec![kbd.id.clone(), hub.id.clone(), gone.clone()])
         );
-        assert_eq!(migrate_disabled(&[hub.id.clone(), gone], &devices), None);
+        assert_eq!(migrate_ids(&[hub.id.clone(), gone], &devices), None);
     }
 }

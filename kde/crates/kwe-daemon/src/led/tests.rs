@@ -1653,3 +1653,49 @@ fn display_off_blacks_out_in_one_line_and_wins_over_pause() {
     led.begin_shutdown();
     led.finish_shutdown();
 }
+
+/// White light hold: argv carries the effective set, a change is one
+/// `white_devices` config, and pause / blackout never clear it.
+#[test]
+fn white_hold_rides_argv_and_config_and_survives_pause_and_blackout() {
+    const ID: &str = "0123456789abcdef";
+    let root = temporary_directory("white-hold");
+    let worker = fake_worker(&root, RECORDING_BODY);
+    let held = LedSettings {
+        white: true,
+        white_devices: vec![ID.to_string()],
+        ..LedSettings::default()
+    };
+    let mut led = manager(&worker, held.clone());
+    led.set_timings_for_test(fast_timings());
+    tick_until(&mut led, "spawn", |led| led.running_pid().is_some());
+    let argv_path = PathBuf::from(format!("{}.argv", worker.display()));
+    let deadline = Instant::now() + WAIT;
+    while !fs::read_to_string(&argv_path)
+        .is_ok_and(|text| text.contains(&format!("--white-device\n{ID}\n")))
+    {
+        assert!(Instant::now() < deadline, "no --white-device in argv");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    led.set_verdicts(true, false);
+    led.set_verdicts(true, true);
+    led.set_settings(LedSettings {
+        white: false,
+        ..held.clone()
+    });
+    led.set_settings(held);
+    // Frame, pause, blackout, hold off, hold on.
+    let lines = stdin_lines(&worker, 5);
+    let holds: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("white_devices"))
+        .collect();
+    assert_eq!(
+        holds.len(),
+        2,
+        "pause/blackout leave the hold alone: {lines:?}"
+    );
+    assert!(holds[0].contains(r#""white_devices":[]"#), "{lines:?}");
+    assert!(holds[1].contains(ID), "{lines:?}");
+}

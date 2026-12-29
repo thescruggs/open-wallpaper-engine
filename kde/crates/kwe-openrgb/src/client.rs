@@ -483,6 +483,46 @@ impl Client {
         self.send(id.index(), packet_id::UPDATE_LEDS, &w.finish_sized())
     }
 
+    /// Switches the device to its per-LED mode showing `colors` and leaves
+    /// it there as the device's own lighting: nothing is remembered for it
+    /// (a mode remembered earlier is forgotten, not restored), and the
+    /// cached colours become `colors`, so a later [`Client::take_control`]
+    /// remembers them and [`Client::restore`] brings them back.
+    /// `colors.len()` must equal the controller's LED count.
+    pub fn set_own_lighting(&mut self, id: ControllerId, colors: &[Rgb]) -> Result<()> {
+        self.sync()?;
+        let (key, occurrence) = self.slot(id).ok_or(Error::UnknownController(id.index()))?;
+        let mismatch = Error::InvalidArgument("colour count must equal the controller's LED count");
+        if self.controller(id).map(|c| c.leds.len()) != Some(colors.len()) {
+            return Err(mismatch);
+        }
+        self.send(id.index(), packet_id::SET_CUSTOM_MODE, &[])?;
+        let deadline = Instant::now() + self.config.io_timeout;
+        let mut updated = self.fetch_controller(id, deadline)?;
+        if updated.key() != key {
+            self.list_dirty = true;
+            return Err(Error::DeviceListChanged);
+        }
+        if updated.leds.len() != colors.len() {
+            self.controllers[id.index() as usize] = updated;
+            return Err(mismatch);
+        }
+        let mut w = Writer::default();
+        w.u16(colors.len() as u16);
+        for c in colors {
+            c.write(&mut w);
+        }
+        self.send(id.index(), packet_id::UPDATE_LEDS, &w.finish_sized())?;
+        updated.colors = colors.to_vec();
+        self.controllers[id.index() as usize] = updated;
+        let before = self.saved.len();
+        self.saved.retain(|s| !s.same_slot(&key, occurrence));
+        if self.saved.len() != before {
+            self.saved_revision += 1;
+        }
+        Ok(())
+    }
+
     /// Sets every LED of one zone. `colors.len()` must equal the zone's LED
     /// count.
     pub fn update_zone_leds(

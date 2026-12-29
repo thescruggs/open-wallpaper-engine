@@ -402,6 +402,113 @@ private slots:
         QCOMPARE(m_daemon.sets.size(), 2);
     }
 
+    void whiteLightSettingsAndStatusAreLoaded() {
+        // An older daemon sends neither field (nor the per-device flag).
+        m_daemon.state = QStringLiteral("active");
+        m_daemon.workerStatus = workerStatus(
+            QStringLiteral("active"),
+            QJsonArray{device(KeyboardId, QStringLiteral("Keyboard"), QString(), 104)}, false, 1, false);
+        LedSyncClient client(m_socketPath);
+        client.refresh();
+        QTRY_COMPARE(client.devices().size(), 1);
+        QVERIFY(!client.whiteLight());
+        QVERIFY(client.whiteDevices().isEmpty());
+        QVERIFY(!client.devices().at(0).toMap().value(QStringLiteral("whiteActive")).toBool());
+
+        // Changed outside the manager (global shortcut): the next status poll
+        // picks it up.
+        m_daemon.led.insert(QStringLiteral("white"), true);
+        m_daemon.led.insert(QStringLiteral("white_devices"), QJsonArray{KeyboardId});
+        auto keyboard = device(KeyboardId, QStringLiteral("Keyboard"), QString(), 104);
+        keyboard.insert(QStringLiteral("white"), true);
+        m_daemon.workerStatus =
+            workerStatus(QStringLiteral("active"), QJsonArray{keyboard}, false, 1, false);
+        QSignalSpy settings(&client, &LedSyncClient::settingsChanged);
+        QSignalSpy devices(&client, &LedSyncClient::devicesChanged);
+        client.refresh();
+        QTRY_VERIFY(client.whiteLight());
+        QCOMPARE(client.whiteDevices(), QStringList{KeyboardId});
+        QVERIFY(client.devices().at(0).toMap().value(QStringLiteral("whiteActive")).toBool());
+        QCOMPARE(settings.count(), 1);
+        QCOMPARE(devices.count(), 1);
+
+        m_daemon.led.insert(QStringLiteral("white"), false);
+        client.refresh();
+        QTRY_VERIFY(!client.whiteLight());
+        QVERIFY(m_daemon.sets.isEmpty());
+    }
+
+    void whiteLightWritesSortedUniqueLists() {
+        const QString absentId = QStringLiteral("ffffffffffffffff");
+        m_daemon.led.insert(QStringLiteral("white_devices"), QJsonArray{absentId});
+        LedSyncClient client(m_socketPath);
+        client.refresh();
+        QTRY_COMPARE(client.whiteDevices(), QStringList{absentId});
+
+        client.setWhiteLight(true);
+        QVERIFY(client.whiteLight()); // optimistic
+        QTRY_COMPARE(m_daemon.sets.size(), 1);
+        QCOMPARE(m_daemon.sets.at(0).value(QStringLiteral("led")).toObject(),
+                 (QJsonObject{{QStringLiteral("white"), true}}));
+        QTRY_VERIFY(!client.busy());
+
+        client.setWhiteDevice(KeyboardId, true);
+        QTRY_COMPARE(m_daemon.sets.size(), 2);
+        QCOMPARE(m_daemon.sets.at(1).value(QStringLiteral("led")).toObject(),
+                 (QJsonObject{{QStringLiteral("white_devices"), QJsonArray{KeyboardId, absentId}}}));
+        QTRY_VERIFY(!client.busy());
+        client.setWhiteDevice(KeyboardId, true); // already in: not duplicated
+        QTRY_COMPARE(m_daemon.sets.size(), 3);
+        QCOMPARE(client.whiteDevices(), (QStringList{KeyboardId, absentId}));
+        QTRY_VERIFY(!client.busy());
+        client.setWhiteDevice(KeyboardId, false);
+        QTRY_COMPARE(m_daemon.sets.size(), 4);
+        QCOMPARE(m_daemon.sets.at(3).value(QStringLiteral("led")).toObject(),
+                 (QJsonObject{{QStringLiteral("white_devices"), QJsonArray{absentId}}}));
+
+        client.setWhiteDevice(QStringLiteral("NOT-AN-ID"), true); // ignored
+        QTest::qWait(LedSyncClient::DebounceMilliseconds + 100);
+        QCOMPARE(m_daemon.sets.size(), 4);
+    }
+
+    void whiteDeviceCapIsRefusedWithAMessage() {
+        QJsonArray full;
+        for (int i = 0; i < LedSyncClient::MaxWhiteDevices; ++i)
+            full.push_back(QStringLiteral("%1").arg(i + 1, 16, 16, QLatin1Char('0')));
+        m_daemon.led.insert(QStringLiteral("white_devices"), full);
+        LedSyncClient client(m_socketPath);
+        client.refresh();
+        QTRY_COMPARE(client.whiteDevices().size(), 32);
+        QSignalSpy settings(&client, &LedSyncClient::settingsChanged);
+        client.setWhiteDevice(KeyboardId, true);
+        QVERIFY(client.errorMessage().contains(QStringLiteral("At most 32")));
+        QCOMPARE(client.whiteDevices().size(), 32);
+        QCOMPARE(settings.count(), 1); // the clicked control re-reads
+        // A status poll keeps the message; nothing was sent.
+        const int polls = m_daemon.statusCalls;
+        client.refresh();
+        QTRY_COMPARE(m_daemon.statusCalls, polls + 1);
+        QTest::qWait(50);
+        QVERIFY(!client.errorMessage().isEmpty());
+        QVERIFY(m_daemon.sets.isEmpty());
+    }
+
+    void refusedWhiteLightWritesRevert() {
+        m_daemon.noWhite = true;
+        LedSyncClient client(m_socketPath);
+        client.refresh();
+        QTRY_COMPARE(client.support(), QStringLiteral("ready"));
+        client.setWhiteLight(true);
+        QTRY_VERIFY(!client.errorMessage().isEmpty());
+        QTRY_VERIFY(!client.whiteLight());
+        QTRY_VERIFY(!client.busy());
+        client.setWhiteDevice(KeyboardId, true);
+        QTRY_COMPARE(m_daemon.sets.size(), 2);
+        QTRY_VERIFY(client.whiteDevices().isEmpty());
+        QVERIFY(client.errorMessage().contains(QStringLiteral("white_devices")));
+        QCOMPARE(client.support(), QStringLiteral("ready"));
+    }
+
     void rejectedValueIsSurfacedAndRevertsToTheDaemonRecord() {
         m_daemon.led.insert(QStringLiteral("disabled_devices"), [] {
             QJsonArray ids;

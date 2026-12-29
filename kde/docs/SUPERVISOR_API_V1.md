@@ -430,7 +430,7 @@ Settings record (`settings-v1.json` key `led`, every field optional on
 load and in `settings.set`):
 
 ```json
-{"enabled": true, "mode": "ambient", "brightness": 100, "rate_hz": 10, "disabled_devices": [], "off_when_display_off": true, "game_mode": false}
+{"enabled": true, "mode": "ambient", "brightness": 100, "rate_hz": 10, "disabled_devices": [], "off_when_display_off": true, "game_mode": false, "white": false, "white_devices": []}
 ```
 
 | Field | Default | Bounds (daemon-side; the worker re-checks) |
@@ -442,6 +442,8 @@ load and in `settings.set`):
 | `disabled_devices` | `[]` | ≤ 128 device ids (16 lowercase hex, `led.status` `worker_status.devices[].id`); `settings.set` **replaces** the list; stored sorted and unique |
 | `off_when_display_off` | `true` | bool — while every display is powered down the driven devices are held at black (worker `blackout`), and resume on wake; keeps the display power helper running while `enabled` |
 | `game_mode` | `false` | bool — while a fullscreen window covers every display (and the displays are awake) the lights follow the screen instead of being handed back; see Game mode below. Runs the occlusion helper even with `pause_when_covered` off |
+| `white` | `false` | bool — white light hold: while on, `white_devices` are taken out of LED sync and held at steady white (`kwe led-white` toggles it) |
+| `white_devices` | `[]` | ≤ 32 device ids (16 lowercase hex); `settings.set` **replaces** the list; stored sorted and unique, kept while `white` is off |
 
 An invalid `led` record in the file is repaired field by field, never
 turning `enabled` on (see Global settings above); unknown fields inside it
@@ -454,6 +456,14 @@ worker persists the devices' pre-control modes there before taking a device
 over, so a worker that was SIGKILLed / crashed / OOM-killed is cleaned up by
 the next one (format and rules in `LED_PROTOCOL_V1.md`). Every other field
 reaches the running worker as one merged `led_config` line — no respawn.
+
+White light hold: the worker gets the effective set (`white_devices` while
+`white` is on, else empty) as `--white-device ID` flags at spawn and as
+`led_config.white_devices` when either setting changes. Pause and blackout
+never clear it, and a device in `disabled_devices` is left alone even if
+listed. `kwe led-white [on|off|toggle]` (default `toggle`; `--socket`
+defaults to `$XDG_RUNTIME_DIR/kwe/daemon-v1.sock`) is the command for a
+global shortcut.
 
 Daemon flags: `--led-worker <path>` (default `kwe-led-worker` beside the
 daemon), `--no-led-worker` (state stays `worker_unavailable` /

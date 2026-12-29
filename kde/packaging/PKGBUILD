@@ -205,6 +205,10 @@ package() {
     DESTDIR="${pkgdir}" cmake --install build
 
     install -Dm644 packaging/org.kde.kwe.desktop "${pkgdir}/usr/share/applications/org.kde.kwe.desktop"
+    # KGlobalAccel registers the desktop file's action shortcuts (white
+    # light toggle) from this directory.
+    install -d "${pkgdir}/usr/share/kglobalaccel"
+    ln -s /usr/share/applications/org.kde.kwe.desktop "${pkgdir}/usr/share/kglobalaccel/org.kde.kwe.desktop"
     install -Dm644 packaging/systemd/kwe-daemon.service "${pkgdir}/usr/lib/systemd/user/kwe-daemon.service"
 
     # SDDM login theme + its pool refresher (sddm/README.md).

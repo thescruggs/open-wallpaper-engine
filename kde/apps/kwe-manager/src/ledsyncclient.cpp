@@ -332,6 +332,19 @@ bool LedSyncClient::gameMode() const {
     return effective.value(QStringLiteral("game_mode")).toBool(false);
 }
 
+bool LedSyncClient::whiteLight() const {
+    const auto effective = merged(merged(m_settings, m_sentPatch), m_patch);
+    return effective.value(QStringLiteral("white")).toBool(false);
+}
+
+QStringList LedSyncClient::whiteDevices() const {
+    const auto effective = merged(merged(m_settings, m_sentPatch), m_patch);
+    QStringList ids;
+    for (const auto &value : effective.value(QStringLiteral("white_devices")).toArray())
+        ids.push_back(value.toString());
+    return ids;
+}
+
 QStringList LedSyncClient::disabledDevices() const {
     const auto effective = merged(merged(m_settings, m_sentPatch), m_patch);
     QStringList ids;
@@ -402,6 +415,35 @@ void LedSyncClient::setDeviceEnabled(const QString &id, bool enabled) {
         ids.push_back(id);
     ids.sort();
     editPatch(QStringLiteral("disabled_devices"), QJsonArray::fromStringList(ids));
+    flush();
+}
+
+void LedSyncClient::setWhiteLight(bool on) {
+    editPatch(QStringLiteral("white"), on);
+    flush();
+}
+
+void LedSyncClient::setWhiteDevice(const QString &id, bool selected) {
+    if (!deviceIdPattern().match(id).hasMatch())
+        return;
+    // Replaces the whole list, like disabled_devices.
+    auto ids = whiteDevices();
+    if (!selected) {
+        ids.removeAll(id);
+    } else if (!ids.contains(id)) {
+        if (ids.size() >= MaxWhiteDevices) {
+            // Kept, like a rejected write, until the next accepted one.
+            m_errorFromSet = true;
+            setError(tr("At most %1 devices can be used for white light. Clear one first.")
+                         .arg(MaxWhiteDevices));
+            // Puts the control the user just clicked back.
+            emit settingsChanged();
+            return;
+        }
+        ids.push_back(id);
+    }
+    ids.sort();
+    editPatch(QStringLiteral("white_devices"), QJsonArray::fromStringList(ids));
     flush();
 }
 
@@ -739,6 +781,8 @@ void LedSyncClient::applyStatus(const QJsonObject &status) {
         entry.insert(QStringLiteral("leds"), device.value(QStringLiteral("leds")).toInt(0));
         entry.insert(QStringLiteral("controlled"),
                      device.value(QStringLiteral("controlled")).toBool(false));
+        entry.insert(QStringLiteral("whiteActive"),
+                     device.value(QStringLiteral("white")).toBool(false));
         // Lighting canvas: the zone index is its position in `zones`. `name`,
         // `leds_min` and `leds_max` are optional (older daemon); the kind is
         // `type` in the worker's status line (`kind` accepted too).
@@ -806,7 +850,8 @@ void LedSyncClient::applySettings(const QJsonObject &led) {
                             QStringLiteral("brightness"), QStringLiteral("rate_hz"),
                             QStringLiteral("disabled_devices"),
                             QStringLiteral("off_when_display_off"),
-                            QStringLiteral("game_mode")}) {
+                            QStringLiteral("game_mode"), QStringLiteral("white"),
+                            QStringLiteral("white_devices")}) {
         if (led.contains(key))
             settings.insert(key, led.value(key));
     }

@@ -1531,3 +1531,196 @@ fn blackout_in_mode_off_leaves_the_devices_alone() {
     assert_eq!(r.count(0, packet_id::SET_CUSTOM_MODE), 0);
     assert_eq!(r.e.status(r.now, 0).state, State::Off);
 }
+
+// ---------------------------------------------------------------------------
+// White hold (`led_config.white_devices`)
+// ---------------------------------------------------------------------------
+
+fn hold(e: &mut Engine, ids: &[&str]) {
+    e.apply_config(ConfigPatch {
+        white_devices: Some(ids.iter().map(|s| (*s).to_string()).collect()),
+        ..ConfigPatch::default()
+    });
+}
+
+fn all_white(stub: &StubServer, index: usize) -> bool {
+    let c = &stub.controllers()[index];
+    !c.colors.is_empty() && c.colors.iter().all(|k| *k == WHITE)
+}
+
+/// A held device leaves the sink while the rest keeps following the
+/// wallpaper: white is sent once, it is no longer controlled, and neither
+/// mode `off`, a blackout nor the stop restore touches it again.
+#[test]
+fn white_hold_takes_a_driven_device_out_and_nothing_gives_it_back() {
+    let dir = temp_dir("white-hold");
+    let frame = dir.join("frame");
+    let saved = dir.join("saved.json");
+    let _writer = solid_frame(&frame, [255, 40, 40]);
+    let mut r = Rig::new(Mode::Ambient, Some(frame)).adopt(&saved);
+    let strip = stub_id(&r.stub, 1);
+    r.run_until(3.0, |_, _, _| {});
+    assert!(r.wait_modes(&[0, 0]), "both driven: {:?}", r.modes());
+    assert_eq!(load(&saved).entries.len(), 2);
+
+    hold(&mut r.e, &[&strip]);
+    r.run_until(3.5, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        all_white(&r.stub, 1),
+        "{:?}",
+        r.stub.controllers()[1].colors
+    );
+    assert!(!all_white(&r.stub, 0), "the keyboard keeps the wallpaper");
+    let st = r.e.status(r.now, 0);
+    assert_eq!((st.state, st.reason.clone()), (State::Active, None));
+    assert_eq!(st.driven_count, 1);
+    assert!(st.devices[1].white && !st.devices[1].controlled);
+    assert!(!st.devices[0].white && st.devices[0].controlled);
+    let held = load(&saved).entries;
+    assert_eq!(held.len(), 1, "the held device is no longer remembered");
+    assert_eq!(held[0].key.name, r.stub.controllers()[0].name);
+
+    // Sent once: no keepalive, no re-take while the hold lasts.
+    let sent = (
+        r.count(1, packet_id::UPDATE_LEDS),
+        r.count(1, packet_id::SET_CUSTOM_MODE),
+    );
+    blackout(&mut r.e, true);
+    r.run_until(7.0, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    assert!(all_white(&r.stub, 1), "white through the blackout");
+    assert_eq!(
+        r.stub.controllers()[0]
+            .colors
+            .iter()
+            .map(|k| k.r.max(k.g).max(k.b))
+            .max(),
+        Some(0),
+        "the keyboard is black"
+    );
+    blackout(&mut r.e, false);
+    r.e.apply_config(ConfigPatch {
+        mode: Some(Mode::Off),
+        ..ConfigPatch::default()
+    });
+    r.run_until(9.0, |_, _, _| {});
+    assert!(
+        r.wait_modes(&[2, 0]),
+        "keyboard given back: {:?}",
+        r.modes()
+    );
+    assert!(all_white(&r.stub, 1));
+    assert!(r.e.status(r.now, 0).devices[1].white);
+    assert_eq!(
+        (
+            r.count(1, packet_id::UPDATE_LEDS),
+            r.count(1, packet_id::SET_CUSTOM_MODE),
+        ),
+        sent
+    );
+    let stub = r.stub;
+    let outcome = r.e.into_restore_parts().restore();
+    assert_eq!((outcome.restored, outcome.failed), (0, 0), "{outcome:?}");
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(stub.controllers()[1].active_mode, 0);
+    assert!(all_white(&stub, 1), "still white after the worker stopped");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// The hold needs no source and no mode: a worker started in mode `off`
+/// with the device listed sets it white and touches nothing else. A
+/// disabled device is not touched even when listed.
+#[test]
+fn white_hold_applies_in_mode_off_and_disabled_wins() {
+    let mut r = Rig::new(Mode::Off, None);
+    let (kbd, strip) = (stub_id(&r.stub, 0), stub_id(&r.stub, 1));
+    r.e.apply_config(ConfigPatch {
+        white_devices: Some(vec![kbd.clone(), strip.clone()]),
+        disabled_devices: Some(vec![kbd.clone()]),
+        ..ConfigPatch::default()
+    });
+    r.run_until(2.5, |_, _, _| {});
+    assert!(r.wait_modes(&[2, 0]), "{:?}", r.modes());
+    thread::sleep(Duration::from_millis(100));
+    assert!(all_white(&r.stub, 1));
+    assert_eq!(r.e.status(r.now, 0).state, State::Off);
+    assert!(
+        r.stub.received().iter().all(|p| p.dev_id != 0
+            || ![packet_id::SET_CUSTOM_MODE, packet_id::UPDATE_LEDS].contains(&p.id)),
+        "disabled keyboard touched"
+    );
+    assert_eq!(r.count(1, packet_id::UPDATE_LEDS), 1);
+    // Enabled again while still listed: now it is held too.
+    r.e.apply_config(ConfigPatch {
+        disabled_devices: Some(Vec::new()),
+        ..ConfigPatch::default()
+    });
+    r.run_until(4.0, |_, _, _| {});
+    assert!(r.wait_modes(&[0, 0]), "{:?}", r.modes());
+    thread::sleep(Duration::from_millis(100));
+    assert!(all_white(&r.stub, 0));
+}
+
+/// Ending the hold puts the device back into the sink promptly, and white
+/// is now its own lighting: the next release restores white, not the mode
+/// it had before the hold.
+#[test]
+fn ending_a_white_hold_rejoins_and_white_is_what_a_release_restores() {
+    let dir = temp_dir("white-rejoin");
+    let frame = dir.join("frame");
+    let _writer = solid_frame(&frame, [255, 40, 40]);
+    let mut r = Rig::new(Mode::Ambient, Some(frame));
+    let strip = stub_id(&r.stub, 1);
+    hold(&mut r.e, &[&strip]);
+    r.run_until(3.0, |_, _, _| {});
+    assert!(r.wait_modes(&[0, 0]), "{:?}", r.modes());
+    thread::sleep(Duration::from_millis(100));
+    assert!(all_white(&r.stub, 1) && !all_white(&r.stub, 0));
+    assert_eq!(r.e.status(r.now, 0).driven_count, 1);
+
+    hold(&mut r.e, &[]);
+    r.run_until(4.5, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    assert!(!all_white(&r.stub, 1), "follows the wallpaper again");
+    let st = r.e.status(r.now, 0);
+    assert_eq!(st.driven_count, 2);
+    assert!(!st.devices[1].white && st.devices[1].controlled);
+
+    r.e.apply_config(ConfigPatch {
+        mode: Some(Mode::Off),
+        ..ConfigPatch::default()
+    });
+    r.run_until(6.0, |_, _, _| {});
+    assert!(r.wait_modes(&[2, 0]), "{:?}", r.modes());
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        all_white(&r.stub, 1),
+        "{:?}",
+        r.stub.controllers()[1].colors
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A lost connection sends white again once the server is back (the hold
+/// is per connection), still exactly once.
+#[test]
+fn white_hold_is_sent_again_after_a_reconnect() {
+    let mut r = Rig::new(Mode::Off, None);
+    let strip = stub_id(&r.stub, 1);
+    hold(&mut r.e, &[&strip]);
+    r.run_until(1.5, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(r.count(1, packet_id::UPDATE_LEDS), 1);
+    // A re-enumeration answered with garbage drops the connection.
+    r.stub.set_fault(kwe_openrgb::stub::Fault::BadMagic);
+    r.stub.notify_device_list_updated();
+    r.run_until(3.0, |_, _, _| {});
+    assert!(!r.e.is_connected());
+    r.stub.set_fault(kwe_openrgb::stub::Fault::None);
+    r.run_until(6.0, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    assert!(r.e.is_connected());
+    assert_eq!(r.count(1, packet_id::UPDATE_LEDS), 2);
+    assert!(all_white(&r.stub, 1));
+}

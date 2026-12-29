@@ -21,7 +21,7 @@
 //! display power helper only while this is on.
 //!
 //! `led` (OpenRGB L3) — the LED sync record `{enabled, mode, brightness,
-//! rate_hz, disabled_devices}`; the supervisor runs `kwe-led-worker` while
+//! rate_hz, disabled_devices, white, white_devices}`; the supervisor runs `kwe-led-worker` while
 //! `enabled` is on and forwards every other field to it live
 //! (`docs/LED_PROTOCOL_V1.md`, `docs/SUPERVISOR_API_V1.md` §LED sync).
 //!
@@ -58,8 +58,8 @@ use std::{
 
 use anyhow::{Result, bail};
 use kwe_led_protocol::{
-    BRIGHTNESS_DEFAULT, BRIGHTNESS_MAX, MAX_DISABLED_DEVICES, Mode, RATE_DEFAULT_HZ, RATE_MAX_HZ,
-    RATE_MIN_HZ, is_device_id,
+    BRIGHTNESS_DEFAULT, BRIGHTNESS_MAX, MAX_DISABLED_DEVICES, MAX_WHITE_DEVICES, Mode,
+    RATE_DEFAULT_HZ, RATE_MAX_HZ, RATE_MIN_HZ, is_device_id,
 };
 use serde::{Deserialize, Serialize};
 
@@ -121,6 +121,14 @@ pub struct LedSettings {
     /// capture helper for it.
     #[serde(default)]
     pub game_mode: bool,
+    /// White light hold (default off): while on, `white_devices` are taken
+    /// out of LED sync and held at steady white.
+    #[serde(default)]
+    pub white: bool,
+    /// Device ids the white light hold applies to; sorted, unique, at most
+    /// 32. Kept while `white` is off.
+    #[serde(default)]
+    pub white_devices: Vec<String>,
 }
 
 impl Default for LedSettings {
@@ -133,6 +141,8 @@ impl Default for LedSettings {
             disabled_devices: Vec::new(),
             off_when_display_off: true,
             game_mode: false,
+            white: false,
+            white_devices: Vec::new(),
         }
     }
 }
@@ -150,18 +160,25 @@ impl LedSettings {
         self.enabled && self.game_mode && self.mode != Mode::Off
     }
 
+    /// The devices the worker must hold white right now: `white_devices`
+    /// while the hold is on, else none. Independent of pause and blackout.
+    pub fn effective_white_devices(&self) -> &[String] {
+        if self.white { &self.white_devices } else { &[] }
+    }
+
     /// Daemon-side bounds (the worker re-checks every line it receives).
     pub fn validate(&self) -> Result<()> {
         validate_led_values(
             Some(self.brightness),
             Some(self.rate_hz),
             Some(&self.disabled_devices),
+            Some(&self.white_devices),
         )?;
-        let mut sorted = self.disabled_devices.clone();
-        sorted.sort();
-        sorted.dedup();
-        if sorted != self.disabled_devices {
+        if normalized_ids(&self.disabled_devices) != self.disabled_devices {
             bail!("led.disabled_devices must be sorted and unique");
+        }
+        if normalized_ids(&self.white_devices) != self.white_devices {
+            bail!("led.white_devices must be sorted and unique");
         }
         Ok(())
     }
@@ -183,10 +200,7 @@ impl LedSettings {
             next.rate_hz = rate_hz;
         }
         if let Some(devices) = &patch.disabled_devices {
-            let mut devices = devices.clone();
-            devices.sort();
-            devices.dedup();
-            next.disabled_devices = devices;
+            next.disabled_devices = normalized_ids(devices);
         }
         if let Some(off) = patch.off_when_display_off {
             next.off_when_display_off = off;
@@ -194,13 +208,20 @@ impl LedSettings {
         if let Some(game_mode) = patch.game_mode {
             next.game_mode = game_mode;
         }
+        if let Some(white) = patch.white {
+            next.white = white;
+        }
+        if let Some(devices) = &patch.white_devices {
+            next.white_devices = normalized_ids(devices);
+        }
         next.validate()?;
         Ok(next)
     }
 }
 
 /// `settings.set {"led": {...}}`: every field optional; present fields
-/// replace their value, `disabled_devices` replaces the whole list.
+/// replace their value, `disabled_devices` and `white_devices` replace the
+/// whole list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LedPatch {
@@ -211,6 +232,8 @@ pub struct LedPatch {
     pub disabled_devices: Option<Vec<String>>,
     pub off_when_display_off: Option<bool>,
     pub game_mode: Option<bool>,
+    pub white: Option<bool>,
+    pub white_devices: Option<Vec<String>>,
 }
 
 impl LedPatch {
@@ -222,6 +245,7 @@ impl LedPatch {
             self.brightness,
             self.rate_hz,
             self.disabled_devices.as_deref(),
+            self.white_devices.as_deref(),
         )
     }
 
@@ -234,6 +258,7 @@ fn validate_led_values(
     brightness: Option<u8>,
     rate_hz: Option<u8>,
     devices: Option<&[String]>,
+    white_devices: Option<&[String]>,
 ) -> Result<()> {
     if brightness.is_some_and(|value| value > BRIGHTNESS_MAX) {
         bail!("led.brightness must be 0..={BRIGHTNESS_MAX}");
@@ -249,7 +274,41 @@ fn validate_led_values(
             bail!("led.disabled_devices entries must be 16 lowercase hex digits");
         }
     }
+    if let Some(devices) = white_devices {
+        if devices.len() > MAX_WHITE_DEVICES {
+            bail!("led.white_devices holds at most {MAX_WHITE_DEVICES} ids");
+        }
+        if !devices.iter().all(|id| is_device_id(id)) {
+            bail!("led.white_devices entries must be 16 lowercase hex digits");
+        }
+    }
     Ok(())
+}
+
+/// Device ids sorted and de-duplicated, as stored.
+fn normalized_ids(ids: &[String]) -> Vec<String> {
+    let mut ids = ids.to_vec();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Field-wise recovery of one device id list: ids that are not well-formed
+/// are dropped, the rest normalized and capped at `cap`.
+fn recover_ids(value: Option<&serde_json::Value>, cap: usize) -> Vec<String> {
+    let ids: Vec<String> = value
+        .and_then(serde_json::Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|id| is_device_id(id))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut ids = normalized_ids(&ids);
+    ids.truncate(cap);
+    ids
 }
 
 /// Per-renderer-kind apply defaults (frame-rate limit and scaling mode).
@@ -507,20 +566,7 @@ fn recover_led(raw: &serde_json::Value) -> LedSettings {
         .and_then(|value| u8::try_from(value).ok())
         .filter(|value| (RATE_MIN_HZ..=RATE_MAX_HZ).contains(value))
         .unwrap_or(defaults.rate_hz);
-    let mut disabled_devices: Vec<String> = object
-        .get("disabled_devices")
-        .and_then(serde_json::Value::as_array)
-        .map(|ids| {
-            ids.iter()
-                .filter_map(serde_json::Value::as_str)
-                .filter(|id| is_device_id(id))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    disabled_devices.sort();
-    disabled_devices.dedup();
-    disabled_devices.truncate(MAX_DISABLED_DEVICES);
+    let disabled_devices = recover_ids(object.get("disabled_devices"), MAX_DISABLED_DEVICES);
     let off_when_display_off = object
         .get("off_when_display_off")
         .and_then(serde_json::Value::as_bool)
@@ -529,6 +575,11 @@ fn recover_led(raw: &serde_json::Value) -> LedSettings {
         .get("game_mode")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(defaults.game_mode);
+    let white = object
+        .get("white")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let white_devices = recover_ids(object.get("white_devices"), MAX_WHITE_DEVICES);
     LedSettings {
         enabled,
         mode,
@@ -537,6 +588,8 @@ fn recover_led(raw: &serde_json::Value) -> LedSettings {
         disabled_devices,
         off_when_display_off,
         game_mode,
+        white,
+        white_devices,
     }
 }
 
@@ -1015,6 +1068,8 @@ mod tests {
                 ]),
                 off_when_display_off: Some(false),
                 game_mode: None,
+                white: None,
+                white_devices: None,
             })
             .unwrap();
         assert!(!next.off_when_display_off);
@@ -1198,6 +1253,67 @@ mod tests {
             ]
         );
         assert!(!store.led().enabled);
+    }
+
+    #[test]
+    fn a_record_without_the_white_hold_loads_unchanged_with_it_off() {
+        let directory = temporary_directory("led-white-absent");
+        let path = directory.join(SETTINGS_FILE);
+        let old = br#"{"schema_version":1,"led":{"enabled":true,"mode":"spectrum","brightness":40,"rate_hz":10,"disabled_devices":["0123456789abcdef"],"off_when_display_off":true,"game_mode":false}}"#;
+        std::fs::write(&path, old).unwrap();
+        let store = SettingsStore::open(&directory).unwrap();
+        assert!(store.led_reset_reason().is_none(), "no repair");
+        assert!(!store.led().white);
+        assert!(store.led().white_devices.is_empty());
+        assert_eq!(store.led().brightness, 40);
+        assert_eq!(std::fs::read(&path).unwrap(), old, "file not rewritten");
+    }
+
+    #[test]
+    fn the_white_hold_is_patched_validated_and_recovered() {
+        let on = LedSettings::default()
+            .patched(&LedPatch {
+                white_devices: Some(vec![
+                    "ffffffffffffffff".into(),
+                    "0123456789abcdef".into(),
+                    "ffffffffffffffff".into(),
+                ]),
+                ..LedPatch::default()
+            })
+            .unwrap();
+        assert_eq!(on.white_devices, ["0123456789abcdef", "ffffffffffffffff"]);
+        assert!(on.effective_white_devices().is_empty(), "hold off");
+        let on = on
+            .patched(&LedPatch {
+                white: Some(true),
+                ..LedPatch::default()
+            })
+            .unwrap();
+        assert_eq!(on.effective_white_devices(), on.white_devices);
+        for devices in [
+            vec!["0123456789ABCDEF".to_string()],
+            (0..=MAX_WHITE_DEVICES)
+                .map(|i| format!("{i:016x}"))
+                .collect(),
+        ] {
+            let patch = LedPatch {
+                white_devices: Some(devices),
+                ..LedPatch::default()
+            };
+            assert!(patch.validate().is_err(), "{patch:?}");
+            assert!(on.patched(&patch).is_err(), "{patch:?}");
+        }
+
+        let mut ids: Vec<String> = (0..=MAX_WHITE_DEVICES)
+            .map(|i| format!("{i:016x}"))
+            .collect();
+        ids.push("nothex".into());
+        let recovered = recover_led(&serde_json::json!({"white": true, "white_devices": ids}));
+        assert!(recovered.white);
+        assert_eq!(recovered.white_devices.len(), MAX_WHITE_DEVICES);
+        recovered.validate().unwrap();
+        let recovered = recover_led(&serde_json::json!({"white": "yes", "white_devices": 3}));
+        assert!(!recovered.white && recovered.white_devices.is_empty());
     }
 
     #[test]

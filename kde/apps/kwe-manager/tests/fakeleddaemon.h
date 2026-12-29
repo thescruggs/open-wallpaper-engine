@@ -50,6 +50,7 @@ public:
         noParts = false;
         zoneNames = QJsonArray{};
         noZoneNames = false;
+        noWhite = false;
     }
 
     bool legacy = false;
@@ -82,6 +83,10 @@ public:
     // A daemon from before zone names (release 18): `zone_names` is an
     // unknown field (rejected) and never answered.
     bool noZoneNames = false;
+    // A daemon from before the white light hold: `white` and `white_devices`
+    // are unknown fields. The default record above has neither (both are
+    // optional to the manager), so loading it covers that daemon too.
+    bool noWhite = false;
 
     QJsonObject canvasResult() const {
         QJsonObject value{{QStringLiteral("version"), 1}, {QStringLiteral("placements"), canvas}};
@@ -192,7 +197,9 @@ private:
                                         QStringLiteral("brightness"), QStringLiteral("rate_hz"),
                                         QStringLiteral("disabled_devices"),
                                         QStringLiteral("off_when_display_off"),
-                                        QStringLiteral("game_mode")};
+                                        QStringLiteral("game_mode"),
+                                        QStringLiteral("white"),
+                                        QStringLiteral("white_devices")};
         if (patch.isEmpty())
             return QStringLiteral("settings.set needs at least one of ...");
         for (auto it = patch.begin(); it != patch.end(); ++it) {
@@ -209,6 +216,8 @@ private:
         }
         if (patch.value(QStringLiteral("disabled_devices")).toArray().size() > 128)
             return QStringLiteral("led.disabled_devices holds at most 128 ids");
+        if (patch.value(QStringLiteral("white_devices")).toArray().size() > 32)
+            return QStringLiteral("led.white_devices holds at most 32 ids");
         return {};
     }
 
@@ -288,7 +297,11 @@ private:
                     fail(QStringLiteral("invalid_params"), QStringLiteral("unknown field `led`"));
                 } else {
                     const auto patch = params.value(QStringLiteral("led")).toObject();
-                    const auto error = validate(patch);
+                    auto error = validate(patch);
+                    for (const auto &field : {QStringLiteral("white"), QStringLiteral("white_devices")}) {
+                        if (noWhite && patch.contains(field))
+                            error = QStringLiteral("unknown field `%1`").arg(field);
+                    }
                     if (!error.isEmpty()) {
                         fail(QStringLiteral("invalid_params"), error);
                     } else {

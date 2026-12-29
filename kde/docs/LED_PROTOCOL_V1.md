@@ -41,6 +41,7 @@ the code is `crates/kwe-led-worker` (binary + library) and the wire types are
 | `--rate-hz N` | 10 | 1..=20 | initial LED update rate |
 | `--frame PATH` | none | absolute, ≤4096 B, no `.`/`..` | initial frame file |
 | `--disable-device ID` | none | 16 lowercase hex; repeatable | initially disabled device |
+| `--white-device ID` | none | 16 lowercase hex; repeatable, ≤32 | device held white from the start (§White hold) |
 | `--blackout` | off | | start in blackout (displays asleep; see `led_config.blackout`) |
 | `--probe` | | | print one `led_probe` JSON line and exit (below) |
 | `--timeout-ms N` | 1000 | 1..=30000 | `--probe` I/O timeout (enumeration additionally ≤ 2 s) |
@@ -107,7 +108,7 @@ with `decode_control`.
 | Type | Semantics |
 |---|---|
 | `audio_bands` | The renderer line from `kwe-input-protocol`, unchanged and validated by its own decoder. Latest wins; `sequence` is ignored. Fresh for 500 ms, then treated as "no audio". A frame whose **window level** — the sum of its mono raw bands `mean(l, r)` — is below **6.4e-4** (≈ −56 dBFS) is **silence** (review fixes D, M1; see §Audio levels) unless sound has started (≥ 6.4e-4 present for the 1 s takeover dwell) — it then continues down to **3.2e-4** (≈ −62 dBFS; review fixes E, R2): fresh but not a source. |
-| `led_config` | Every field optional; a present field replaces the current value, absent keeps it. `mode` ∈ `off`, `ambient`, `spectrum`, `ambient+pulse`; `brightness` 0..=100; `rate_hz` 1..=20; `disabled_devices` (≤128 ids) **replaces the whole set** (`[]` enables all); `blackout` (bool, *additive*): while `true` and the mode is not `off`, every enabled device is taken at once (no source, no dwell) and eased to black, then held there at keepalive rate with no frame reads — status `active` + reason `display_off`; `false` resumes the mode (still driving if its source is live, otherwise the devices are released). In mode `off` a blackout takes nothing. Unknown fields or out-of-range values reject the whole line (nothing applied). |
+| `led_config` | Every field optional; a present field replaces the current value, absent keeps it. `mode` ∈ `off`, `ambient`, `spectrum`, `ambient+pulse`; `brightness` 0..=100; `rate_hz` 1..=20; `disabled_devices` (≤128 ids) **replaces the whole set** (`[]` enables all); `blackout` (bool, *additive*): while `true` and the mode is not `off`, every enabled device is taken at once (no source, no dwell) and eased to black, then held there at keepalive rate with no frame reads — status `active` + reason `display_off`; `false` resumes the mode (still driving if its source is live, otherwise the devices are released). In mode `off` a blackout takes nothing. `white_devices` (≤32 ids, *additive*) **replaces the whole set** of devices held white (`[]` ends every hold; §White hold). Unknown fields or out-of-range values reject the whole line (nothing applied). |
 | `led_frame` | The active renderer's frame file; `null` = no renderer live. Absolute UTF-8 path ≤4096 bytes, no NUL, no `.`/`..` components. Existence is not required (checked per tick). |
 | `led_canvas` | *Canvas C1.* The canvas file to (re)load (§Canvas file) — a path, because a canvas does not fit the 4096-byte line; `null` = no canvas (every zone samples the whole frame). Same path rules as `led_frame` (`validate_canvas_path`). Sending the same path again means "reload": the daemon sends it after every atomic rewrite. *Worker (C2):* read once per line (§Canvas file), never per tick; a status line follows as soon as the rate limit allows. |
 | `led_identify` | *Canvas C1.* Flash zone `zone` (< 64) of device `device` (a device id) white for `ms` (100..=5000) ms, everything else dim, then resume. `device`, `zone`, `ms` required. *Parts:* optional `first` (≤ 8191) and `count` (≤ 8192) pick an LED sub-range of the zone, same meaning as in §Canvas file (`count` 0 = to the end; both absent or 0 = the whole zone). `encode_identify(device, zone, range, ms)` writes them only for a sub-range (`PartRange::WHOLE` gives the line above unchanged). Semantics: §Identify (C2). |
@@ -196,6 +197,7 @@ heartbeat older than ~15 s while the process lives means it is wedged.
 | `canvas` | *Canvas C1.* `{loaded, placements, stale, error}`: a canvas file is in use; its placement count; placements whose `device`/`zone`/`zone_name` match no live zone (ignored, the zone samples the whole frame); last load failure (≤80 chars, previous canvas kept) or `null`. *Additive*: decodes as `{"loaded":false,"placements":0,"stale":0,"error":null}` from an older worker. *Worker (C2):* `stale` is evaluated against the live inventory and is 0 while not connected |
 | `enabled` | not in `disabled_devices` |
 | `controlled` | the worker switched it to its per-LED mode (and will restore it) |
+| `white` | white hold: the device is in `white_devices` and white was sent to it. *Additive*: absent when `false`, decodes as `false` from an older worker |
 | `restore` | final line only: `{attempted, restored, failed, timed_out}` |
 
 Size cap: if a line does not fit, zone lists are dropped first, **one
@@ -734,6 +736,37 @@ LED:
   which counts as a release for the minimum retake.
 - While it runs, status `reason` is `null` and `driven_count` counts the
   devices being sent colours.
+
+### White hold
+
+`led_config.white_devices` / `--white-device`: devices used as room light
+(e.g. WiZ bulbs) that the user wants back on plain white without stopping
+LED sync for everything else. The daemon sends the effective set
+(`led.white_devices` while `led.white` is on, else `[]`).
+
+- Checked on every connected tick, **whatever the mode, the source, the
+  pause and the blackout** (mode `off` included): each listed device that
+  is not disabled and not yet done is switched to its per-LED mode
+  (`SetCustomMode`), sent full white (255, 255, 255 on every LED — not
+  scaled by `brightness`), and left there. Status `devices[].white` is
+  then `true`.
+- Sent **once** per hold and per connection (again after a reconnect); no
+  keepalive. A change made to the device elsewhere afterwards is not
+  fought.
+- The device is **outside the sink** while listed: never driven, never
+  blacked out, not `controlled`, not counted in `driven_count`; an
+  identify of it lights nothing.
+- White becomes the device's **own lighting**: a mode remembered for it is
+  forgotten (not restored — also dropped from the saved-modes file), so no
+  release, mode `off`, stop or successor worker changes it.
+- A device in `disabled_devices` is never touched, listed or not.
+- Ending the hold (id removed) sends nothing: the device stays white until
+  the sink takes it (the minimum retake interval is skipped once, the 1 s
+  dwell applies). It is then remembered as `Direct` + white, so the next
+  release gives white back, not the mode it had before the hold.
+- Bounds: one request/reply (≤ 0.5 s) per device, at most 0.5 s of new
+  operations per tick, stop checked between devices; a device whose send
+  fails is tried again after 2 s (`event=led.update_error ... op=white`).
 
 ### Audio levels (review fixes D, M1)
 

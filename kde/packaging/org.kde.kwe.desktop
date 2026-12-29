@@ -8,4 +8,12 @@ Icon=preferences-desktop-wallpaper
 Categories=Qt;KDE;Settings;DesktopSettings;
 StartupNotify=true
 Terminal=false
+Actions=ToggleWhiteLight;
 
+# Global shortcut (KGlobalAccel reads this file through
+# /usr/share/kglobalaccel/); rebind it in System Settings -> Shortcuts.
+[Desktop Action ToggleWhiteLight]
+Name=Toggle White Light
+Icon=flashlight-on
+Exec=kwe led-white toggle
+X-KDE-Shortcuts=Meta+Ctrl+Alt+L
