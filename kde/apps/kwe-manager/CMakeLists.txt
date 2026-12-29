@@ -73,6 +73,7 @@ qt_add_qml_module(kwe-manager
         qml/Main.qml
         qml/GalleryPage.qml
         qml/PlaylistPanel.qml
+        qml/PlaylistsPage.qml
         qml/SettingsPage.qml
         qml/LedSyncSection.qml
         qml/LightingPage.qml
