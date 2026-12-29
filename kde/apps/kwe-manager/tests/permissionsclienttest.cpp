@@ -114,6 +114,22 @@ private slots:
 
     void init() { m_daemon.reset(); }
 
+    // QML bindings call isGranted/isPending (plain invokables) and rely on
+    // `revision` to be re-evaluated: it must move both when the request is
+    // marked pending and when the reply clears the flag.
+    void revisionMovesWhenPendingStartsAndWhenItFinishes() {
+        PermissionsClient client(m_socketPath);
+        QSignalSpy revisionSpy(&client, &PermissionsClient::revisionChanged);
+        const int before = client.revision();
+        client.requestPermissions(QStringLiteral("fresh-id"));
+        QVERIFY(client.isPending(QStringLiteral("fresh-id")));
+        QVERIFY(client.revision() > before);
+        const int whilePending = client.revision();
+        QTRY_VERIFY_WITH_TIMEOUT(!client.isPending(QStringLiteral("fresh-id")), 5000);
+        QVERIFY(client.revision() > whilePending);
+        QVERIFY(revisionSpy.count() >= 2);
+    }
+
     void requestPermissionsReadsTheEffectiveRecord() {
         m_daemon.records.insert(QStringLiteral("431960-123"),
                                 QJsonObject{{QStringLiteral("network"), true},

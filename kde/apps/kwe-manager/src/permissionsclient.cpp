@@ -28,6 +28,12 @@ PermissionsClient::PermissionsClient(QString socketPath, QObject *parent)
                          "kwe-daemon.service");
                 failCurrent(message + hint);
             });
+    const auto bump = [this] {
+        ++m_revision;
+        emit revisionChanged();
+    };
+    connect(this, &PermissionsClient::pendingChanged, this, bump);
+    connect(this, &PermissionsClient::grantedChanged, this, bump);
     m_retryTimer.setSingleShot(true);
     connect(&m_retryTimer, &QTimer::timeout, this, [this] {
         // Never clobber an in-flight operation: its own failure path re-arms

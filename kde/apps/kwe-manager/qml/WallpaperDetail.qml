@@ -237,8 +237,12 @@ Kirigami.ScrollablePage {
                 model: WallpaperSelection.selectedPermissions
                 delegate: Controls.Button {
                     required property string modelData
-                    readonly property bool granted: permissionsClient.isGranted(WallpaperSelection.selectedId, modelData)
-                    readonly property bool pending: permissionsClient.isPending(WallpaperSelection.selectedId)
+                    // isGranted/isPending are invokables: reading revision
+                    // is what re-evaluates these when the daemon answers.
+                    readonly property bool granted: permissionsClient.revision >= 0
+                        && permissionsClient.isGranted(WallpaperSelection.selectedId, modelData)
+                    readonly property bool pending: permissionsClient.revision >= 0
+                        && permissionsClient.isPending(WallpaperSelection.selectedId)
                     // Every state is carried by the text so screen readers see
                     // the same meaning as sighted users (never color alone).
                     text: pending

@@ -28,6 +28,11 @@ class PermissionsClient final : public QObject {
     QML_UNCREATABLE("PermissionsClient is created by the manager")
     Q_PROPERTY(State state READ state NOTIFY stateChanged)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorMessageChanged)
+    // Bumped whenever any mirrored grant or pending flag changes. isGranted
+    // and isPending are plain invokables, so a QML binding that calls them
+    // must also read this property to be re-evaluated (without it the
+    // toggle stayed on "Updating…" after the reply arrived).
+    Q_PROPERTY(int revision READ revision NOTIFY revisionChanged)
 
 public:
     enum State { Disconnected, Loading, Ready, Error };
@@ -36,6 +41,7 @@ public:
     explicit PermissionsClient(QString socketPath, QObject *parent = nullptr);
     State state() const { return m_state; }
     QString errorMessage() const { return m_errorMessage; }
+    int revision() const { return m_revision; }
 
     /// Effective grant state as mirrored from the daemon: false for a
     /// wallpaper/permission never read (or a wallpaper with no record whose
@@ -57,6 +63,7 @@ signals:
     /// Emitted when the mirrored effective value of one permission changed.
     void grantedChanged(const QString &wallpaperId, const QString &permission, bool granted);
     void pendingChanged();
+    void revisionChanged();
 
 private:
     struct Pending {
@@ -88,6 +95,7 @@ private:
     QByteArray m_buffer;
     State m_state = Disconnected;
     QString m_errorMessage;
+    int m_revision = 0;
     QList<Pending> m_queue;
     Pending m_current;
     QTimer m_retryTimer;
