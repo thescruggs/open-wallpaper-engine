@@ -12,8 +12,8 @@
 //! * No `mmap`: a renderer truncating its file cannot deliver `SIGBUS` to
 //!   this process (the same reason the Plasma consumer uses `pread`). A
 //!   concurrent truncation shows up as a short read → `Invalid`.
-//! * Cost per tick: one `open`, one `fstat`, a 64-byte header read, one row
-//!   read per grid row (≤ 36 rows × width × 4 bytes), one 8-byte generation
+//! * Cost per tick: one `open`, one `fstat`, a 64-byte header read, up to
+//!   four row reads per grid row (≤ 144 rows × width × 4 bytes), one 8-byte generation
 //!   re-read, one `close`. When the generation has not moved since the last
 //!   accepted snapshot, only the header is read.
 //!
@@ -32,11 +32,13 @@ use kwe_frame_protocol::{
 };
 
 use crate::color::Rgbf;
-use crate::mapping::{Grid, grid_dims};
+use crate::mapping::{Grid, grid_dims, span};
 
 /// Seqlock attempts per tick before reporting `Busy`.
 pub const MAX_ATTEMPTS: usize = 4;
 const OFFSET_GENERATION: u64 = 48;
+/// Rows read for each grid row, at most: 4 × 36 row reads for each new frame.
+const ROWS_PER_CELL: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
@@ -60,6 +62,7 @@ pub struct FrameSampler {
     grid: Option<Grid>,
     size: Option<(u32, u32)>,
     row: Vec<u8>,
+    sums: Vec<[u32; 3]>,
 }
 
 struct Header {
@@ -206,17 +209,40 @@ impl FrameSampler {
             let stride = h.spec.stride as usize;
             let slot_base = HEADER_BYTES as u64 + h.spec.slot_bytes * u64::from(h.slot);
             self.row.resize(stride, 0);
+            // Each cell is the mean of its own box of the frame: every pixel
+            // of its columns, on up to `ROWS_PER_CELL` rows spread over its
+            // rows. One pixel per cell is not enough: a wallpaper of thin
+            // bright lines on black then samples almost entirely black.
             let mut cells = Vec::with_capacity(gw * gh);
+            self.sums.clear();
+            self.sums.resize(gw, [0u32; 3]);
             for gy in 0..gh {
-                let y = (2 * gy + 1) * hgt / (2 * gh);
-                read_at(file, &mut self.row, slot_base + (y * stride) as u64)?;
-                for gx in 0..gw {
-                    let x = (2 * gx + 1) * w / (2 * gw);
-                    let px = &self.row[x * 4..x * 4 + 4];
-                    // BGRA, premultiplied: the premultiplied RGB is the
-                    // colour composited over black, which is what a lit
-                    // LED should show.
-                    cells.push(Rgbf::from_u8(px[2], px[1], px[0]));
+                let (y0, y1) = span(gy, gh, hgt);
+                let rows = (y1 - y0).min(ROWS_PER_CELL);
+                self.sums.fill([0u32; 3]);
+                for r in 0..rows {
+                    let y = y0 + (2 * r + 1) * (y1 - y0) / (2 * rows);
+                    read_at(file, &mut self.row, slot_base + (y * stride) as u64)?;
+                    for (gx, sum) in self.sums.iter_mut().enumerate() {
+                        let (x0, x1) = span(gx, gw, w);
+                        // BGRA, premultiplied: the premultiplied RGB is the
+                        // colour composited over black, which is what a lit
+                        // LED should show.
+                        for px in self.row[x0 * 4..x1 * 4].chunks_exact(4) {
+                            sum[0] += u32::from(px[2]);
+                            sum[1] += u32::from(px[1]);
+                            sum[2] += u32::from(px[0]);
+                        }
+                    }
+                }
+                for (gx, sum) in self.sums.iter().enumerate() {
+                    let (x0, x1) = span(gx, gw, w);
+                    let n = ((x1 - x0) * rows) as f32;
+                    cells.push(Rgbf::new(
+                        sum[0] as f32 / n / 255.0,
+                        sum[1] as f32 / n / 255.0,
+                        sum[2] as f32 / n / 255.0,
+                    ));
                 }
             }
             let mut after = [0u8; 8];
@@ -291,6 +317,31 @@ mod tests {
         w.publish(&bgra(100, 50, |_, _| [0, 255, 0])).unwrap();
         assert_eq!(s.read(&path), Sample::Fresh);
         assert_eq!(s.grid().unwrap().cells()[0], Rgbf::new(0.0, 1.0, 0.0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn thin_lines_on_black_are_not_sampled_as_black() {
+        // One bright column in eight, the rest black: a point sample at each
+        // cell centre can miss every line.
+        let dir = temp_dir("lines");
+        let path = dir.join("f.bin");
+        let spec = FrameSpec::new(2048, 144).unwrap();
+        let mut w = SharedFrameWriter::create(&path, spec).unwrap();
+        let mut s = FrameSampler::default();
+        w.publish(&bgra(2048, 144, |x, y| {
+            if x % 8 == 0 && y % 2 == 0 {
+                [0, 255, 0]
+            } else {
+                [0, 0, 0]
+            }
+        }))
+        .unwrap();
+        assert_eq!(s.read(&path), Sample::Fresh);
+        for c in s.grid().unwrap().cells() {
+            assert_eq!((c.r, c.b), (0.0, 0.0));
+            assert!((c.g - 1.0 / 16.0).abs() < 1e-4, "cell green {}", c.g);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

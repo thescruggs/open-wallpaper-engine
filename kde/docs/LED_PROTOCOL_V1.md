@@ -634,9 +634,12 @@ each (was 9.66 s before review fixes A), < 0.5 s idle with no server
   equal even values; at most 4 attempts per tick, else `busy`. Generation 0
   (nothing published) is `busy`. An unchanged generation on the same inode
   skips the pixel reads.
-- Sampling: a ≤ 64×36 grid (≤ 2304 samples) of point samples at cell
-  centres, read as one `pread` per grid row (≤ 36 row reads, ≤ 36 × width × 4
-  bytes). BGRA premultiplied → RGB as composited over black.
+- Sampling: a ≤ 64×36 grid (≤ 2304 cells). Each cell is the mean of its box
+  of the frame: every pixel of its columns, on up to 4 rows spread over its
+  rows, one `pread` per row (≤ 144 row reads, ≤ 144 × width × 4 bytes, only
+  when the generation moved). A single point sample per cell reads a wallpaper
+  of thin bright lines on black as black. BGRA premultiplied → RGB as
+  composited over black.
 - Missing / invalid / cleared (`led_frame null`) source: the last colours
   are **held for 2 s**, then the devices are **released** (see Sink; the
   L2 fade to black is gone). A frame-path switch keeps the held grid, so a
