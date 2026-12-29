@@ -5,7 +5,8 @@
 //
 //   kwe-scene-renderer --output <frame> --width W --height H --fps N \
 //       --scaling aspect|fill|stretch --content <scene.pkg|scene.json> \
-//       [--assets-dir DIR] [--shader-helper PATH] [fault flags]
+//       [--assets-dir DIR] [--shader-helper PATH] [--mute]
+//       [--audio-response] [fault flags]
 //
 // stdin carries the NDJSON input pipe (pointer/audio/media), stdout the
 // pointer acks, stderr the daemon's bounded diagnostic ring. Exit codes:
@@ -26,6 +27,7 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -43,6 +45,7 @@ import rstd.log;
 import wescene.types;
 import wescene.scene_wallpaper;
 import wescene.pkg.parse;
+import wavsen.audio;
 import kwe.frame_protocol;
 import kwe.input_wire;
 import kwe.worker_common;
@@ -171,6 +174,15 @@ int main(int argc, char** argv) {
     }
 
     owe::SceneWallpaper wallpaper;
+    // Audio response: the engine reports whether the loaded scene binds any
+    // audio input (spectrum uniforms, script audio buffers, audio-driven
+    // particles). Capture below follows that demand, so a scene that never
+    // listens never opens a capture stream. Set before init() so the first
+    // scene load already reports.
+    std::atomic<bool> audio_demand { false };
+    wallpaper.setAudioResponseDemandCallback([&audio_demand](bool active) {
+        audio_demand.store(active, std::memory_order_release);
+    });
     if (! wallpaper.init()) {
         std::fprintf(stderr,
                      "event=renderer.error reason=backend_reject detail=engine_init_failed\n");
@@ -226,11 +238,16 @@ int main(int argc, char** argv) {
     }
     wallpaper.play();
 
+    // Without --audio-response the wallpaper must not hear the system: the
+    // engine's response path is switched off and no capture is ever opened.
+    wallpaper.setAudioResponseEnabled(args.audio_response);
+
     // Input wiring: quantized u16 coordinates are normalized straight into
     // the engine; media_state maps onto the scenescript MPRIS constants
     // (stopped 0, playing 1, paused 2). audio_bands cannot feed the engine
     // (it consumes PCM windows, not analyzed bands) and is ignored here;
-    // the engine performs its own capture when the session permits it.
+    // with --audio-response this worker captures the default sink itself
+    // (update_audio below) and hands the engine raw PCM windows.
     kwe::InputCallbacks callbacks;
     callbacks.on_pointer = [&wallpaper](const kwe::PointerEvent& event) {
         const double x = double(event.x) / 65535.0;
@@ -281,6 +298,62 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "event=renderer.render_pause paused=%d\n", int(render_paused));
     };
 
+    // Audio-response capture (--audio-response only): one PipeWire stream
+    // on the default sink's monitor, open only while the scene demands
+    // audio and rendering is not paused. The engine analyzes each 4096-frame
+    // stereo window itself; one window is handed over at most every 33 ms.
+    // A failed open is retried at a bounded cadence and logged once.
+    wavsen::audio::AudioCapture audio_capture;
+    auto                        next_audio_update = std::chrono::steady_clock::now();
+    auto                        next_audio_open   = std::chrono::steady_clock::now();
+    bool                        audio_ended       = true;
+    bool                        audio_open_logged = false;
+    auto                        update_audio      = [&](bool wanted) {
+        if (! args.audio_response) return;
+        if (! wanted || ! audio_demand.load(std::memory_order_acquire)) {
+            if (audio_capture.is_inited()) {
+                audio_capture.uninit();
+                std::fprintf(stderr, "event=renderer.audio_capture state=stopped\n");
+            }
+            if (! audio_ended) {
+                wallpaper.endAudioResponse();
+                audio_ended = true;
+            }
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (! audio_capture.is_inited()) {
+            if (now < next_audio_open) return;
+            next_audio_open = now + std::chrono::seconds(5);
+            if (! audio_capture.init()) {
+                if (! audio_open_logged) {
+                    std::fprintf(stderr, "event=renderer.audio_capture state=unavailable\n");
+                    audio_open_logged = true;
+                }
+                return;
+            }
+            audio_open_logged = false;
+            std::fprintf(stderr, "event=renderer.audio_capture state=started\n");
+        }
+        audio_ended = false;
+        if (now < next_audio_update) return;
+        next_audio_update = now + std::chrono::milliseconds(33);
+        wavsen::audio::AudioPcmWindow source {};
+        if (! audio_capture.snapshot(source)) return;
+        owe::audio::PcmWindow window {};
+        window.generation       = source.generation;
+        window.sequence         = source.sequence;
+        window.captured_at_ns   = source.captured_at_ns;
+        window.end_sample_frame = source.end_sample_frame;
+        window.sample_rate_hz   = source.sample_rate_hz;
+        window.channels         = source.channels;
+        window.frames           = source.frames;
+        for (rstd::size_t index = 0; index < owe::audio::kSampleCount; ++index) {
+            window.samples[rstd::usize(index)] = source.samples[rstd::usize(index)].to_primitive();
+        }
+        wallpaper.setAudioPcmWindow(window);
+    };
+
     std::map<int, MappedSlot> mapped_slots;
     std::vector<uint8_t>      staging(spec.pixel_bytes(), 0);
     bool                      have_frame = false;
@@ -306,6 +379,7 @@ int main(int argc, char** argv) {
     while (! kwe::TerminationFlag().load(std::memory_order_acquire)) {
         kwe::ApplyPublishFaults(args, published, writer);
         input.Poll(callbacks);
+        update_audio(! render_paused);
         ++stat_loops;
 
         if (render_paused) {

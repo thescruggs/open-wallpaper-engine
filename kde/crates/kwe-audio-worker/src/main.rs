@@ -13,7 +13,9 @@
 // becomes the target. Verified on PipeWire 1.6.8: monitor nodes ("Monitor of
 // ...") are created on demand and do not appear in pw-dump, so targeting the
 // sink node directly is the observed shape; a "Monitor of ..." node is kept
-// as a fallback for other versions.
+// as a fallback for other versions. A sink target is recorded with
+// `stream.capture.sink=true` (required on PipeWire 1.6.12, where a plain
+// record stream no longer links to a sink).
 //
 // Wire sequence: audio/media `sequence` IS the daemon's display generation
 // (docs/INPUT_PROTOCOL_V1.md). The worker learns the current generation from
@@ -440,7 +442,17 @@ impl Capture {
             .arg("--rate")
             .arg(arguments.rate.to_string())
             .arg("--channels")
-            .arg("2")
+            .arg("2");
+        // The target is an Audio/Sink (resolved default sink, or the
+        // passthrough): a record stream only links to a sink's monitor
+        // when it asks for it. Observed on PipeWire 1.6.12: without this
+        // property pw-record fails with "no target node available" for a
+        // sink target on a machine with no capture source. The "Monitor
+        // of ..." fallback already names a source and is left alone.
+        if !target.starts_with("Monitor of ") {
+            command.arg("-P").arg("stream.capture.sink=true");
+        }
+        command
             .arg("--target")
             .arg(target)
             .arg("-")

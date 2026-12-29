@@ -200,12 +200,14 @@ quarantine files without bound. Identity keys follow the same rule as
 `renderer.start` (1–128 ASCII letters, digits, `.`, `_`, `-`).
 
 The effective record defaults to the documented policy for every wallpaper
-without a record: **network off, audio off, pointer on**. Pointer stays on
+without a record: **network off, audio on, pointer on** (audio was off
+until 2026-12-28; maintainer decision: audio response is on unless revoked,
+with the global `audio_response` setting above every grant). Pointer stays on
 because interactivity is core wallpaper behavior; the pointer grant exists for
 future stricter modes and is not enforced yet.
 
 - `permissions.get` `{"wallpaper_id": "..."}` → the effective record,
-  `{"granted": {"network": false, "audio": false, "pointer": true}}`
+  `{"granted": {"network": false, "audio": true, "pointer": true}}`
   (defaults when no record exists). An invalid `wallpaper_id` fails with
   `invalid_params`.
 - `permissions.set` `{"wallpaper_id": "...", "network": true}` → patch
@@ -230,23 +232,33 @@ future stricter modes and is not enforced yet.
   active worker's wallpaper without the audio grant are dropped silently
   (latest-wins, bounded-rate logging) and counted in `audio_grant_dropped`
   (see Status). Granting audio resumes delivery immediately; no worker
-  restart is needed.
+  restart is needed. That is the **web** path. A **scene** worker captures
+  the system audio itself (the engine consumes PCM windows, not analysed
+  bands), so its gate is the spawn argv: `--audio-response` is passed only
+  while the global `audio_response` setting is on AND the wallpaper holds
+  the audio grant; a grant change reaches a scene at its next launch. The
+  global `audio_response` setting (below) sits above the grant for both
+  kinds.
 - **Pointer**: pass-through stays enabled by default; the pointer grant is
   reserved for future stricter modes and is not enforced yet.
 
 ## Global settings
 
 One daemon-wide record in `settings-v1.json` (same quarantine-on-corrupt
-posture as the grant store). Three knobs: whether wallpapers may PLAY sound
+posture as the grant store). Four knobs: whether wallpapers may PLAY sound
 (distinct from the per-wallpaper `audio` grant above, which gates delivery
 of *captured* system audio to audio-reactive wallpapers), whether
+audio-reactive wallpapers may HEAR the system audio at all
+(`audio_response`), whether
 rendering pauses while a fullscreen application is showing (F3), and whether
 it pauses while every display is powered down (F4).
 
-- `settings.get` → `{"audio_output": true|false, "pause_when_covered":
-  true|false, "pause_when_display_off": true|false, "led": {...}}` (defaults
-  `true` / `false` / `false`; `led` below).
-- `settings.set` `{"audio_output": false}`, `{"pause_when_covered": true}`,
+- `settings.get` → `{"audio_output": true|false, "audio_response":
+  true|false, "pause_when_covered": true|false, "pause_when_display_off":
+  true|false, "led": {...}}` (defaults `true` / `true` / `false` / `false`;
+  `led` below).
+- `settings.set` `{"audio_output": false}`, `{"audio_response": false}`,
+  `{"pause_when_covered": true}`,
   `{"pause_when_display_off": true}` or `{"led": {...partial...}}` (any
   combination) → persists the values and answers the effective record.
   Unknown fields, or a patch naming no knob (an empty `led` object counts as
@@ -290,6 +302,28 @@ runtime dir at all. A
 worker through the normal candidate/canary/handoff lifecycle, so the toggle
 is immediate; a respawn blocked by a pending display handoff is deferred
 (`settings.audio_respawn_deferred`) and the next launch honors the setting.
+
+### Audio response
+
+`audio_response` (default on) is the global switch for audio-reactive
+wallpapers. While it is on:
+
+- a **scene** spawn carries `--audio-response` when the wallpaper holds the
+  audio grant; the worker then opens one PipeWire capture stream on the
+  default sink's monitor, only while the loaded scene binds an audio input
+  and rendering is not paused, and feeds the engine PCM windows
+  (`event=renderer.audio_capture state=started|stopped|unavailable`);
+- a live **web** worker holding the audio grant raises the daemon's capture
+  demand (`audio.status` reason `audio_response`) and receives the capture
+  worker's `audio_bands`.
+
+While it is off no renderer hears the system audio: scene spawns omit the
+flag, `audio.forward` frames stop after the LED tee (not counted as grant
+drops), and the web demand falls. A `settings.set` that changes the value
+respawns a live granted scene worker through the normal
+candidate/canary/handoff lifecycle (deferred behind a pending display
+handoff: `settings.audio_response_respawn_deferred`); the web path follows
+live.
 
 ### Pause when covered *(F3)*
 
@@ -448,15 +482,13 @@ RPCs):
   debounced — see BETA_M1d below), and before any renderer was ever
   promoted the capture worker's `generation: 0` frames reach the LED worker
   only (while it runs, in an audio mode, not paused) — so Spectrum works
-  without a wallpaper. What renderers receive is unchanged (C2, R2): without
-  `--audio-capture` the daemon's own capture frames (recognised by peer
-  credentials) go to the LED worker **only** — no renderer receives
-  `audio_bands`, even one holding the `audio` grant, exactly as before LED
-  sync when nothing was captured (test
-  `supervisor::tests::led_only_capture_never_reaches_a_granted_wallpaper_without_the_flag`);
-  with the flag, and for `audio.forward` frames from any other caller, the
-  generation gate and the per-wallpaper `audio` grant apply exactly as
-  before (a wallpaper without the grant receives nothing — test
+  without a wallpaper. What renderers receive (superseding C2, R2, since
+  2026-12-28): whoever produced the frame and whatever started capture, the
+  global `audio_response` setting, the generation gate and the
+  per-wallpaper `audio` grant decide. With the setting off no renderer
+  receives `audio_bands`, even one holding the grant (test
+  `supervisor::tests::audio_response_setting_off_keeps_capture_from_a_granted_wallpaper`);
+  a wallpaper whose grant was revoked receives nothing (test
   `supervisor::tests::led_only_audio_never_reaches_an_ungranted_wallpaper`).
 - **Pause (orchestrator design choice, flagged for maintainer review):**
   while the effective F3/F4 pause verdict holds — `(pause_when_covered AND
@@ -712,7 +744,10 @@ daemon's lifetime with a one-time log), and it inherits the daemon environment
 because PipeWire capture needs the session's `XDG_RUNTIME_DIR`.
 
 **When capture runs (review fixes B, narrowed in C2 / R1).** The worker
-runs while `--audio-capture` was passed OR LED sync demands audio. LED sync
+runs while `--audio-capture` was passed, LED sync demands audio, OR the live
+wallpaper does (`audio_response` setting on and the promoted renderer is a
+**web** worker holding the audio grant; published every supervisor tick,
+no hold — scene workers capture on their own and never raise it). LED sync
 demands audio while ALL of: `led.enabled` on; a usable LED worker (not
 `--no-led-worker`, not `not_installed`/`not_executable`/out of restarts);
 mode `spectrum` or `ambient+pulse`; the LED worker reports a reachable
@@ -733,16 +768,14 @@ SDK server running captures nothing; choosing an audio mode in Settings is
 the opt-in. The restart budget applies whatever the reason; once exhausted,
 capture stays off for the daemon's lifetime.
 
-| `--audio-capture` | LED demand (audio mode + usable + connected + not paused) | capture | `reasons` | LED worker receives | renderers receive |
-|---|---|---|---|---|---|
-| no | no (incl. ambient/off, no SDK server, paused > 10 s) | off | `[]` | — | nothing |
-| no | yes (or within the 10 s hold) | **on** | `["led_sync"]` | every capture frame that passes the generation gate (generation 0 while no renderer was ever promoted) | **nothing** (as before LED sync) |
-| yes | no | on | `["audio_capture_flag"]` | frames that pass the generation gate (the tee; used only in an audio mode) | grant-gated, as always |
-| yes | yes | on | `["audio_capture_flag", "led_sync"]` | every capture frame that passes the generation gate | grant-gated, as always |
-
-`audio.forward` frames from callers other than the daemon's own capture
-worker (tests, an external producer) keep the old path whatever the flag:
-generation gate, LED tee, grant-gated renderer delivery.
+Capture is on while any reason holds; `reasons` lists them in the order
+`audio_capture_flag`, `led_sync`, `audio_response`. The LED worker receives
+every capture frame that passes the generation gate (generation 0 while no
+renderer was ever promoted; used only in an audio mode). Renderers receive
+frames only while the `audio_response` setting is on and the live
+wallpaper holds the audio grant — the same rule for the daemon's own
+capture and for `audio.forward` frames from any other caller (tests, an
+external producer).
 
 `audio.status` (no params) reports:
 
@@ -753,7 +786,8 @@ generation gate, LED tee, grant-gated renderer delivery.
 `enabled` mirrors the `--audio-capture` flag (unchanged meaning); `active`
 (additive) is "capture is wanted now" and `reasons` (additive) says why —
 `audio_capture_flag`, `led_sync` (LED sync demands it, including the 10 s
-hold after it stopped needing it), or empty when capture is off; `pid` is the
+hold after it stopped needing it), `audio_response` (the live web wallpaper
+may hear the system), or empty when capture is off; `pid` is the
 live worker (or `null`); `restarts` counts bounded respawns;
 `disabled_reason` is `"too_many_restarts"` once the budget is exhausted.
 

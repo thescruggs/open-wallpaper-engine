@@ -10,7 +10,7 @@
 //! pass-through stays enabled for every wallpaper; the pointer grant exists
 //! for future stricter modes.
 //!
-//! Default policy when no record exists: network off, audio off, pointer on
+//! Default policy when no record exists: network off, audio on, pointer on
 //! (pointer is core interactivity). Persistence is atomic (`persist::atomic_write`);
 //! a corrupt file is quarantined with the rename-to-invalid pattern and the
 //! store starts fresh, mirroring `playlist_session::load_runtime_state`.
@@ -50,11 +50,13 @@ pub struct Grant {
 
 impl Grant {
     /// The documented default policy for a wallpaper with no record: network
-    /// off, audio off, pointer on (pointer is core interactivity).
+    /// off, audio on, pointer on (pointer is core interactivity; audio
+    /// response is on unless revoked — maintainer decision 2026-12-28 — and
+    /// the global `audio_response` setting sits above every grant).
     pub fn defaults() -> Self {
         Self {
             network: false,
-            audio: false,
+            audio: true,
             pointer: true,
         }
     }
@@ -244,12 +246,12 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_network_off_audio_off_pointer_on() {
+    fn defaults_are_network_off_audio_on_pointer_on() {
         assert_eq!(
             Grant::defaults(),
             Grant {
                 network: false,
-                audio: false,
+                audio: true,
                 pointer: true
             }
         );
@@ -278,7 +280,7 @@ mod tests {
             record,
             Grant {
                 network: true,
-                audio: false,
+                audio: true,
                 pointer: true
             }
         );
@@ -287,7 +289,7 @@ mod tests {
             .set(
                 "431960-123",
                 GrantPatch {
-                    audio: Some(true),
+                    audio: Some(false),
                     ..GrantPatch::default()
                 },
             )
@@ -296,7 +298,7 @@ mod tests {
             patched,
             Grant {
                 network: true,
-                audio: true,
+                audio: false,
                 pointer: true
             }
         );

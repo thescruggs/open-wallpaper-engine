@@ -59,6 +59,21 @@ private slots:
         QVERIFY(client.errorMessage().isEmpty());
     }
 
+    void audioResponseDefaultsOnAndPatchesOnlyItsOwnField() {
+        SettingsClient client(m_socketPath);
+        QTRY_VERIFY(client.loaded());
+        QVERIFY(client.audioResponse());
+
+        client.setAudioResponse(false);
+        QVERIFY(!client.audioResponse());
+        QTRY_COMPARE(m_daemon.sets, 1);
+        QTRY_VERIFY(!client.busy());
+        QVERIFY(!m_daemon.audioResponse);
+        QCOMPARE(m_daemon.lastSetParams.keys(), QStringList{QStringLiteral("audio_response")});
+        QVERIFY(m_daemon.audioOutput);
+        QVERIFY(client.errorMessage().isEmpty());
+    }
+
     void pauseWhenDisplayOffPatchesOnlyItsOwnField() {
         SettingsClient client(m_socketPath);
         QTRY_VERIFY(client.loaded());

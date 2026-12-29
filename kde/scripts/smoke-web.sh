@@ -435,15 +435,15 @@ kill -0 "$probe_server_pid" || {
     exit 1
 }
 # No record exists for the case-1 identity, so the effective record is the
-# documented default policy: network off, audio off, pointer on.
+# documented default policy: network off, audio on, pointer on.
 defaults_status="$(call_daemon permissions.get '{"wallpaper_id":"web"}')"
 [[ "$(jq -r '.result.granted.network' <<<"$defaults_status")" == "false" ]]
-[[ "$(jq -r '.result.granted.audio' <<<"$defaults_status")" == "false" ]]
+[[ "$(jq -r '.result.granted.audio' <<<"$defaults_status")" == "true" ]]
 [[ "$(jq -r '.result.granted.pointer' <<<"$defaults_status")" == "true" ]]
 # Grant network for a fresh identity; the unset fields keep their defaults.
 grant_status="$(call_daemon permissions.set '{"wallpaper_id":"web-grant","network":true}')"
 [[ "$(jq -r '.result.granted.network' <<<"$grant_status")" == "true" ]]
-[[ "$(jq -r '.result.granted.audio' <<<"$grant_status")" == "false" ]]
+[[ "$(jq -r '.result.granted.audio' <<<"$grant_status")" == "true" ]]
 [[ "$(jq -r '.result.granted.pointer' <<<"$grant_status")" == "true" ]]
 granted_params='{"wallpaper_id":"web-grant","content_hash":"hash-web-grant","width":160,"height":90,"fps":30,"kind":"web","content":"'"$fixture_animated"'"}'
 call_daemon renderer.start "$granted_params" >/dev/null
@@ -547,7 +547,8 @@ echo "web smoke passed: pointer oracle paints the dot at the normalized position
 
 # Case 4: audio injection without --audio-capture. Forward 64-band frames via
 # the direct audio.forward daemon-call. BETA_M2c: delivery is gated by the
-# per-wallpaper audio grant — without it frames are dropped silently
+# per-wallpaper audio grant (on by default, revoked here first) — without
+# it frames are dropped silently
 # (latest-wins, counted in audio_grant_dropped, bounded-rate log) and the
 # worker never acks; with the grant the worker acks each frame with the wire
 # sequence (the display generation). The case asserts both sides: the
@@ -558,13 +559,14 @@ echo "web smoke passed: pointer oracle paints the dot at the normalized position
 call_daemon renderer.stop >/dev/null
 wait_phase stopped >/dev/null
 audio_params='{"wallpaper_id":"web-audio","content_hash":"hash-web-audio","width":160,"height":90,"fps":30,"kind":"web","content":"'"$fixture_animated"'"}'
+call_daemon permissions.set '{"wallpaper_id":"web-audio","audio":false}' >/dev/null
 call_daemon renderer.start "$audio_params" >/dev/null
 audio_status="$(wait_phase live)"
 audio_generation="$(jq -r '.result.display_generation' <<<"$audio_status")"
 [[ "$audio_generation" != "0" ]]
 ack_before="$(jq -r '.result.input_ack_sequence' <<<"$audio_status")"
 dropped_before="$(jq -r '.result.audio_grant_dropped' <<<"$audio_status")"
-# No audio grant yet: the daemon drops the frames before they reach the
+# Audio grant revoked: the daemon drops the frames before they reach the
 # worker pipe, so the acks cannot move and the drop counter must advance.
 for _i in 1 2 3; do
     call_daemon audio.forward \

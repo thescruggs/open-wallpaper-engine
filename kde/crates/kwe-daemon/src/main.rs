@@ -468,6 +468,9 @@ fn main() -> Result<()> {
     // paused, debounced); the audio capture service runs capture while it
     // OR --audio-capture holds.
     let led_audio_demand = Arc::new(AtomicBool::new(false));
+    // Likewise "the live web wallpaper may hear the system audio" (the
+    // audio-response setting plus its audio grant).
+    let renderer_audio_demand = Arc::new(AtomicBool::new(false));
     let supervisor_service = SupervisorService::start(SupervisorConfig {
         renderer_paths,
         runtime_dir: renderer_runtime_dir,
@@ -524,7 +527,7 @@ fn main() -> Result<()> {
                 })
         },
         led_audio_demand: led_audio_demand.clone(),
-        audio_capture_flag: arguments.audio_capture,
+        renderer_audio_demand: renderer_audio_demand.clone(),
     })?;
     let supervisor = supervisor_service.handle();
     let workshop_cache = Arc::new(std::sync::Mutex::new(WorkshopCache::open(
@@ -595,9 +598,10 @@ fn main() -> Result<()> {
     });
     let playlist = playlist_service.handle();
     // The audio capture service always runs so `audio.status` stays
-    // answerable; it captures while --audio-capture was passed OR LED sync
-    // demands it (`reasons`), and is idle otherwise. Without the flag its
-    // frames reach the LED worker only (C2, R2).
+    // answerable; it captures while --audio-capture was passed, LED sync
+    // demands it, OR the live web wallpaper may hear the system
+    // (`reasons`), and is idle otherwise. Renderer delivery is gated by the
+    // audio-response setting and the per-wallpaper audio grant.
     let audio_worker_path = match arguments.audio_worker {
         Some(path) => path,
         None => default_audio_worker_path()?,
@@ -608,6 +612,7 @@ fn main() -> Result<()> {
         socket: socket.clone(),
         capture_node: arguments.audio_capture_node,
         led_demand: led_audio_demand,
+        renderer_demand: renderer_audio_demand,
     })?;
     let audio = audio_service.handle();
     let worker_pid = audio_service.worker_pid();
@@ -1242,6 +1247,7 @@ fn process_request(
                 match serde_json::from_value::<SettingsSetParams>(request.params.clone()) {
                     Ok(params)
                         if params.audio_output.is_none()
+                            && params.audio_response.is_none()
                             && params.pause_when_covered.is_none()
                             && params.pause_when_display_off.is_none()
                             && params.led.as_ref().is_none_or(LedPatch::is_empty)
@@ -1252,7 +1258,7 @@ fn process_request(
                     {
                         json!({
                             "error": "invalid_params",
-                            "detail": "settings.set needs at least one of audio_output, pause_when_covered, pause_when_display_off, led, renderer_defaults"
+                            "detail": "settings.set needs at least one of audio_output, audio_response, pause_when_covered, pause_when_display_off, led, renderer_defaults"
                         })
                     }
                     // Renderer-default bounds are checked before anything in
@@ -1283,6 +1289,9 @@ fn process_request(
                     Ok(params) => permissions_call(supervisor, |handle| {
                         if let Some(enabled) = params.audio_output {
                             handle.audio_output_set(enabled)?;
+                        }
+                        if let Some(enabled) = params.audio_response {
+                            handle.audio_response_set(enabled)?;
                         }
                         if let Some(enabled) = params.pause_when_covered {
                             handle.pause_when_covered_set(enabled)?;
@@ -1606,6 +1615,8 @@ struct PermissionsGetParams {
 #[serde(deny_unknown_fields)]
 struct SettingsSetParams {
     audio_output: Option<bool>,
+    /// Whether audio-reactive wallpapers may hear the system audio.
+    audio_response: Option<bool>,
     pause_when_covered: Option<bool>,
     pause_when_display_off: Option<bool>,
     /// OpenRGB L3: a partial `led` record (see `settings::LedPatch`).
@@ -1676,6 +1687,7 @@ struct OcclusionReportParams {
 fn settings_record(handle: &SupervisorHandle) -> Result<Value> {
     Ok(json!({
         "audio_output": handle.audio_output_get()?,
+        "audio_response": handle.audio_response_get()?,
         "pause_when_covered": handle.pause_when_covered_get()?,
         "pause_when_display_off": handle.pause_when_display_off_get()?,
         "led": handle.led_settings_get()?,
@@ -2367,7 +2379,7 @@ mod tests {
             display_power_worker: None,
             led_worker,
             led_audio_demand: Default::default(),
-            audio_capture_flag: false,
+            renderer_audio_demand: Default::default(),
         })
         .unwrap()
     }
@@ -2970,7 +2982,7 @@ mod tests {
         );
         assert!(ok, "{result}");
         assert_eq!(result["granted"]["network"], false);
-        assert_eq!(result["granted"]["audio"], false);
+        assert_eq!(result["granted"]["audio"], true);
         assert_eq!(result["granted"]["pointer"], true);
     }
 
@@ -2984,16 +2996,16 @@ mod tests {
         );
         assert!(ok, "{result}");
         assert_eq!(result["granted"]["network"], true);
-        assert_eq!(result["granted"]["audio"], false);
+        assert_eq!(result["granted"]["audio"], true);
         assert_eq!(result["granted"]["pointer"], true);
         // A partial set keeps the stored network grant.
         let (ok, result) = process_with_supervisor(
-            r#"{"version":1,"method":"permissions.set","params":{"wallpaper_id":"431960-123","audio":true}}"#,
+            r#"{"version":1,"method":"permissions.set","params":{"wallpaper_id":"431960-123","audio":false}}"#,
             &handle,
         );
         assert!(ok, "{result}");
         assert_eq!(result["granted"]["network"], true);
-        assert_eq!(result["granted"]["audio"], true);
+        assert_eq!(result["granted"]["audio"], false);
         // get returns the patched effective record.
         let (ok, result) = process_with_supervisor(
             r#"{"version":1,"method":"permissions.get","params":{"wallpaper_id":"431960-123"}}"#,
@@ -3001,7 +3013,7 @@ mod tests {
         );
         assert!(ok, "{result}");
         assert_eq!(result["granted"]["network"], true);
-        assert_eq!(result["granted"]["audio"], true);
+        assert_eq!(result["granted"]["audio"], false);
         // list returns every stored record, bounded by the store.
         let (ok, result) =
             process_with_supervisor(r#"{"version":1,"method":"permissions.list"}"#, &handle);
@@ -3009,7 +3021,7 @@ mod tests {
         let grants = result["grants"].as_object().unwrap();
         assert_eq!(grants.len(), 1);
         assert_eq!(grants["431960-123"]["network"], true);
-        assert_eq!(grants["431960-123"]["audio"], true);
+        assert_eq!(grants["431960-123"]["audio"], false);
     }
 
     #[test]
@@ -3041,6 +3053,29 @@ mod tests {
             assert!(!ok, "{bad}");
             assert_eq!(result["error"], "invalid_params", "{bad}");
         }
+    }
+
+    /// The audio-response switch defaults on, patches independently of the
+    /// other knobs, and persists.
+    #[test]
+    fn settings_audio_response_defaults_on_and_round_trips() {
+        let service = supervisor_service();
+        let handle = service.handle();
+        let (ok, result) =
+            process_with_supervisor(r#"{"version":1,"method":"settings.get"}"#, &handle);
+        assert!(ok, "{result}");
+        assert_eq!(result["audio_response"], true, "default must be on");
+        let (ok, result) = process_with_supervisor(
+            r#"{"version":1,"method":"settings.set","params":{"audio_response":false}}"#,
+            &handle,
+        );
+        assert!(ok, "{result}");
+        assert_eq!(result["audio_response"], false);
+        assert_eq!(result["audio_output"], true, "the other knob is untouched");
+        let (ok, result) =
+            process_with_supervisor(r#"{"version":1,"method":"settings.get"}"#, &handle);
+        assert!(ok, "{result}");
+        assert_eq!(result["audio_response"], false, "the set must persist");
     }
 
     /// F3: the pause policy is a second settings knob (default off), the
@@ -3901,6 +3936,7 @@ mod tests {
             socket: PathBuf::from("/nonexistent/kwe.sock"),
             capture_node: None,
             led_demand: Default::default(),
+            renderer_demand: Default::default(),
         })
         .unwrap();
         let handle = service.handle();
@@ -3968,6 +4004,7 @@ parser.add_argument("--height", type=int, default=180)
 parser.add_argument("--fps", type=int, default=30)
 parser.add_argument("--scaling", default="aspect")
 parser.add_argument("--content")
+parser.add_argument("--audio-response", action="store_true")
 args = parser.parse_args()
 
 width = args.width
@@ -4107,7 +4144,7 @@ with open(args.output, "wb") as frame:
             display_power_worker: None,
             led_worker: None,
             led_audio_demand: Default::default(),
-            audio_capture_flag: false,
+            renderer_audio_demand: Default::default(),
         }
     }
 
@@ -5599,7 +5636,7 @@ args = parser.parse_args()
             display_power_worker: None,
             led_worker: None,
             led_audio_demand: Default::default(),
-            audio_capture_flag: false,
+            renderer_audio_demand: Default::default(),
         })
         .unwrap();
         let supervisor = supervisor_service.handle();

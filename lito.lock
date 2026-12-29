@@ -43,6 +43,7 @@ dependencies = [
   "rstd-cppstd",
   "rstd-log",
   "rstd-std",
+  "wavsen",
 ]
 
 [[packages]]

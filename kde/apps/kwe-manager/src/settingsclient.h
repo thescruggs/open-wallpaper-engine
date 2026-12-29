@@ -26,6 +26,7 @@
 class SettingsClient final : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool audioOutput READ audioOutput NOTIFY settingsChanged)
+    Q_PROPERTY(bool audioResponse READ audioResponse NOTIFY settingsChanged)
     Q_PROPERTY(bool pauseWhenCovered READ pauseWhenCovered NOTIFY settingsChanged)
     Q_PROPERTY(bool pauseWhenDisplayOff READ pauseWhenDisplayOff NOTIFY settingsChanged)
     Q_PROPERTY(bool loaded READ loaded NOTIFY settingsChanged)
@@ -35,6 +36,7 @@ class SettingsClient final : public QObject {
 public:
     explicit SettingsClient(QString socketPath, QObject *parent = nullptr);
     bool audioOutput() const { return m_audioOutput; }
+    bool audioResponse() const { return m_audioResponse; }
     bool pauseWhenCovered() const { return m_pauseWhenCovered; }
     bool pauseWhenDisplayOff() const { return m_pauseWhenDisplayOff; }
     bool loaded() const { return m_loaded; }
@@ -43,6 +45,9 @@ public:
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void setAudioOutput(bool enabled);
+    // Whether audio-reactive wallpapers may hear the system audio (the
+    // global switch above every per-wallpaper audio grant).
+    Q_INVOKABLE void setAudioResponse(bool enabled);
     Q_INVOKABLE void setPauseWhenCovered(bool enabled);
     Q_INVOKABLE void setPauseWhenDisplayOff(bool enabled);
 
@@ -104,6 +109,7 @@ private:
     int m_retryDelayMilliseconds = 5000;
     int m_requestSerial = 0;
     bool m_audioOutput = true;
+    bool m_audioResponse = true;
     bool m_pauseWhenCovered = false;
     bool m_pauseWhenDisplayOff = false;
     QHash<QString, KindDefaults> m_rendererDefaults;

@@ -509,7 +509,7 @@ fn scan_project(root: &Path, limits: &ScanLimits) -> CatalogItem {
                 .collect()
         })
         .unwrap_or_default();
-    let requested_permissions = value
+    let mut requested_permissions: Vec<String> = value
         .get("permissions")
         .and_then(Value::as_array)
         .map(|values| {
@@ -522,6 +522,17 @@ fn scan_project(root: &Path, limits: &ScanLimits) -> CatalogItem {
                 .collect()
         })
         .unwrap_or_default();
+    // Wallpaper Engine's own marker for an audio-reactive wallpaper:
+    // `general.supportsaudioprocessing`. It surfaces as the `audio`
+    // permission so the manager offers the per-wallpaper grant toggle.
+    let supports_audio = value
+        .get("general")
+        .and_then(|general| general.get("supportsaudioprocessing"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if supports_audio && !requested_permissions.iter().any(|name| name == "audio") {
+        requested_permissions.push("audio".into());
+    }
     CatalogItem {
         workshop_id,
         title,
@@ -939,6 +950,48 @@ mod tests {
             catalog.items[0].requested_permissions,
             ["pointer", "network"]
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn supportsaudioprocessing_requests_the_audio_permission_once() {
+        let root = temp_fixture("scan-audio");
+        let content = root.join("steamapps/workshop/content/431960");
+        for (id, project) in [
+            (
+                "100",
+                r#"{"title":"A","type":"scene","file":"scene.json","general":{"supportsaudioprocessing":true}}"#,
+            ),
+            (
+                "101",
+                r#"{"title":"B","type":"web","file":"index.html","permissions":["audio"],"general":{"supportsaudioprocessing":true}}"#,
+            ),
+            (
+                "102",
+                r#"{"title":"C","type":"scene","file":"scene.json","general":{"supportsaudioprocessing":false}}"#,
+            ),
+            (
+                "103",
+                r#"{"title":"D","type":"scene","file":"scene.json","general":{"supportsaudioprocessing":"yes"}}"#,
+            ),
+        ] {
+            fs::create_dir_all(content.join(id)).unwrap();
+            fs::write(content.join(id).join("project.json"), project).unwrap();
+        }
+        let catalog = scan_installed(std::slice::from_ref(&root), &ScanLimits::default());
+        let permissions = |title: &str| {
+            catalog
+                .items
+                .iter()
+                .find(|item| item.title == title)
+                .unwrap()
+                .requested_permissions
+                .clone()
+        };
+        assert_eq!(permissions("A"), ["audio"]);
+        assert_eq!(permissions("B"), ["audio"]);
+        assert!(permissions("C").is_empty());
+        assert!(permissions("D").is_empty());
         let _ = fs::remove_dir_all(root);
     }
 

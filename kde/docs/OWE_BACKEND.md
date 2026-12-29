@@ -62,8 +62,13 @@ that the daemon and display client keep using.
   fill→ASPECTCROP, stretch→STRETCH), so the GPU does the aspect mapping.
 - Pointer wire events feed `mouseInput`/`mouseEnter`/`mouseButton`;
   `media_state` maps onto the scenescript MPRIS constants. `audio_bands`
-  is ignored: the engine consumes PCM windows, not analyzed bands, and
-  captures its own audio through PipeWire when the session permits.
+  is ignored: the engine consumes PCM windows, not analyzed bands. With
+  `--audio-response` (daemon: global `audio_response` setting AND the
+  wallpaper's audio grant) the worker captures the default sink's monitor
+  itself (`wavsen::audio::AudioCapture`), only while the scene binds an
+  audio input and rendering is not paused, and hands the engine one
+  4096-frame stereo PCM window at most every 33 ms. Without the flag the
+  engine's audio response is switched off and no stream is opened.
 - Daemon-side changes for this lane: scene workers now inherit
   `XDG_RUNTIME_DIR` (PipeWire) and get a persistent `XDG_CACHE_HOME`
   (`<state>/scene-shader-cache`) so shader compiles survive the per-launch
@@ -80,8 +85,9 @@ that the daemon and display client keep using.
   calls `unshare(CLONE_NEWUSER|CLONE_NEWNET)` before CEF initialises, so
   every CEF subprocess inherits an empty network namespace. Failure to
   isolate exits 73 (fail closed).
-- Audio output stays disabled (CEF muted); the daemon's grant-gated
-  `audio_bands` stream feeds the page's `wallpaperRegisterAudioListener`
+- Audio output stays disabled (CEF muted); the daemon's `audio_bands`
+  stream (gated by the global `audio_response` setting and the wallpaper's
+  audio grant; a live granted web worker is itself a capture reason) feeds the page's `wallpaperRegisterAudioListener`
   API through `PushAudioData` (64+64 bands).
 - Liveness: the worker kicks `Invalidate()` every tick, making paint
   recency a valid heartbeat; a paint gap over

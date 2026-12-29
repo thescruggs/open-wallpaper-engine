@@ -8,6 +8,10 @@
 //! audio to audio-reactive wallpapers); the supervisor re-reads the store at
 //! every spawn and appends `--mute` to video and scene workers while audio
 //! output is disabled (web workers stay always-muted by their own policy).
+//! `audio_response` — whether audio-reactive wallpapers may HEAR the system
+//! audio at all (the global switch above every per-wallpaper `audio` grant):
+//! while off, scene workers launch without `--audio-response`, no
+//! `audio_bands` reach any renderer, and no capture runs for wallpapers.
 //! `pause_when_covered` (F3) — whether the live renderer is told to pause
 //! while every output shows a fullscreen application; the supervisor runs
 //! the occlusion detector only while this is on.
@@ -21,7 +25,8 @@
 //! `enabled` is on and forwards every other field to it live
 //! (`docs/LED_PROTOCOL_V1.md`, `docs/SUPERVISOR_API_V1.md` §LED sync).
 //!
-//! Defaults: audio enabled (the behavior before this store existed), both
+//! Defaults: audio enabled (the behavior before this store existed), audio
+//! response on (maintainer decision 2026-12-28), both
 //! pause policies off, LED sync on in `ambient` at 100 % / 10 Hz with every
 //! device enabled (maintainer decision 2026-11-05: OpenRGB is optional but
 //! used when its SDK server runs). A file written before a field existed
@@ -63,6 +68,10 @@ use crate::persist::{atomic_write, ensure_private_dir, quarantine_invalid_state}
 const SETTINGS_FILE: &str = "settings-v1.json";
 /// The record is one small object; anything bigger is not ours.
 const MAX_SETTINGS_BYTES: u64 = 16 * 1024;
+
+fn default_audio_response() -> bool {
+    true
+}
 
 fn default_audio_output() -> bool {
     true
@@ -376,6 +385,9 @@ struct PersistedSettings {
     schema_version: u32,
     #[serde(default = "default_audio_output")]
     audio_output: bool,
+    /// Additive: files written before the field existed load as `true`.
+    #[serde(default = "default_audio_response")]
+    audio_response: bool,
     /// Additive (F3): files written before the field existed load as `false`.
     #[serde(default)]
     pause_when_covered: bool,
@@ -511,6 +523,7 @@ impl Default for PersistedSettings {
         Self {
             schema_version: 1,
             audio_output: true,
+            audio_response: true,
             pause_when_covered: false,
             pause_when_display_off: false,
             led: LedField::default(),
@@ -557,6 +570,23 @@ impl SettingsStore {
         }
         let mut next = self.state.clone();
         next.audio_output = enabled;
+        self.save(&next)?;
+        self.state = next;
+        Ok(true)
+    }
+
+    pub fn audio_response(&self) -> bool {
+        self.state.audio_response
+    }
+
+    /// Persists the audio-response switch atomically. Returns whether the
+    /// value changed.
+    pub fn set_audio_response(&mut self, enabled: bool) -> Result<bool> {
+        if self.state.audio_response == enabled {
+            return Ok(false);
+        }
+        let mut next = self.state.clone();
+        next.audio_response = enabled;
         self.save(&next)?;
         self.state = next;
         Ok(true)
@@ -744,6 +774,29 @@ mod tests {
 
         let reloaded = SettingsStore::open(&directory).unwrap();
         assert!(!reloaded.audio_output(), "the value must persist");
+    }
+
+    #[test]
+    fn audio_response_defaults_on_round_trips_and_loads_legacy_files() {
+        let directory = temporary_directory("audio-response");
+        let mut store = SettingsStore::open(&directory).unwrap();
+        assert!(store.audio_response(), "audio response must default to on");
+        assert!(store.set_audio_response(false).unwrap());
+        assert!(!store.set_audio_response(false).unwrap());
+        let reloaded = SettingsStore::open(&directory).unwrap();
+        assert!(!reloaded.audio_response(), "the value must persist");
+        assert!(reloaded.audio_output(), "the other knob is untouched");
+
+        // A record written before the field existed loads with it on.
+        let legacy_dir = temporary_directory("audio-response-legacy");
+        std::fs::write(
+            legacy_dir.join(SETTINGS_FILE),
+            br#"{"schema_version":1,"audio_output":false}"#,
+        )
+        .unwrap();
+        let legacy = SettingsStore::open(&legacy_dir).unwrap();
+        assert!(legacy.audio_response());
+        assert!(!legacy.audio_output());
     }
 
     #[test]

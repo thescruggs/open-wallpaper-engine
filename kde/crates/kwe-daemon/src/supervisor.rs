@@ -173,12 +173,12 @@ pub struct SupervisorConfig {
     /// capture service, which runs capture while this OR `--audio-capture`
     /// holds.
     pub led_audio_demand: Arc<AtomicBool>,
-    /// Review fixes C2 (R2): the `--audio-capture` flag. Without it,
-    /// captured audio exists only because LED sync asked for it and goes to
-    /// the LED worker ONLY — renderers receive no `audio_bands`, exactly as
-    /// before LED sync existed. With it, the per-wallpaper `audio` grant
-    /// and the generation gate decide renderer delivery as always.
-    pub audio_capture_flag: bool,
+    /// "The live wallpaper wants `audio_bands` now": the audio-response
+    /// setting is on and the promoted renderer is a web worker holding the
+    /// audio grant. Published every tick for the audio capture service
+    /// (`reasons`: `audio_response`). Scene workers capture on their own
+    /// (`--audio-response`) and never raise it.
+    pub renderer_audio_demand: Arc<AtomicBool>,
 }
 
 /// F3 detector launch parameters (see `occlusion.rs`).
@@ -792,6 +792,8 @@ enum ControlCommand {
     PermissionsList(mpsc::Sender<Result<BTreeMap<String, Grant>>>),
     AudioOutputGet(mpsc::Sender<Result<bool>>),
     AudioOutputSet(bool, mpsc::Sender<Result<bool>>),
+    AudioResponseGet(mpsc::Sender<Result<bool>>),
+    AudioResponseSet(bool, mpsc::Sender<Result<bool>>),
     PauseWhenCoveredGet(mpsc::Sender<Result<bool>>),
     PauseWhenCoveredSet(bool, mpsc::Sender<Result<bool>>),
     /// F3: the detector's (or a test's) verdict — every output covered.
@@ -917,6 +919,14 @@ impl SupervisorHandle {
 
     pub fn audio_output_set(&self, enabled: bool) -> Result<bool> {
         self.request_value(|reply| ControlCommand::AudioOutputSet(enabled, reply))
+    }
+
+    pub fn audio_response_get(&self) -> Result<bool> {
+        self.request_value(ControlCommand::AudioResponseGet)
+    }
+
+    pub fn audio_response_set(&self, enabled: bool) -> Result<bool> {
+        self.request_value(|reply| ControlCommand::AudioResponseSet(enabled, reply))
     }
 
     pub fn pause_when_covered_get(&self) -> Result<bool> {
@@ -1330,6 +1340,13 @@ impl SupervisorRuntime {
                     let result = self.set_audio_output(enabled);
                     let _ = reply.send(result);
                 }
+                Ok(ControlCommand::AudioResponseGet(reply)) => {
+                    let _ = reply.send(Ok(self.settings_store.audio_response()));
+                }
+                Ok(ControlCommand::AudioResponseSet(enabled, reply)) => {
+                    let result = self.set_audio_response(enabled);
+                    let _ = reply.send(result);
+                }
                 Ok(ControlCommand::PauseWhenCoveredGet(reply)) => {
                     let _ = reply.send(Ok(self.settings_store.pause_when_covered()));
                 }
@@ -1450,6 +1467,39 @@ impl SupervisorRuntime {
         Ok(self.settings_store.audio_output())
     }
 
+    /// Persists the audio-response switch. Web delivery follows it live
+    /// (the gate in `forward_audio_frame_from` and the capture demand both
+    /// re-read the store); a live scene worker is respawned, because its
+    /// own capture is decided in the spawn argv (`--audio-response`). A
+    /// respawn blocked by a pending display handoff is deferred — the
+    /// setting is already persisted and the next launch honors it.
+    fn set_audio_response(&mut self, enabled: bool) -> Result<bool> {
+        let changed = self.settings_store.set_audio_response(enabled)?;
+        if changed
+            && let Some(spec) = self.requested.clone()
+            && spec.kind == RendererKind::Scene
+            && self.grant_store.grant(&spec.wallpaper_id).audio
+            && !matches!(
+                self.phase,
+                WorkerPhase::Idle | WorkerPhase::Stopped | WorkerPhase::Quarantined
+            )
+            && let Err(error) = self.start_selected(spec, false)
+        {
+            eprintln!("event=settings.audio_response_respawn_deferred detail={error}");
+        }
+        Ok(self.settings_store.audio_response())
+    }
+
+    /// The live wallpaper is a web worker that may hear the system audio:
+    /// the daemon's capture has a renderer to feed.
+    fn renderer_audio_demand(&self) -> bool {
+        self.settings_store.audio_response()
+            && self.active.as_ref().is_some_and(|worker| {
+                worker.spec.kind == RendererKind::Web
+                    && self.grant_store.grant(&worker.spec.wallpaper_id).audio
+            })
+    }
+
     /// OpenRGB L3: persist first (the record only changes once the write
     /// succeeded), then apply live.
     fn set_led_settings(&mut self, patch: &LedPatch) -> Result<LedSettings> {
@@ -1533,6 +1583,9 @@ impl SupervisorRuntime {
         self.config
             .led_audio_demand
             .store(self.led.audio_demand(), Ordering::Release);
+        self.config
+            .renderer_audio_demand
+            .store(self.renderer_audio_demand(), Ordering::Release);
     }
 
     /// F3 policy switch: persists, starts/stops the detector, and applies
@@ -1762,6 +1815,18 @@ impl SupervisorRuntime {
             && !self.settings_store.audio_output()
         {
             command.arg("--mute");
+        }
+        // Audio response (scene kind): the worker captures the system
+        // audio itself, so the gate is the spawn argv — the global
+        // audio-response setting AND the wallpaper's audio grant, both
+        // re-read per spawn. Without the flag it never opens a capture
+        // stream. Web workers are fed `audio_bands` instead (same gates,
+        // applied per frame in `forward_audio_frame_from`).
+        if spec.kind == RendererKind::Scene
+            && self.settings_store.audio_response()
+            && self.grant_store.grant(&spec.wallpaper_id).audio
+        {
+            command.arg("--audio-response");
         }
         if let Some(content) = &spec.content {
             let path = match content {
@@ -2025,14 +2090,15 @@ impl SupervisorRuntime {
         // the system audio from untrusted wallpaper content; the LED worker
         // is daemon-owned code the user enabled.
         self.led.offer_audio(&bytes);
-        // Review fixes C2 (R2): without `--audio-capture`, the daemon's own
-        // capture runs only for LED sync. Its frames then reach renderers
-        // never — exactly what they received before LED sync existed (no
-        // capture at all) — so a wallpaper holding the audio grant does not
-        // start hearing the system because the user picked an LED mode.
-        // Not a grant drop: nothing is counted or logged per frame. Frames
-        // from any other `audio.forward` caller keep the old path.
-        if from_capture && !self.config.audio_capture_flag {
+        // The global audio-response setting sits above every grant: while
+        // it is off no renderer hears the system, whoever produced the
+        // frame (the daemon's capture may still run for LED sync). Not a
+        // grant drop: nothing is counted or logged per frame. This replaces
+        // the C2 (R2) rule that LED-only capture never reached renderers —
+        // audio response is on by default now (maintainer decision
+        // 2026-12-28), so a granted wallpaper is meant to hear it.
+        let _ = from_capture;
+        if !self.settings_store.audio_response() {
             return Ok(self.status());
         }
         let worker = self
@@ -3535,7 +3601,7 @@ mod tests {
             display_power_worker: None,
             led_worker: None,
             led_audio_demand: Default::default(),
-            audio_capture_flag: false,
+            renderer_audio_demand: Default::default(),
         }
         .validate()
         .unwrap()
@@ -4501,6 +4567,102 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Scene workers capture the system audio themselves, so the gate is
+    /// the spawn argv: `--audio-response` only while the global setting is
+    /// on AND the wallpaper holds the audio grant (the default). Video and
+    /// web spawns never carry it.
+    #[test]
+    fn audio_response_flag_follows_the_setting_and_the_grant_for_scene_spawns_only() {
+        let root = temporary_directory("audio-response-argv");
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("renderer");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/argv.txt\"\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = validated_config(&root);
+        config.renderer_paths = BTreeMap::from([
+            (RendererKind::Scene, script.clone()),
+            (RendererKind::Video, script.clone()),
+        ]);
+        let config = config.validate().unwrap();
+        let (store, state) = StateStore::open(root.join("state")).unwrap();
+        let mut runtime = SupervisorRuntime::new(
+            config,
+            store,
+            state,
+            GrantStore::open(&root.join("state")).unwrap(),
+            SettingsStore::open(&root.join("state")).unwrap(),
+        );
+        let spec = StartSpec {
+            wallpaper_id: "431960-123".into(),
+            content_hash: "abc123".into(),
+            width: 160,
+            height: 90,
+            fps: 30,
+            kind: RendererKind::Scene,
+            content: Some(ContentSpec::Scene {
+                path: script.clone(),
+            }),
+            test_fault: None,
+            stderr_lines: None,
+            scaling: ScalingMode::Aspect,
+            capability_limitations: Vec::new(),
+        };
+        let mut launch = 0_u32;
+        let mut spawn_argv = |runtime: &mut SupervisorRuntime, spec: StartSpec| {
+            launch += 1;
+            let mut worker = runtime.spawn_worker(spec).unwrap();
+            let path = root.join(format!("runtime/home-{launch}/argv.txt"));
+            let mut argv = None;
+            for _ in 0..200 {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    argv = Some(text);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = inspect_worker(&mut worker, &runtime.config);
+            argv.unwrap_or_else(|| panic!("no argv recorded at {}", path.display()))
+        };
+        // Defaults: setting on, grant on.
+        let argv = spawn_argv(&mut runtime, spec.clone());
+        assert!(argv.contains("--audio-response"), "default scene: {argv}");
+        // A video spawn never carries it.
+        let video = StartSpec {
+            kind: RendererKind::Video,
+            content: Some(ContentSpec::Video {
+                path: script.clone(),
+            }),
+            ..spec.clone()
+        };
+        let argv = spawn_argv(&mut runtime, video);
+        assert!(!argv.contains("--audio-response"), "video: {argv}");
+        // Setting off (per-spawn re-read).
+        runtime.settings_store.set_audio_response(false).unwrap();
+        let argv = spawn_argv(&mut runtime, spec.clone());
+        assert!(!argv.contains("--audio-response"), "setting off: {argv}");
+        // Setting on, grant revoked.
+        runtime.settings_store.set_audio_response(true).unwrap();
+        runtime
+            .grant_store
+            .set(
+                "431960-123",
+                GrantPatch {
+                    audio: Some(false),
+                    ..GrantPatch::default()
+                },
+            )
+            .unwrap();
+        let argv = spawn_argv(&mut runtime, spec);
+        assert!(!argv.contains("--audio-response"), "grant revoked: {argv}");
+        // No live web worker: the daemon's capture has no renderer to feed.
+        assert!(!runtime.renderer_audio_demand());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn audio_frames_drop_latest_wins_without_the_audio_grant_and_deliver_with_it() {
         use std::os::fd::OwnedFd;
@@ -4579,7 +4741,17 @@ mod tests {
             stderr_ring: StderrRing::default(),
         };
         runtime.active = Some(worker);
-        // No record yet: the defaults (audio off) gate delivery.
+        // Revoked: the grant gates delivery (the default is granted).
+        runtime
+            .grant_store
+            .set(
+                "431960-123",
+                GrantPatch {
+                    audio: Some(false),
+                    ..GrantPatch::default()
+                },
+            )
+            .unwrap();
         let frame = AudioFrame::new(1, vec![0.5; 16], vec![0.5; 16]).unwrap();
         let status = runtime.forward_audio_frame(1, frame.clone()).unwrap();
         assert_eq!(
@@ -5328,8 +5500,19 @@ mod tests {
         runtime.set_pause_when_covered(false).unwrap();
         runtime.sync_led();
 
-        // A wallpaper without the audio grant goes live.
+        // A wallpaper whose audio grant was revoked goes live.
         let home = promote_test_renderer(&mut runtime);
+        let live_id = runtime.active.as_ref().unwrap().spec.wallpaper_id.clone();
+        runtime
+            .grant_store
+            .set(
+                &live_id,
+                GrantPatch {
+                    audio: Some(false),
+                    ..GrantPatch::default()
+                },
+            )
+            .unwrap();
         runtime.sync_led();
         let generation = runtime.display_generation;
         assert_ne!(generation, 0);
@@ -5368,14 +5551,14 @@ mod tests {
         fs::remove_dir_all(root).ok();
     }
 
-    /// Review fixes C2 (R2): without `--audio-capture` the daemon's own
-    /// capture exists only for LED sync, so its frames reach the LED worker
-    /// and NO renderer — even a wallpaper holding the audio grant (before
-    /// LED sync, nothing was captured at all). With the flag, the granted
-    /// wallpaper receives them as always. Frames from any other
-    /// `audio.forward` caller keep the grant-gated path.
+    /// The global audio-response setting sits above every grant: while it
+    /// is off the daemon's capture (still running for LED sync) reaches the
+    /// LED worker and NO renderer — even a wallpaper holding the audio
+    /// grant, whoever produced the frame — and nothing counts as a grant
+    /// drop. Turned back on, the granted wallpaper receives the frames.
+    /// (Replaces the C2 R2 rule keyed on `--audio-capture`.)
     #[test]
-    fn led_only_capture_never_reaches_a_granted_wallpaper_without_the_flag() {
+    fn audio_response_setting_off_keeps_capture_from_a_granted_wallpaper() {
         use kwe_led_protocol::Control;
         let root = temporary_directory("led-capture-flag");
         let (mut runtime, led_worker) = led_runtime(
@@ -5383,7 +5566,7 @@ mod tests {
             "exec cat > \"$HOME/stdin.txt\"",
             &connected_recording_body(),
         );
-        assert!(!runtime.config.audio_capture_flag);
+        assert!(!runtime.set_audio_response(false).unwrap());
         for _ in 0..50 {
             runtime.sync_led();
             if runtime.led.running_pid().is_some() {
@@ -5417,7 +5600,7 @@ mod tests {
                 .count()
         };
 
-        // LED-only capture: the LED worker gets every frame, the granted
+        // Setting off: the LED worker gets every frame, the granted
         // renderer none, and nothing counts as a grant drop.
         let before = led_stdin(&led_worker, 1).len();
         for _ in 0..3 {
@@ -5438,20 +5621,19 @@ mod tests {
         assert_eq!(
             renderer_audio(&mut runtime),
             0,
-            "a granted wallpaper heard LED-only capture"
+            "a granted wallpaper heard the system with audio response off"
         );
-        // With --audio-capture the granted wallpaper receives them.
-        runtime.config.audio_capture_flag = true;
-        runtime
-            .forward_audio_frame_from(generation, frame.clone(), true)
-            .unwrap();
-        assert_eq!(renderer_audio(&mut runtime), 1, "flag: delivered");
-        // Another caller's frame (no flag) keeps the old grant-gated path.
-        runtime.config.audio_capture_flag = false;
+        // Another caller's frame is held back by the setting as well.
         runtime
             .forward_audio_frame_from(generation, frame.clone(), false)
             .unwrap();
-        assert_eq!(renderer_audio(&mut runtime), 2, "external producer");
+        assert_eq!(renderer_audio(&mut runtime), 0, "external producer");
+        // Setting on: the granted wallpaper receives the capture.
+        assert!(runtime.set_audio_response(true).unwrap());
+        runtime
+            .forward_audio_frame_from(generation, frame.clone(), true)
+            .unwrap();
+        assert_eq!(renderer_audio(&mut runtime), 1, "setting on: delivered");
         runtime.stop_all(false);
         runtime.led.finish_shutdown();
         fs::remove_dir_all(root).ok();

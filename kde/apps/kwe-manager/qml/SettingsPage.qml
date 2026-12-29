@@ -64,7 +64,24 @@ Kirigami.ScrollablePage {
 
         Controls.Label {
             Layout.fillWidth: true
-            text: qsTr("Applies to all wallpapers on all displays. Web wallpapers are always silent. This is separate from the per-wallpaper System audio permission, which lets audio-reactive wallpapers visualize what you are playing.")
+            text: qsTr("Applies to all wallpapers on all displays. Web wallpapers are always silent.")
+            wrapMode: Text.Wrap
+            opacity: 0.8
+        }
+
+        Controls.Switch {
+            text: qsTr("Audio-reactive wallpapers")
+            checked: settingsClient.audioResponse
+            enabled: settingsClient.loaded && !settingsClient.busy
+            Accessible.description: qsTr("Whether wallpapers may listen to the sound your computer is playing so they can move with it. Turning this off stops every wallpaper from hearing system audio.")
+            Controls.ToolTip.visible: hovered
+            Controls.ToolTip.text: Accessible.description
+            onToggled: settingsClient.setAudioResponse(checked)
+        }
+
+        Controls.Label {
+            Layout.fillWidth: true
+            text: qsTr("Lets wallpapers that support it visualize what you are playing. Only the sound your computer plays is used, never the microphone. On by default; a single wallpaper can be excluded with its audio permission on the wallpaper's detail page, which takes effect the next time that wallpaper starts.")
             wrapMode: Text.Wrap
             opacity: 0.8
         }

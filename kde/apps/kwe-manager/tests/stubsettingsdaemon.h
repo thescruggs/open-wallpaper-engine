@@ -34,6 +34,7 @@ public:
         return QJsonObject{{QStringLiteral("fps"), fps}, {QStringLiteral("scaling"), scaling}};
     }
     bool audioOutput = true;
+    bool audioResponse = true;
     bool pauseWhenCovered = false;
     bool pauseWhenDisplayOff = false;
     QJsonObject rendererDefaults;
@@ -47,6 +48,7 @@ private:
     QJsonObject record() const {
         return QJsonObject{
             {QStringLiteral("audio_output"), audioOutput},
+            {QStringLiteral("audio_response"), audioResponse},
             {QStringLiteral("pause_when_covered"), pauseWhenCovered},
             {QStringLiteral("pause_when_display_off"), pauseWhenDisplayOff},
             {QStringLiteral("renderer_defaults"), rendererDefaults},
@@ -56,6 +58,8 @@ private:
     void applyPatch(const QJsonObject &params) {
         if (params.contains(QStringLiteral("audio_output")))
             audioOutput = params.value(QStringLiteral("audio_output")).toBool();
+        if (params.contains(QStringLiteral("audio_response")))
+            audioResponse = params.value(QStringLiteral("audio_response")).toBool();
         if (params.contains(QStringLiteral("pause_when_covered")))
             pauseWhenCovered = params.value(QStringLiteral("pause_when_covered")).toBool();
         if (params.contains(QStringLiteral("pause_when_display_off")))

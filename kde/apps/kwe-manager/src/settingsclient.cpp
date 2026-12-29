@@ -49,6 +49,15 @@ void SettingsClient::setAudioOutput(bool enabled) {
                  QJsonObject{{QStringLiteral("audio_output"), enabled}}, true});
 }
 
+void SettingsClient::setAudioResponse(bool enabled) {
+    if (m_audioResponse != enabled || !m_loaded) {
+        m_audioResponse = enabled;
+        emit settingsChanged();
+    }
+    send(Pending{QStringLiteral("settings.set"),
+                 QJsonObject{{QStringLiteral("audio_response"), enabled}}, true});
+}
+
 void SettingsClient::setPauseWhenCovered(bool enabled) {
     if (m_pauseWhenCovered != enabled || !m_loaded) {
         m_pauseWhenCovered = enabled;
@@ -205,16 +214,20 @@ void SettingsClient::consumeResponse() {
 void SettingsClient::applyResult(const QJsonObject &result) {
     const bool enabled =
         result.value(QStringLiteral("audio_output")).toBool(m_audioOutput);
+    const bool response =
+        result.value(QStringLiteral("audio_response")).toBool(m_audioResponse);
     const bool pause =
         result.value(QStringLiteral("pause_when_covered")).toBool(m_pauseWhenCovered);
     const bool pauseDisplayOff = result.value(QStringLiteral("pause_when_display_off"))
                                      .toBool(m_pauseWhenDisplayOff);
     const bool rendererChanged =
         applyRendererDefaults(result.value(QStringLiteral("renderer_defaults")).toObject());
-    const bool changed = !m_loaded || enabled != m_audioOutput || pause != m_pauseWhenCovered ||
+    const bool changed = !m_loaded || enabled != m_audioOutput ||
+                         response != m_audioResponse || pause != m_pauseWhenCovered ||
                          pauseDisplayOff != m_pauseWhenDisplayOff || rendererChanged;
     m_loaded = true;
     m_audioOutput = enabled;
+    m_audioResponse = response;
     m_pauseWhenCovered = pause;
     m_pauseWhenDisplayOff = pauseDisplayOff;
     if (changed)

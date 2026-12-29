@@ -162,6 +162,7 @@ parser.add_argument("--height", type=int, default=180)
 parser.add_argument("--fps", type=int, default=30)
 parser.add_argument("--scaling", default="aspect")
 parser.add_argument("--content")
+parser.add_argument("--audio-response", action="store_true")
 args = parser.parse_args()
 
 width = args.width

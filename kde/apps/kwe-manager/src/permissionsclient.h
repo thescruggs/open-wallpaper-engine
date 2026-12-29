@@ -18,7 +18,7 @@
 // retry with backoff like PlaylistClient so a toggle survives a daemon
 // restart. Grant state lives in the daemon's permissions-v1.json; this
 // client mirrors only the effective records it has read, and the daemon's
-// defaults (network off, audio off, pointer on) are the effective state for
+// defaults (network off, audio on, pointer on) are the effective state for
 // every wallpaper without a record.
 class PermissionsClient final : public QObject {
     Q_OBJECT
