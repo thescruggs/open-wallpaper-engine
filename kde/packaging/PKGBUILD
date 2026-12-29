@@ -29,7 +29,7 @@ install=kde-wallpaper-engine.install
 
 pkgname=kde-wallpaper-engine
 pkgver=0.2.0.alpha.1
-pkgrel=28
+pkgrel=29
 pkgdesc="Experimental Plasma 6 app to browse, install, and safely run Wallpaper Engine Workshop wallpapers via a supervised renderer daemon rendering through open-wallpaper-engine"
 arch=('x86_64')
 url="https://github.com/thescruggs/open-wallpaper-engine"
@@ -65,6 +65,9 @@ depends=(
     'freetype2'
     'fontconfig'
     'libpipewire'
+    # kwe-capture-worker (game mode) links libwayland-client and
+    # libpipewire to read KWin's screencast feed.
+    'wayland'
     # CEF (kwe-web-renderer) runtime libraries.
     'nss'
     'nspr'
@@ -77,6 +80,8 @@ depends=(
 )
 makedepends=(
     'rust'
+    # kwe-capture-worker: xdg-output protocol XML for wayland-scanner.
+    'wayland-protocols'
     'cmake'
     'ninja'
     'git'
