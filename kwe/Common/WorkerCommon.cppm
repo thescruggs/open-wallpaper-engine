@@ -49,10 +49,11 @@ struct WorkerArgs {
     // Scene: the engine's sound manager is muted. Web: accepted for argv
     // compatibility (web audio output is already always off).
     bool mute { false };
-    // Scene kind only: the wallpaper may hear the system audio (global
-    // audio-response setting AND the wallpaper's audio grant, both decided
-    // by the daemon at spawn). Without it the worker never opens a capture
-    // stream and the scene's audio buffers stay silent.
+    // The wallpaper may hear the system audio (global audio-response
+    // setting AND the wallpaper's audio grant, both decided by the daemon
+    // at spawn). Without it the worker never opens a capture stream: a
+    // scene's audio buffers stay silent and a web page's audio listener is
+    // never called.
     bool audio_response { false };
     // Scene kind only.
     std::string assets_dir;
@@ -156,7 +157,7 @@ inline std::optional<WorkerArgs> ParseWorkerArgs(int argc, char** argv, bool web
             if (! take_string(args.content)) return std::nullopt;
         } else if (flag == "--mute") {
             args.mute = true;
-        } else if (! web && flag == "--audio-response") {
+        } else if (flag == "--audio-response") {
             args.audio_response = true;
         } else if (! web && flag == "--assets-dir") {
             if (! take_string(args.assets_dir)) return std::nullopt;

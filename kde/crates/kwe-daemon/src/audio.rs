@@ -69,17 +69,11 @@ pub struct AudioCaptureConfig {
     /// LED sync demands capture right now (`LedManager::audio_demand`,
     /// written by the supervisor every tick, read here every `WORKER_TICK`).
     pub led_demand: Arc<AtomicBool>,
-    /// The live wallpaper wants `audio_bands` right now (audio-response
-    /// setting on, a promoted web renderer holding the audio grant),
-    /// written by the supervisor every tick. Scene workers capture on their
-    /// own and never raise this.
-    pub renderer_demand: Arc<AtomicBool>,
 }
 
 /// `audio.status` `reasons` entries.
 pub const REASON_FLAG: &str = "audio_capture_flag";
 pub const REASON_LED: &str = "led_sync";
-pub const REASON_RENDERER: &str = "audio_response";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioCaptureStatus {
@@ -90,9 +84,7 @@ pub struct AudioCaptureStatus {
     pub active: bool,
     /// Why capture is wanted: `audio_capture_flag` (`--audio-capture`),
     /// `led_sync` (LED sync demands it: audio mode, connected to OpenRGB,
-    /// not paused — or within the 10 s hold after that ended),
-    /// `audio_response` (the live web wallpaper may hear the system: the
-    /// audio-response setting is on and it holds the audio grant). Empty =
+    /// not paused — or within the 10 s hold after that ended). Empty =
     /// capture off.
     pub reasons: Vec<&'static str>,
     pub pid: Option<u32>,
@@ -190,12 +182,10 @@ impl Runtime {
         }
     }
 
-    /// Capture is wanted: the flag, LED sync's live demand, or the live
-    /// wallpaper's.
+    /// Capture is wanted: the flag, or LED sync's live demand. (Scene and
+    /// web workers capture on their own under `--audio-response`.)
     fn wanted(&self) -> bool {
-        self.config.enabled
-            || self.config.led_demand.load(Ordering::Acquire)
-            || self.config.renderer_demand.load(Ordering::Acquire)
+        self.config.enabled || self.config.led_demand.load(Ordering::Acquire)
     }
 
     fn reasons(&self) -> Vec<&'static str> {
@@ -205,9 +195,6 @@ impl Runtime {
         }
         if self.config.led_demand.load(Ordering::Acquire) {
             reasons.push(REASON_LED);
-        }
-        if self.config.renderer_demand.load(Ordering::Acquire) {
-            reasons.push(REASON_RENDERER);
         }
         reasons
     }
@@ -456,7 +443,6 @@ mod tests {
             socket: PathBuf::from("/nonexistent/kwe.sock"),
             capture_node: None,
             led_demand: Arc::new(AtomicBool::new(false)),
-            renderer_demand: Arc::new(AtomicBool::new(false)),
         };
         let service = AudioCaptureService::start(config).unwrap();
         let handle = service.handle();
@@ -488,7 +474,6 @@ mod tests {
             socket: PathBuf::from("/nonexistent/kwe.sock"),
             capture_node: None,
             led_demand: Arc::new(AtomicBool::new(false)),
-            renderer_demand: Arc::new(AtomicBool::new(false)),
         };
         let service = AudioCaptureService::start(config).unwrap();
         let worker_pid = service.worker_pid();
@@ -517,7 +502,6 @@ mod tests {
             socket: PathBuf::from("/nonexistent/kwe.sock"),
             capture_node: None,
             led_demand: Arc::new(AtomicBool::new(false)),
-            renderer_demand: Arc::new(AtomicBool::new(false)),
         };
         let service = AudioCaptureService::start(config).unwrap();
         let status = service.handle().status().unwrap();
@@ -599,7 +583,6 @@ mod tests {
             socket: PathBuf::from("/nonexistent/kwe.sock"),
             capture_node: None,
             led_demand: demand.clone(),
-            renderer_demand: Arc::new(AtomicBool::new(false)),
         })
         .unwrap();
         let handle = service.handle();
@@ -639,7 +622,6 @@ mod tests {
             socket: PathBuf::from("/nonexistent/kwe.sock"),
             capture_node: None,
             led_demand: demand.clone(),
-            renderer_demand: Arc::new(AtomicBool::new(false)),
         })
         .unwrap();
         let handle = service.handle();

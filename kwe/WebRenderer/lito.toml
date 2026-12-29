@@ -37,3 +37,11 @@ visibility = "private"
 [dependencies.rstd-log]
 workspace = true
 visibility = "private"
+
+[dependencies.owe-audio]
+workspace = true
+visibility = "private"
+
+[dependencies.wavsen]
+workspace = true
+visibility = "private"

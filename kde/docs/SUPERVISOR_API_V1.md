@@ -232,13 +232,15 @@ future stricter modes and is not enforced yet.
   active worker's wallpaper without the audio grant are dropped silently
   (latest-wins, bounded-rate logging) and counted in `audio_grant_dropped`
   (see Status). Granting audio resumes delivery immediately; no worker
-  restart is needed. That is the **web** path. A **scene** worker captures
-  the system audio itself (the engine consumes PCM windows, not analysed
-  bands), so its gate is the spawn argv: `--audio-response` is passed only
-  while the global `audio_response` setting is on AND the wallpaper holds
-  the audio grant; a grant change reaches a scene at its next launch. The
-  global `audio_response` setting (below) sits above the grant for both
-  kinds.
+  restart is needed. That gate covers the `audio_bands` wire only, which
+  the OWE scene and web workers ignore: both capture the system audio
+  themselves and analyse it with the engine's response analysis (the
+  daemon's bands are coarse levels meant for LED sync, far below the 0..1
+  range Wallpaper Engine content compares against). Their gate is the
+  spawn argv: `--audio-response` is passed only while the global
+  `audio_response` setting is on AND the wallpaper holds the audio grant; a
+  grant change reaches the wallpaper at its next launch. The global
+  `audio_response` setting (below) sits above the grant.
 - **Pointer**: pass-through stays enabled by default; the pointer grant is
   reserved for future stricter modes and is not enforced yet.
 
@@ -308,22 +310,22 @@ is immediate; a respawn blocked by a pending display handoff is deferred
 `audio_response` (default on) is the global switch for audio-reactive
 wallpapers. While it is on:
 
-- a **scene** spawn carries `--audio-response` when the wallpaper holds the
-  audio grant; the worker then opens one PipeWire capture stream on the
-  default sink's monitor, only while the loaded scene binds an audio input
-  and rendering is not paused, and feeds the engine PCM windows
-  (`event=renderer.audio_capture state=started|stopped|unavailable`);
-- a live **web** worker holding the audio grant raises the daemon's capture
-  demand (`audio.status` reason `audio_response`) and receives the capture
-  worker's `audio_bands`.
+- a **scene** or **web** spawn carries `--audio-response` when the
+  wallpaper holds the audio grant; the worker then opens one PipeWire
+  capture stream on the default sink's monitor, only while the content
+  listens (a scene that binds an audio input; a page with a registered
+  `wallpaperRegisterAudioListener` callback) and rendering is not paused
+  (`event=renderer.audio_capture state=started|stopped|unavailable`). A
+  scene feeds the engine PCM windows; a web worker runs the same response
+  analysis and calls the page's listener with 64 left + 64 right values at
+  most every 33 ms.
 
-While it is off no renderer hears the system audio: scene spawns omit the
-flag, `audio.forward` frames stop after the LED tee (not counted as grant
-drops), and the web demand falls. A `settings.set` that changes the value
-respawns a live granted scene worker through the normal
+While it is off no renderer hears the system audio: scene and web spawns
+omit the flag and `audio.forward` frames stop after the LED tee (not
+counted as grant drops). A `settings.set` that changes the value respawns a
+live granted scene or web worker through the normal
 candidate/canary/handoff lifecycle (deferred behind a pending display
-handoff: `settings.audio_response_respawn_deferred`); the web path follows
-live.
+handoff: `settings.audio_response_respawn_deferred`).
 
 ### Pause when covered *(F3)*
 
@@ -744,10 +746,9 @@ daemon's lifetime with a one-time log), and it inherits the daemon environment
 because PipeWire capture needs the session's `XDG_RUNTIME_DIR`.
 
 **When capture runs (review fixes B, narrowed in C2 / R1).** The worker
-runs while `--audio-capture` was passed, LED sync demands audio, OR the live
-wallpaper does (`audio_response` setting on and the promoted renderer is a
-**web** worker holding the audio grant; published every supervisor tick,
-no hold — scene workers capture on their own and never raise it). LED sync
+runs while `--audio-capture` was passed OR LED sync demands audio (scene
+and web workers capture on their own under `--audio-response` and never
+start it). LED sync
 demands audio while ALL of: `led.enabled` on; a usable LED worker (not
 `--no-led-worker`, not `not_installed`/`not_executable`/out of restarts);
 mode `spectrum` or `ambient+pulse`; the LED worker reports a reachable
@@ -769,7 +770,7 @@ the opt-in. The restart budget applies whatever the reason; once exhausted,
 capture stays off for the daemon's lifetime.
 
 Capture is on while any reason holds; `reasons` lists them in the order
-`audio_capture_flag`, `led_sync`, `audio_response`. The LED worker receives
+`audio_capture_flag`, `led_sync`. The LED worker receives
 every capture frame that passes the generation gate (generation 0 while no
 renderer was ever promoted; used only in an audio mode). Renderers receive
 frames only while the `audio_response` setting is on and the live
@@ -786,8 +787,7 @@ external producer).
 `enabled` mirrors the `--audio-capture` flag (unchanged meaning); `active`
 (additive) is "capture is wanted now" and `reasons` (additive) says why —
 `audio_capture_flag`, `led_sync` (LED sync demands it, including the 10 s
-hold after it stopped needing it), `audio_response` (the live web wallpaper
-may hear the system), or empty when capture is off; `pid` is the
+hold after it stopped needing it), or empty when capture is off; `pid` is the
 live worker (or `null`); `restarts` counts bounded respawns;
 `disabled_reason` is `"too_many_restarts"` once the budget is exhausted.
 

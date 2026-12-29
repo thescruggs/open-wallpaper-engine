@@ -173,12 +173,6 @@ pub struct SupervisorConfig {
     /// capture service, which runs capture while this OR `--audio-capture`
     /// holds.
     pub led_audio_demand: Arc<AtomicBool>,
-    /// "The live wallpaper wants `audio_bands` now": the audio-response
-    /// setting is on and the promoted renderer is a web worker holding the
-    /// audio grant. Published every tick for the audio capture service
-    /// (`reasons`: `audio_response`). Scene workers capture on their own
-    /// (`--audio-response`) and never raise it.
-    pub renderer_audio_demand: Arc<AtomicBool>,
 }
 
 /// F3 detector launch parameters (see `occlusion.rs`).
@@ -1467,17 +1461,16 @@ impl SupervisorRuntime {
         Ok(self.settings_store.audio_output())
     }
 
-    /// Persists the audio-response switch. Web delivery follows it live
-    /// (the gate in `forward_audio_frame_from` and the capture demand both
-    /// re-read the store); a live scene worker is respawned, because its
-    /// own capture is decided in the spawn argv (`--audio-response`). A
+    /// Persists the audio-response switch. A live scene or web worker is
+    /// respawned, because its own capture is decided in the spawn argv
+    /// (`--audio-response`). A
     /// respawn blocked by a pending display handoff is deferred — the
     /// setting is already persisted and the next launch honors it.
     fn set_audio_response(&mut self, enabled: bool) -> Result<bool> {
         let changed = self.settings_store.set_audio_response(enabled)?;
         if changed
             && let Some(spec) = self.requested.clone()
-            && spec.kind == RendererKind::Scene
+            && matches!(spec.kind, RendererKind::Scene | RendererKind::Web)
             && self.grant_store.grant(&spec.wallpaper_id).audio
             && !matches!(
                 self.phase,
@@ -1488,16 +1481,6 @@ impl SupervisorRuntime {
             eprintln!("event=settings.audio_response_respawn_deferred detail={error}");
         }
         Ok(self.settings_store.audio_response())
-    }
-
-    /// The live wallpaper is a web worker that may hear the system audio:
-    /// the daemon's capture has a renderer to feed.
-    fn renderer_audio_demand(&self) -> bool {
-        self.settings_store.audio_response()
-            && self.active.as_ref().is_some_and(|worker| {
-                worker.spec.kind == RendererKind::Web
-                    && self.grant_store.grant(&worker.spec.wallpaper_id).audio
-            })
     }
 
     /// OpenRGB L3: persist first (the record only changes once the write
@@ -1583,9 +1566,6 @@ impl SupervisorRuntime {
         self.config
             .led_audio_demand
             .store(self.led.audio_demand(), Ordering::Release);
-        self.config
-            .renderer_audio_demand
-            .store(self.renderer_audio_demand(), Ordering::Release);
     }
 
     /// F3 policy switch: persists, starts/stops the detector, and applies
@@ -1816,13 +1796,14 @@ impl SupervisorRuntime {
         {
             command.arg("--mute");
         }
-        // Audio response (scene kind): the worker captures the system
-        // audio itself, so the gate is the spawn argv — the global
+        // Audio response (scene and web kinds): the worker captures the
+        // system audio itself and analyses it with the engine's response
+        // analysis, so the gate is the spawn argv — the global
         // audio-response setting AND the wallpaper's audio grant, both
         // re-read per spawn. Without the flag it never opens a capture
-        // stream. Web workers are fed `audio_bands` instead (same gates,
-        // applied per frame in `forward_audio_frame_from`).
-        if spec.kind == RendererKind::Scene
+        // stream. (The daemon's `audio_bands` are coarse levels for LED
+        // sync; the OWE workers ignore them.)
+        if matches!(spec.kind, RendererKind::Scene | RendererKind::Web)
             && self.settings_store.audio_response()
             && self.grant_store.grant(&spec.wallpaper_id).audio
         {
@@ -3601,7 +3582,6 @@ mod tests {
             display_power_worker: None,
             led_worker: None,
             led_audio_demand: Default::default(),
-            renderer_audio_demand: Default::default(),
         }
         .validate()
         .unwrap()
@@ -4567,12 +4547,12 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Scene workers capture the system audio themselves, so the gate is
-    /// the spawn argv: `--audio-response` only while the global setting is
-    /// on AND the wallpaper holds the audio grant (the default). Video and
-    /// web spawns never carry it.
+    /// Scene and web workers capture the system audio themselves, so the
+    /// gate is the spawn argv: `--audio-response` only while the global
+    /// setting is on AND the wallpaper holds the audio grant (the default).
+    /// Video spawns never carry it.
     #[test]
-    fn audio_response_flag_follows_the_setting_and_the_grant_for_scene_spawns_only() {
+    fn audio_response_flag_follows_the_setting_and_the_grant_for_scene_and_web_spawns() {
         let root = temporary_directory("audio-response-argv");
         fs::create_dir_all(&root).unwrap();
         let script = root.join("renderer");
@@ -4585,6 +4565,7 @@ mod tests {
         let mut config = validated_config(&root);
         config.renderer_paths = BTreeMap::from([
             (RendererKind::Scene, script.clone()),
+            (RendererKind::Web, script.clone()),
             (RendererKind::Video, script.clone()),
         ]);
         let config = config.validate().unwrap();
@@ -4640,10 +4621,23 @@ mod tests {
         };
         let argv = spawn_argv(&mut runtime, video);
         assert!(!argv.contains("--audio-response"), "video: {argv}");
+        // A web spawn carries it under the same gates.
+        let web = StartSpec {
+            kind: RendererKind::Web,
+            content: Some(ContentSpec::Web { root: root.clone() }),
+            ..spec.clone()
+        };
+        let argv = spawn_argv(&mut runtime, web.clone());
+        assert!(argv.contains("--audio-response"), "default web: {argv}");
         // Setting off (per-spawn re-read).
         runtime.settings_store.set_audio_response(false).unwrap();
         let argv = spawn_argv(&mut runtime, spec.clone());
         assert!(!argv.contains("--audio-response"), "setting off: {argv}");
+        let argv = spawn_argv(&mut runtime, web);
+        assert!(
+            !argv.contains("--audio-response"),
+            "setting off, web: {argv}"
+        );
         // Setting on, grant revoked.
         runtime.settings_store.set_audio_response(true).unwrap();
         runtime
@@ -4658,8 +4652,6 @@ mod tests {
             .unwrap();
         let argv = spawn_argv(&mut runtime, spec);
         assert!(!argv.contains("--audio-response"), "grant revoked: {argv}");
-        // No live web worker: the daemon's capture has no renderer to feed.
-        assert!(!runtime.renderer_audio_demand());
         fs::remove_dir_all(root).unwrap();
     }
 

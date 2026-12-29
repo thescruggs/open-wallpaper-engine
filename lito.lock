@@ -50,12 +50,14 @@ dependencies = [
 name = "owe-kwe-web-renderer"
 version = "0.2.8"
 dependencies = [
+  "owe-audio",
   "owe-core",
   "owe-kwe-common",
   "owe-web",
   "rstd-cppstd",
   "rstd-log",
   "rstd-std",
+  "wavsen",
 ]
 
 [[packages]]

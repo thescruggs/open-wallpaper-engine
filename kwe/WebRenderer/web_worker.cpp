@@ -27,6 +27,7 @@
 #include <sched.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -43,6 +44,8 @@ import rstd;
 import rstd.cppstd;
 import rstd.log;
 import weweb;
+import wavsen.audio;
+import owe.audio_response;
 import kwe.frame_protocol;
 import kwe.input_wire;
 import kwe.worker_common;
@@ -333,8 +336,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "event=renderer.web.cef_resources dir=%s no_zygote=%d\n",
                  init.resources_dir.c_str(), int(init.no_zygote));
     init.cache_dir = cache_dir();
-    // KWE policy: wallpaper audio output stays off (the daemon's audio
-    // grant gates the analyzed-band delivery below, not output).
+    // KWE policy: wallpaper audio output stays off (audio RESPONSE is a
+    // separate path, gated by --audio-response below).
     init.enable_audio           = false;
     init.shared_texture_enabled = false;
     if (! host.Init(init)) {
@@ -385,18 +388,71 @@ int main(int argc, char** argv) {
         }
         }
     };
-    callbacks.on_audio_bands = [&host](const std::vector<float>& left,
-                                       const std::vector<float>& right) {
-        // Wallpaper Engine's web audio listener API expects 128 samples:
-        // 64 per channel. Narrower daemon frames spread across the range.
-        std::vector<float> response(128, 0.0f);
-        const size_t       bands = left.size();
-        for (size_t index = 0; index < 64; ++index) {
-            const size_t source = index * bands / 64;
-            response[index]      = left[source];
-            response[index + 64] = right[source];
+    // Audio response. The daemon's audio_bands lines are ignored: they are
+    // coarse time-domain levels far below the 0..1 range Wallpaper Engine
+    // pages compare against (a page with a 0.5 threshold never fired). With
+    // --audio-response (daemon: global setting AND the wallpaper's audio
+    // grant) this worker captures the default sink's monitor itself, only
+    // while the page has an audio listener registered and rendering is not
+    // paused, analyses each PCM window with the engine's response analysis
+    // (the same one scenes use) and calls the listener with 64 left + 64
+    // right values, at most every 33 ms.
+    std::atomic<bool> audio_demand { false };
+    host.SetAudioResponseDemandCallback([&audio_demand](bool active) {
+        audio_demand.store(active, std::memory_order_release);
+    });
+    wavsen::audio::AudioCapture audio_capture;
+    owe::audio::ResponseEngine  audio_response;
+    auto                        next_audio_update = std::chrono::steady_clock::now();
+    auto                        next_audio_open   = std::chrono::steady_clock::now();
+    bool                        audio_open_logged = false;
+    auto                        update_audio      = [&](bool wanted) {
+        if (! args.audio_response) return;
+        if (! wanted || ! audio_demand.load(std::memory_order_acquire)) {
+            if (audio_capture.is_inited()) {
+                audio_capture.uninit();
+                audio_response.end();
+                std::fprintf(stderr, "event=renderer.audio_capture state=stopped\n");
+            }
+            return;
         }
-        host.PushAudioData(response.data(), response.size());
+        const auto now = std::chrono::steady_clock::now();
+        if (! audio_capture.is_inited()) {
+            if (now < next_audio_open) return;
+            next_audio_open = now + std::chrono::seconds(5);
+            if (! audio_capture.init()) {
+                if (! audio_open_logged) {
+                    std::fprintf(stderr, "event=renderer.audio_capture state=unavailable\n");
+                    audio_open_logged = true;
+                }
+                return;
+            }
+            audio_open_logged = false;
+            std::fprintf(stderr, "event=renderer.audio_capture state=started\n");
+        }
+        if (now < next_audio_update) return;
+        next_audio_update = now + std::chrono::milliseconds(33);
+        wavsen::audio::AudioPcmWindow source {};
+        if (! audio_capture.snapshot(source)) return;
+        owe::audio::PcmWindow window {};
+        window.generation       = source.generation;
+        window.sequence         = source.sequence;
+        window.captured_at_ns   = source.captured_at_ns;
+        window.end_sample_frame = source.end_sample_frame;
+        window.sample_rate_hz   = source.sample_rate_hz;
+        window.channels         = source.channels;
+        window.frames           = source.frames;
+        for (rstd::size_t index = 0; index < owe::audio::kSampleCount; ++index) {
+            window.samples[rstd::usize(index)] = source.samples[rstd::usize(index)].to_primitive();
+        }
+        owe::audio::ResponseFrame response {};
+        if (! audio_response.analyze(window, response)) return;
+        float values[owe::audio::kResponseBins * 2];
+        for (rstd::size_t index = 0; index < owe::audio::kResponseBins; ++index) {
+            values[index]                             = response.left[rstd::usize(index)];
+            values[index + owe::audio::kResponseBins] = response.right[rstd::usize(index)];
+        }
+        host.PushAudioData(values, owe::audio::kResponseBins * 2);
     };
 
     // F3: a paused page is hidden from CEF's point of view (WasHidden stops
@@ -429,6 +485,7 @@ int main(int argc, char** argv) {
         }
         kwe::ApplyPublishFaults(args, published, writer);
         input.Poll(callbacks);
+        update_audio(! render_paused);
 
         host.Pump();
         if (render_paused) {

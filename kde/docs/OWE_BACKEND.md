@@ -85,9 +85,15 @@ that the daemon and display client keep using.
   calls `unshare(CLONE_NEWUSER|CLONE_NEWNET)` before CEF initialises, so
   every CEF subprocess inherits an empty network namespace. Failure to
   isolate exits 73 (fail closed).
-- Audio output stays disabled (CEF muted); the daemon's `audio_bands`
-  stream (gated by the global `audio_response` setting and the wallpaper's
-  audio grant; a live granted web worker is itself a capture reason) feeds the page's `wallpaperRegisterAudioListener`
+- Audio output stays disabled (CEF muted). Audio response: with
+  `--audio-response` the worker captures the default sink's monitor itself
+  while the page has an audio listener registered and rendering is not
+  paused, and runs `owe::audio::ResponseEngine` on each PCM window (the
+  capture works inside the worker's user/network namespace: PipeWire is a
+  path socket under `XDG_RUNTIME_DIR`). The daemon's `audio_bands` lines
+  are ignored — they are coarse time-domain levels (each at most 1/bands),
+  so a page comparing against Wallpaper Engine's 0..1 range never fired.
+  The result feeds the page's `wallpaperRegisterAudioListener`
   API through `PushAudioData` (64+64 bands).
 - Liveness: the worker kicks `Invalidate()` every tick, making paint
   recency a valid heartbeat; a paint gap over

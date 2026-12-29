@@ -468,9 +468,6 @@ fn main() -> Result<()> {
     // paused, debounced); the audio capture service runs capture while it
     // OR --audio-capture holds.
     let led_audio_demand = Arc::new(AtomicBool::new(false));
-    // Likewise "the live web wallpaper may hear the system audio" (the
-    // audio-response setting plus its audio grant).
-    let renderer_audio_demand = Arc::new(AtomicBool::new(false));
     let supervisor_service = SupervisorService::start(SupervisorConfig {
         renderer_paths,
         runtime_dir: renderer_runtime_dir,
@@ -527,7 +524,6 @@ fn main() -> Result<()> {
                 })
         },
         led_audio_demand: led_audio_demand.clone(),
-        renderer_audio_demand: renderer_audio_demand.clone(),
     })?;
     let supervisor = supervisor_service.handle();
     let workshop_cache = Arc::new(std::sync::Mutex::new(WorkshopCache::open(
@@ -598,10 +594,11 @@ fn main() -> Result<()> {
     });
     let playlist = playlist_service.handle();
     // The audio capture service always runs so `audio.status` stays
-    // answerable; it captures while --audio-capture was passed, LED sync
-    // demands it, OR the live web wallpaper may hear the system
-    // (`reasons`), and is idle otherwise. Renderer delivery is gated by the
-    // audio-response setting and the per-wallpaper audio grant.
+    // answerable; it captures while --audio-capture was passed OR LED sync
+    // demands it (`reasons`), and is idle otherwise. Scene and web workers
+    // capture on their own (`--audio-response`); `audio_bands` delivery to
+    // any other renderer is gated by the audio-response setting and the
+    // per-wallpaper audio grant.
     let audio_worker_path = match arguments.audio_worker {
         Some(path) => path,
         None => default_audio_worker_path()?,
@@ -612,7 +609,6 @@ fn main() -> Result<()> {
         socket: socket.clone(),
         capture_node: arguments.audio_capture_node,
         led_demand: led_audio_demand,
-        renderer_demand: renderer_audio_demand,
     })?;
     let audio = audio_service.handle();
     let worker_pid = audio_service.worker_pid();
@@ -2379,7 +2375,6 @@ mod tests {
             display_power_worker: None,
             led_worker,
             led_audio_demand: Default::default(),
-            renderer_audio_demand: Default::default(),
         })
         .unwrap()
     }
@@ -3936,7 +3931,6 @@ mod tests {
             socket: PathBuf::from("/nonexistent/kwe.sock"),
             capture_node: None,
             led_demand: Default::default(),
-            renderer_demand: Default::default(),
         })
         .unwrap();
         let handle = service.handle();
@@ -4144,7 +4138,6 @@ with open(args.output, "wb") as frame:
             display_power_worker: None,
             led_worker: None,
             led_audio_demand: Default::default(),
-            renderer_audio_demand: Default::default(),
         }
     }
 
@@ -5636,7 +5629,6 @@ args = parser.parse_args()
             display_power_worker: None,
             led_worker: None,
             led_audio_demand: Default::default(),
-            renderer_audio_demand: Default::default(),
         })
         .unwrap();
         let supervisor = supervisor_service.handle();
