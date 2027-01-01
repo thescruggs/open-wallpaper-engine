@@ -2586,7 +2586,7 @@ mod tests {
         assert!(ok, "{result}");
         assert_eq!(
             result["led"],
-            json!({"enabled":true,"mode":"ambient","brightness":100,"rate_hz":10,"disabled_devices":[],"off_when_display_off":true,"game_mode":false,"white":false,"white_devices":[]})
+            json!({"enabled":true,"mode":"ambient","brightness":100,"rate_hz":10,"disabled_devices":[],"off_when_display_off":true,"game_mode":false,"white":false,"white_devices":[],"white_temperature":6500,"full_brightness":false})
         );
         let (ok, result) = process_with_supervisor(
             r#"{"version":1,"method":"settings.set","params":{"led":{"mode":"ambient+pulse","brightness":40,"disabled_devices":["ffffffffffffffff","0123456789abcdef"]}}}"#,
@@ -2622,6 +2622,14 @@ mod tests {
             json!(["0123456789abcdef", "ffffffffffffffff"])
         );
         assert_eq!(result["led"]["brightness"], 40);
+        let (ok, result) = process_with_supervisor(
+            r#"{"version":1,"method":"settings.set","params":{"led":{"full_brightness":true,"white_temperature":2700}}}"#,
+            &handle,
+        );
+        assert!(ok, "{result}");
+        assert_eq!(result["led"]["full_brightness"], true);
+        assert_eq!(result["led"]["white"], false, "one light mode at a time");
+        assert_eq!(result["led"]["white_temperature"], 2700);
         // A bad LED value rejects the whole request: audio_output in the
         // same request must not be applied.
         for bad in [
@@ -2631,6 +2639,8 @@ mod tests {
             r#"{"version":1,"method":"settings.set","params":{"audio_output":false,"led":{"disabled_devices":["XYZ"]}}}"#,
             r#"{"version":1,"method":"settings.set","params":{"audio_output":false,"led":{"white_devices":["XYZ"]}}}"#,
             r#"{"version":1,"method":"settings.set","params":{"audio_output":false,"led":{"white":"on"}}}"#,
+            r#"{"version":1,"method":"settings.set","params":{"audio_output":false,"led":{"white_temperature":1000}}}"#,
+            r#"{"version":1,"method":"settings.set","params":{"audio_output":false,"led":{"white":true,"full_brightness":true}}}"#,
             r#"{"version":1,"method":"settings.set","params":{"audio_output":false,"led":{"bogus":1}}}"#,
             r#"{"version":1,"method":"settings.set","params":{"led":{}}}"#,
         ] {

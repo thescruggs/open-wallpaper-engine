@@ -1,0 +1,7 @@
+module org.kde.kwe
+CatalogClient 1.0 CatalogClient.qml
+DaemonActivator 1.0 DaemonActivator.qml
+PackageInstaller 1.0 PackageInstaller.qml
+ApplyClient 1.0 ../../../../stubs/org/kde/kwe/ApplyClient.qml
+WorkshopClient 1.0 ../../../../stubs/org/kde/kwe/WorkshopClient.qml
+singleton WallpaperSelection 1.0 ../../../../../../qml/WallpaperSelection.qml

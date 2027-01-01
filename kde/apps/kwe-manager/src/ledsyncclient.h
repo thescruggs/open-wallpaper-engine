@@ -100,6 +100,11 @@ class LedSyncClient final : public QObject {
     // status poll picks that up. A disabled device is never touched.
     Q_PROPERTY(bool whiteLight READ whiteLight WRITE setWhiteLight NOTIFY settingsChanged)
     Q_PROPERTY(QStringList whiteDevices READ whiteDevices NOTIFY settingsChanged)
+    // Colour temperature of the white light in kelvin.
+    Q_PROPERTY(int whiteTemperature READ whiteTemperature NOTIFY settingsChanged)
+    // Full brightness: whiteDevices keep the wallpaper's colours at full
+    // output. Never on together with whiteLight; each turns the other off.
+    Q_PROPERTY(bool fullBrightness READ fullBrightness WRITE setFullBrightness NOTIFY settingsChanged)
 
     // Review fixes C2 (R7): the state row shows "Paused" only for the
     // documented `off` + reason `paused`; `off` with no reason is the user's
@@ -148,6 +153,9 @@ public:
     static constexpr int MaxReprobeCooldownMilliseconds = 10000;
     static constexpr int MaxPlacements = 256;
     static constexpr int MaxWhiteDevices = 32;
+    // Protocol WHITE_TEMPERATURE_MIN_K / _MAX_K; the maximum is neutral.
+    static constexpr int MinWhiteTemperature = 2200;
+    static constexpr int MaxWhiteTemperature = 6500;
     static constexpr double MinPlacementSize = 0.01;
     // Protocol MAX_ZONE_INDEX: zone indexes 0..=63.
     static constexpr int MaxZoneIndex = 63;
@@ -193,6 +201,8 @@ public:
     bool gameMode() const;
     bool whiteLight() const;
     QStringList whiteDevices() const;
+    int whiteTemperature() const;
+    bool fullBrightness() const;
     QStringList disabledDevices() const;
     bool canReprobe() const { return !m_reprobeInFlight && !m_reprobeCooldown.isActive(); }
     QString canvasState() const { return m_canvasState; }
@@ -215,6 +225,8 @@ public:
     Q_INVOKABLE void setOffWhenDisplayOff(bool enabled);
     Q_INVOKABLE void setGameMode(bool enabled);
     Q_INVOKABLE void setWhiteLight(bool on);
+    Q_INVOKABLE void setWhiteTemperature(int kelvin);
+    Q_INVOKABLE void setFullBrightness(bool on);
     // In or out of whiteDevices; refused (errorMessage) past MaxWhiteDevices.
     Q_INVOKABLE void setWhiteDevice(const QString &id, bool selected);
     Q_INVOKABLE void setDeviceEnabled(const QString &id, bool enabled);

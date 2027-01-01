@@ -18,7 +18,9 @@ use kwe_openrgb::{
 };
 
 use crate::canvas::read_canvas_file;
-use crate::color::{BLACK, Rgbf, Smoother, Taus, apply_brightness, smooth_scalar};
+use crate::color::{
+    BLACK, Rgbf, Smoother, Taus, apply_brightness, full_brightness, smooth_scalar, white_at,
+};
 use crate::frame::{FrameSampler, Sample};
 use crate::log::LogLimiter;
 use crate::mapping::{
@@ -100,11 +102,6 @@ pub const OFF_TICK: Duration = Duration::from_secs(1);
 /// White hold: a device whose white could not be sent is tried again after
 /// this long, not every tick.
 pub const WHITE_RETRY: Duration = Duration::from_secs(2);
-const WHITE: Rgb = Rgb {
-    r: 255,
-    g: 255,
-    b: 255,
-};
 /// A tick stops starting device operations (take-control, restore) after
 /// this long; the remaining devices are handled from the next tick on.
 pub const TICK_BUDGET: Duration = Duration::from_millis(500);
@@ -207,6 +204,11 @@ pub struct Settings {
     /// White hold: devices kept at steady white, outside the mode, the
     /// blackout and the release rules. A disabled device is not touched.
     pub white: BTreeSet<String>,
+    /// Colour temperature of the white hold, kelvin.
+    pub white_temperature: u16,
+    /// Devices that follow the source at full output: the brightness cap
+    /// and the pulse do not apply to them ([`full_brightness`]).
+    pub full_brightness: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -218,6 +220,8 @@ impl Default for Settings {
             disabled: BTreeSet::new(),
             blackout: false,
             white: BTreeSet::new(),
+            white_temperature: kwe_led_protocol::WHITE_TEMPERATURE_DEFAULT_K,
+            full_brightness: BTreeSet::new(),
         }
     }
 }
@@ -242,6 +246,12 @@ impl Settings {
         }
         if let Some(list) = patch.white_devices {
             self.white = list.into_iter().collect();
+        }
+        if let Some(kelvin) = patch.white_temperature {
+            self.white_temperature = kelvin;
+        }
+        if let Some(list) = patch.full_brightness_devices {
+            self.full_brightness = list.into_iter().collect();
         }
     }
 
@@ -846,7 +856,13 @@ impl Engine {
     pub fn apply_config(&mut self, patch: ConfigPatch) {
         let (old_mode, old_disabled) = (self.settings.mode, self.settings.disabled.clone());
         let old_white = self.settings.white.clone();
+        let old_temperature = self.settings.white_temperature;
         self.settings.apply(patch);
+        if old_temperature != self.settings.white_temperature {
+            // Devices already held get the new white at the next tick.
+            self.white_done.clear();
+            self.white_retry.clear();
+        }
         let mode = self.settings.mode;
         let switched = old_mode != mode && old_mode != Mode::Off && mode != Mode::Off;
         let enabled_one = old_disabled
@@ -1455,6 +1471,7 @@ impl Engine {
         self.white_done.retain(|slot| held.contains(slot.as_str()));
         self.white_retry
             .retain(|slot, _| held.contains(slot.as_str()));
+        let white = white_at(self.settings.white_temperature).to_rgb();
         let budget_end = Instant::now() + TICK_BUDGET;
         for (cid, id, slot, leds) in &devices {
             if *leds == 0
@@ -1467,7 +1484,7 @@ impl Engine {
             if stop() || Instant::now() >= budget_end {
                 break;
             }
-            match client.set_own_lighting(*cid, &vec![WHITE; *leds]) {
+            match client.set_own_lighting(*cid, &vec![white; *leds]) {
                 Ok(()) => {
                     self.counters.updates_sent = self.counters.updates_sent.saturating_add(1);
                     self.white_done.insert(slot.clone());
@@ -1743,15 +1760,25 @@ impl Engine {
             });
             let dim = if ident.is_some() { IDENTIFY_DIM } else { 1.0 };
             let white = Rgbf::new(1.0, 1.0, 1.0);
+            // Full brightness keeps the wallpaper's (or the game's) colours.
+            // The spectrum's level is its content, so there only the cap is
+            // lifted. Blackout and identify show their own levels.
+            let full = !blackout && ident.is_none() && self.settings.full_brightness.contains(id);
+            let brightness = if full {
+                kwe_led_protocol::BRIGHTNESS_MAX
+            } else {
+                self.settings.brightness
+            };
             let out: Vec<Rgb> = smoothed
                 .iter()
                 .enumerate()
                 .map(|(led, c): (usize, &Rgbf)| {
                     let c = match lit {
                         Some((a, b)) if (a..b).contains(&led) => white,
+                        _ if full && mode != Mode::Spectrum => full_brightness(*c),
                         _ => c.scale(pulse * dim),
                     };
-                    apply_brightness(c, self.settings.brightness).to_rgb()
+                    apply_brightness(c, brightness).to_rgb()
                 })
                 .collect();
             all_dark &= out.iter().all(|c| *c == Rgb::default());

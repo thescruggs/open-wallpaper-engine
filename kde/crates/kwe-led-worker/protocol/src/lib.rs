@@ -47,6 +47,11 @@ pub const MAX_DISABLED_DEVICES: usize = 128;
 /// `led_config.white_devices` cap. Small on purpose: with 128 disabled ids
 /// (19 bytes each on the wire) the line still fits [`MAX_LINE_BYTES`].
 pub const MAX_WHITE_DEVICES: usize = 32;
+/// Colour temperature of the white hold in kelvin. The maximum is the
+/// neutral point: plain (255, 255, 255).
+pub const WHITE_TEMPERATURE_MIN_K: u16 = 2200;
+pub const WHITE_TEMPERATURE_MAX_K: u16 = 6500;
+pub const WHITE_TEMPERATURE_DEFAULT_K: u16 = WHITE_TEMPERATURE_MAX_K;
 pub const MAX_PATH_BYTES: usize = 4096;
 /// Devices listed in one status line (the rest are counted, not listed).
 pub const MAX_STATUS_DEVICES: usize = 32;
@@ -225,6 +230,15 @@ pub struct ConfigPatch {
     /// the whole set. A disabled device is never touched, listed or not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub white_devices: Option<Vec<String>>,
+    /// Colour temperature of the white hold, kelvin. A change is sent to
+    /// the devices already held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_temperature: Option<u16>,
+    /// Full brightness: these devices keep following the source, with each
+    /// colour raised to full output. Replaces the whole set; same cap as
+    /// `white_devices` (the daemon never sends both lists non-empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_brightness_devices: Option<Vec<String>>,
 }
 
 impl ConfigPatch {
@@ -259,6 +273,23 @@ impl ConfigPatch {
                 ));
             }
         }
+        if let Some(kelvin) = self.white_temperature
+            && !(WHITE_TEMPERATURE_MIN_K..=WHITE_TEMPERATURE_MAX_K).contains(&kelvin)
+        {
+            return Err(ControlError::Invalid(
+                "white_temperature must be 2200..=6500",
+            ));
+        }
+        if let Some(list) = &self.full_brightness_devices {
+            if list.len() > MAX_WHITE_DEVICES {
+                return Err(ControlError::Invalid("too many full_brightness_devices"));
+            }
+            if !list.iter().all(|id| is_device_id(id)) {
+                return Err(ControlError::Invalid(
+                    "full_brightness_devices entries must be 16 lowercase hex digits",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -281,6 +312,12 @@ impl ConfigPatch {
         }
         if newer.white_devices.is_some() {
             self.white_devices = newer.white_devices;
+        }
+        if newer.white_temperature.is_some() {
+            self.white_temperature = newer.white_temperature;
+        }
+        if newer.full_brightness_devices.is_some() {
+            self.full_brightness_devices = newer.full_brightness_devices;
         }
     }
 
@@ -355,6 +392,10 @@ struct ConfigLine {
     blackout: Option<bool>,
     #[serde(default)]
     white_devices: Option<Vec<String>>,
+    #[serde(default)]
+    white_temperature: Option<u16>,
+    #[serde(default)]
+    full_brightness_devices: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -520,6 +561,8 @@ pub fn decode_control(bytes: &[u8]) -> Result<Control, ControlError> {
                 disabled_devices: line.disabled_devices,
                 blackout: line.blackout,
                 white_devices: line.white_devices,
+                white_temperature: line.white_temperature,
+                full_brightness_devices: line.full_brightness_devices,
             };
             patch.validate()?;
             Ok(Control::Config(patch))
@@ -1053,6 +1096,8 @@ mod tests {
             disabled_devices: Some(vec!["0123456789abcdef".into()]),
             blackout: Some(true),
             white_devices: Some(vec!["fedcba9876543210".into()]),
+            white_temperature: Some(2700),
+            full_brightness_devices: Some(vec!["fedcba9876543210".into()]),
         };
         let bytes = encode_config(&patch).unwrap();
         assert_eq!(decode_control(&bytes).unwrap(), Control::Config(patch));
@@ -1072,6 +1117,9 @@ mod tests {
             br#"{"version":1,"type":"led_config","extra":1}"#,
             br#"{"version":1,"type":"led_config","disabled_devices":["ABC"]}"#,
             br#"{"version":1,"type":"led_config","white_devices":["ABC"]}"#,
+            br#"{"version":1,"type":"led_config","white_temperature":2199}"#,
+            br#"{"version":1,"type":"led_config","white_temperature":6501}"#,
+            br#"{"version":1,"type":"led_config","full_brightness_devices":["ABC"]}"#,
             br#"{"version":2,"type":"led_config"}"#,
         ] {
             assert!(

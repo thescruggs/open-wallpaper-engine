@@ -98,6 +98,12 @@ Kirigami.ApplicationWindow {
         root.showPage(settingsPage)
     }
 
+    function showLightSettings() {
+        root.showPage(settingsPage)
+        // Once the page has its size.
+        Qt.callLater(settingsPage.showLedSync)
+    }
+
     function newPlaylist() {
         createPlaylistDialog.open()
     }
@@ -192,6 +198,7 @@ Kirigami.ApplicationWindow {
             filterModel: wallpaperModel
             workshopView: false
             detailsBeside: root.wideLayout
+            onLightSettingsRequested: root.showLightSettings()
             onEditingFinished: name => {
                 playlistsPage.selectPlaylist(name)
                 root.showPage(playlistsPage)
@@ -230,6 +237,7 @@ Kirigami.ApplicationWindow {
                 workshopView: true
                 detailsBeside: root.wideLayout
                 onBrowseRequested: workshopTabs.currentIndex = 1
+                onLightSettingsRequested: root.showLightSettings()
             }
 
             WorkshopBrowsePage {

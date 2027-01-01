@@ -199,7 +199,9 @@ private:
                                         QStringLiteral("off_when_display_off"),
                                         QStringLiteral("game_mode"),
                                         QStringLiteral("white"),
-                                        QStringLiteral("white_devices")};
+                                        QStringLiteral("white_devices"),
+                                        QStringLiteral("white_temperature"),
+                                        QStringLiteral("full_brightness")};
         if (patch.isEmpty())
             return QStringLiteral("settings.set needs at least one of ...");
         for (auto it = patch.begin(); it != patch.end(); ++it) {

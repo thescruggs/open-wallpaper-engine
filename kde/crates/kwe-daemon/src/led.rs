@@ -644,6 +644,16 @@ impl LedManager {
         {
             patch.white_devices = Some(self.settings.effective_white_devices().to_vec());
         }
+        if previous.white_temperature != self.settings.white_temperature {
+            patch.white_temperature = Some(self.settings.white_temperature);
+        }
+        // Full brightness: the effective set as well, same device list.
+        if previous.effective_full_brightness_devices()
+            != self.settings.effective_full_brightness_devices()
+        {
+            patch.full_brightness_devices =
+                Some(self.settings.effective_full_brightness_devices().to_vec());
+        }
         // Mode and `off_when_display_off` reach the worker as the
         // effective pair.
         self.push_effective(patch);
@@ -1402,6 +1412,12 @@ impl LedManager {
         }
         for id in self.settings.effective_white_devices() {
             command.arg("--white-device").arg(id);
+        }
+        command
+            .arg("--white-temperature")
+            .arg(self.settings.white_temperature.to_string());
+        for id in self.settings.effective_full_brightness_devices() {
+            command.arg("--full-brightness-device").arg(id);
         }
         let expected_parent = i32::try_from(std::process::id()).context("daemon pid overflow")?;
         // SAFETY: runs in the child between fork and exec; only

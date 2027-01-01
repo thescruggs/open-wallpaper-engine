@@ -345,6 +345,16 @@ QStringList LedSyncClient::whiteDevices() const {
     return ids;
 }
 
+int LedSyncClient::whiteTemperature() const {
+    const auto effective = merged(merged(m_settings, m_sentPatch), m_patch);
+    return effective.value(QStringLiteral("white_temperature")).toInt(MaxWhiteTemperature);
+}
+
+bool LedSyncClient::fullBrightness() const {
+    const auto effective = merged(merged(m_settings, m_sentPatch), m_patch);
+    return effective.value(QStringLiteral("full_brightness")).toBool(false);
+}
+
 QStringList LedSyncClient::disabledDevices() const {
     const auto effective = merged(merged(m_settings, m_sentPatch), m_patch);
     QStringList ids;
@@ -419,8 +429,24 @@ void LedSyncClient::setDeviceEnabled(const QString &id, bool enabled) {
 }
 
 void LedSyncClient::setWhiteLight(bool on) {
+    // The daemon keeps the two light modes exclusive; sent along so the
+    // other switch moves at once and a queued edit cannot contradict it.
+    if (on && fullBrightness())
+        m_patch.insert(QStringLiteral("full_brightness"), false);
     editPatch(QStringLiteral("white"), on);
     flush();
+}
+
+void LedSyncClient::setFullBrightness(bool on) {
+    if (on && whiteLight())
+        m_patch.insert(QStringLiteral("white"), false);
+    editPatch(QStringLiteral("full_brightness"), on);
+    flush();
+}
+
+void LedSyncClient::setWhiteTemperature(int kelvin) {
+    editPatch(QStringLiteral("white_temperature"),
+              qBound(MinWhiteTemperature, kelvin, MaxWhiteTemperature));
 }
 
 void LedSyncClient::setWhiteDevice(const QString &id, bool selected) {
@@ -851,7 +877,9 @@ void LedSyncClient::applySettings(const QJsonObject &led) {
                             QStringLiteral("disabled_devices"),
                             QStringLiteral("off_when_display_off"),
                             QStringLiteral("game_mode"), QStringLiteral("white"),
-                            QStringLiteral("white_devices")}) {
+                            QStringLiteral("white_devices"),
+                            QStringLiteral("white_temperature"),
+                            QStringLiteral("full_brightness")}) {
         if (led.contains(key))
             settings.insert(key, led.value(key));
     }

@@ -1503,7 +1503,7 @@ impl SupervisorRuntime {
         let next = self.settings_store.led().patched(patch)?;
         if self.settings_store.set_led(next.clone())? {
             eprintln!(
-                "event=led.settings enabled={} off_when_display_off={} game_mode={} mode={} brightness={} rate_hz={} disabled_devices={} white={} white_devices={}",
+                "event=led.settings enabled={} off_when_display_off={} game_mode={} mode={} brightness={} rate_hz={} disabled_devices={} white={} white_devices={} white_temperature={} full_brightness={}",
                 next.enabled,
                 next.off_when_display_off,
                 next.game_mode,
@@ -1512,7 +1512,9 @@ impl SupervisorRuntime {
                 next.rate_hz,
                 next.disabled_devices.len(),
                 next.white,
-                next.white_devices.len()
+                next.white_devices.len(),
+                next.white_temperature,
+                next.full_brightness
             );
             self.led.set_settings(next.clone());
             self.sync_display_power_detector();

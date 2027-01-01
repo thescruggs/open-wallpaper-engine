@@ -164,6 +164,13 @@ if(KWE_QMLTESTRUNNER)
     # The style main.cpp selects.
     set_tests_properties(kwe-wallpaper-detail-qmltest PROPERTIES
         ENVIRONMENT "QT_QUICK_CONTROLS_STYLE=org.kde.desktop")
+    # The light switches in the Library's More menu.
+    add_test(NAME kwe-gallery-lights-qmltest
+        COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen
+            -import "${CMAKE_CURRENT_SOURCE_DIR}/qml/gallerystubs"
+            -input "${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_gallerylights.qml")
+    set_tests_properties(kwe-gallery-lights-qmltest PROPERTIES
+        ENVIRONMENT "QT_QUICK_CONTROLS_STYLE=org.kde.desktop")
     # Keyboard model shared by every gallery (CardGrid.qml).
     add_test(NAME kwe-card-grid-qmltest
         COMMAND "${KWE_QMLTESTRUNNER}" -platform offscreen

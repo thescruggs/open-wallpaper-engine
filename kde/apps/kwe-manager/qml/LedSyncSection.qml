@@ -426,7 +426,7 @@ ColumnLayout {
             SecondaryLabel {
                 id: whiteHelp
                 Layout.fillWidth: true
-                text: qsTr("Selected lights leave sync and stay white until this is switched off. Change the shortcut (by default Meta+Ctrl+Alt+L) in System Settings → Shortcuts → KDE Wallpaper Engine → “Toggle White Light”.")
+                text: qsTr("Selected lights leave sync and stay white at full brightness until this is switched off. Change the shortcut (by default Meta+Ctrl+Alt+L) in System Settings → Shortcuts → KDE Wallpaper Engine → “Toggle White Light”.")
             }
             RowLayout {
                 Layout.fillWidth: true
@@ -450,6 +450,67 @@ ColumnLayout {
                 }
             }
         }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            Controls.Label {
+                text: qsTr("White Temperature")
+            }
+            RowLayout {
+                spacing: Kirigami.Units.smallSpacing
+
+                SecondaryLabel {
+                    text: qsTr("Warm")
+                    Accessible.ignored: true
+                }
+                Controls.Slider {
+                    id: temperatureSlider
+                    from: 2200
+                    to: 6500
+                    stepSize: 100
+                    snapMode: Controls.Slider.SnapAlways
+                    value: ledSync.whiteTemperature
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 14
+                    Accessible.name: qsTr("White Temperature")
+                    Accessible.description: temperatureHelp.text
+                    onMoved: ledSync.setWhiteTemperature(Math.round(value))
+                }
+                SecondaryLabel {
+                    text: qsTr("Cool")
+                    Accessible.ignored: true
+                }
+                Controls.Label {
+                    text: qsTr("%1 K").arg(Math.round(temperatureSlider.value))
+                    Layout.leftMargin: Kirigami.Units.smallSpacing
+                    Layout.minimumWidth: Kirigami.Units.gridUnit * 3
+                    Accessible.ignored: true
+                }
+            }
+            SecondaryLabel {
+                id: temperatureHelp
+                Layout.fillWidth: true
+                text: qsTr("How warm or cool the white light is. Lights already held white change too.")
+            }
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            Controls.Switch {
+                text: qsTr("Show wallpaper colors at full brightness")
+                checked: ledSync.fullBrightness
+                Accessible.description: fullHelp.text
+                onToggled: ledSync.setFullBrightness(checked)
+            }
+            SecondaryLabel {
+                id: fullHelp
+                Layout.fillWidth: true
+                text: qsTr("The lights selected for white light follow the wallpaper at full brightness instead, whatever the brightness limit. Turning this on turns white light off, and the other way round. Both are also in the Library’s More menu.")
+            }
+        }
     }
 
     ColumnLayout {
@@ -469,7 +530,7 @@ ColumnLayout {
             }
             SecondaryLabel {
                 Layout.fillWidth: true
-                text: qsTr("“Sync” makes a device follow the wallpaper; unchecked devices are left alone. “White light” picks the devices held white.")
+                text: qsTr("“Sync” makes a device follow the wallpaper; unchecked devices are left alone. “White light” picks the devices for white light and full brightness.")
             }
         }
 

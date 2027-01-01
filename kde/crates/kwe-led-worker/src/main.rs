@@ -61,6 +61,20 @@ struct Args {
     /// repeatable, at most 32.
     #[arg(long = "white-device", value_parser = parse_device_id)]
     white_device: Vec<String>,
+    /// Colour temperature of the white hold in kelvin (6500 = neutral).
+    #[arg(
+        long,
+        default_value_t = kwe_led_protocol::WHITE_TEMPERATURE_DEFAULT_K,
+        value_parser = clap::value_parser!(u16).range(
+            kwe_led_protocol::WHITE_TEMPERATURE_MIN_K as i64
+                ..=kwe_led_protocol::WHITE_TEMPERATURE_MAX_K as i64
+        )
+    )]
+    white_temperature: u16,
+    /// Device id that follows the source at full brightness (16 hex
+    /// digits); repeatable, at most 32.
+    #[arg(long = "full-brightness-device", value_parser = parse_device_id)]
+    full_brightness_device: Vec<String>,
     /// Start in blackout (displays asleep): hold every enabled device at
     /// black until a `led_config` line clears it.
     #[arg(long)]
@@ -206,6 +220,13 @@ fn main() {
         );
         std::process::exit(2);
     }
+    if args.full_brightness_device.len() > kwe_led_protocol::MAX_WHITE_DEVICES {
+        eprintln!(
+            "--full-brightness-device may be given at most {} times",
+            kwe_led_protocol::MAX_WHITE_DEVICES
+        );
+        std::process::exit(2);
+    }
     if args.probe {
         std::process::exit(probe(&args));
     }
@@ -256,6 +277,8 @@ fn main() {
         disabled: args.disable_device.iter().cloned().collect(),
         blackout: args.blackout,
         white: args.white_device.iter().cloned().collect(),
+        white_temperature: args.white_temperature,
+        full_brightness: args.full_brightness_device.iter().cloned().collect(),
     };
     let mut engine = Engine::new(cfg, settings, args.frame.clone(), now, LogLimiter::new(now));
     if let Some(path) = args.saved_modes.clone() {

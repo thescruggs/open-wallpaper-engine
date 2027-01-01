@@ -31,6 +31,8 @@ Kirigami.Page {
     signal editingFinished(string playlistName)
     // The empty Subscribed view sends people to the Workshop browser.
     signal browseRequested()
+    // The menu's way to the light selection and the white temperature.
+    signal lightSettingsRequested()
 
     // Playlist edit mode: cards show a checkbox and activating one toggles
     // membership in `currentPlaylist`. Entered only through beginEditing().
@@ -222,6 +224,7 @@ Kirigami.Page {
 
                 IconButton {
                     id: moreButton
+                    objectName: "galleryMoreButton"
                     text: qsTr("More")
                     icon.name: "overflow-menu-symbolic"
                     down: pressed || moreMenu.visible
@@ -230,7 +233,51 @@ Kirigami.Page {
 
                     Controls.Menu {
                         id: moreMenu
+                        objectName: "galleryMoreMenu"
 
+                        // Same rule as the Lighting tab: only while LED
+                        // sync is on. Both act on the lights chosen in
+                        // Settings, and turn each other off.
+                        readonly property bool lighting: ledSync.support === "ready" && ledSync.enabled
+                        readonly property bool lightsChosen: ledSync.whiteDevices.length > 0
+
+                        // The shortcut may have changed the state meanwhile.
+                        onAboutToShow: ledSync.refresh()
+
+                        Controls.MenuItem {
+                            objectName: "whiteLightItem"
+                            text: qsTr("White Light")
+                            checkable: true
+                            checked: ledSync.whiteLight
+                            visible: moreMenu.lighting
+                            height: visible ? implicitHeight : 0
+                            enabled: moreMenu.lightsChosen || checked
+                            Accessible.description: qsTr("Hold the selected lights white at full brightness")
+                            onToggled: ledSync.setWhiteLight(checked)
+                        }
+                        Controls.MenuItem {
+                            objectName: "fullBrightnessItem"
+                            text: qsTr("Full Brightness")
+                            checkable: true
+                            checked: ledSync.fullBrightness
+                            visible: moreMenu.lighting
+                            height: visible ? implicitHeight : 0
+                            enabled: moreMenu.lightsChosen || checked
+                            Accessible.description: qsTr("Show the wallpaper’s colors at full brightness on the selected lights")
+                            onToggled: ledSync.setFullBrightness(checked)
+                        }
+                        Controls.MenuItem {
+                            objectName: "lightSettingsItem"
+                            text: moreMenu.lightsChosen ? qsTr("Light Settings…") : qsTr("Choose Lights…")
+                            icon.name: "configure-symbolic"
+                            visible: moreMenu.lighting
+                            height: visible ? implicitHeight : 0
+                            onTriggered: galleryPage.lightSettingsRequested()
+                        }
+                        Controls.MenuSeparator {
+                            visible: moreMenu.lighting
+                            height: visible ? implicitHeight : 0
+                        }
                         Controls.MenuItem {
                             text: qsTr("Rescan")
                             icon.name: "view-refresh-symbolic"
@@ -415,6 +462,14 @@ Kirigami.Page {
             type: Kirigami.MessageType.Error
             visible: playlistController.errorMessage !== ""
             text: playlistController.errorMessage
+        }
+
+        // A light switch of the More menu that was refused.
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            type: Kirigami.MessageType.Warning
+            visible: ledSync.support === "ready" && ledSync.errorMessage !== ""
+            text: ledSync.errorMessage
         }
 
         // docs/UX_DESIGN.md "Recovery": what happened in plain words, the

@@ -430,7 +430,7 @@ Settings record (`settings-v1.json` key `led`, every field optional on
 load and in `settings.set`):
 
 ```json
-{"enabled": true, "mode": "ambient", "brightness": 100, "rate_hz": 10, "disabled_devices": [], "off_when_display_off": true, "game_mode": false, "white": false, "white_devices": []}
+{"enabled": true, "mode": "ambient", "brightness": 100, "rate_hz": 10, "disabled_devices": [], "off_when_display_off": true, "game_mode": false, "white": false, "white_devices": [], "white_temperature": 6500, "full_brightness": false}
 ```
 
 | Field | Default | Bounds (daemon-side; the worker re-checks) |
@@ -443,7 +443,9 @@ load and in `settings.set`):
 | `off_when_display_off` | `true` | bool — while every display is powered down the driven devices are held at black (worker `blackout`), and resume on wake; keeps the display power helper running while `enabled` |
 | `game_mode` | `false` | bool — while a fullscreen window covers every display (and the displays are awake) the lights follow the screen instead of being handed back; see Game mode below. Runs the occlusion helper even with `pause_when_covered` off |
 | `white` | `false` | bool — white light hold: while on, `white_devices` are taken out of LED sync and held at steady white (`kwe led-white` toggles it) |
-| `white_devices` | `[]` | ≤ 32 device ids (16 lowercase hex); `settings.set` **replaces** the list; stored sorted and unique, kept while `white` is off |
+| `white_devices` | `[]` | ≤ 32 device ids (16 lowercase hex); `settings.set` **replaces** the list; stored sorted and unique, kept while `white` is off. Also the devices of `full_brightness` |
+| `white_temperature` | 6500 | 2200..=6500 (K) — colour of the white light hold; 6500 is plain full white |
+| `full_brightness` | `false` | bool — `white_devices` keep following the wallpaper, each colour raised to full output whatever `brightness` says. Exclusive with `white`: turning one on turns the other off; both `true` in one request is `invalid_params` |
 
 An invalid `led` record in the file is repaired field by field, never
 turning `enabled` on (see Global settings above); unknown fields inside it
@@ -463,7 +465,11 @@ White light hold: the worker gets the effective set (`white_devices` while
 never clear it, and a device in `disabled_devices` is left alone even if
 listed. `kwe led-white [on|off|toggle]` (default `toggle`; `--socket`
 defaults to `$XDG_RUNTIME_DIR/kwe/daemon-v1.sock`) is the command for a
-global shortcut.
+global shortcut. `white_temperature` goes to the worker as
+`--white-temperature` / `led_config.white_temperature`, the effective
+full-brightness set (`white_devices` while `full_brightness` is on and
+`white` is off) as `--full-brightness-device ID` /
+`led_config.full_brightness_devices`.
 
 Daemon flags: `--led-worker <path>` (default `kwe-led-worker` beside the
 daemon), `--no-led-worker` (state stays `worker_unavailable` /

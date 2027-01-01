@@ -1724,3 +1724,66 @@ fn white_hold_is_sent_again_after_a_reconnect() {
     assert_eq!(r.count(1, packet_id::UPDATE_LEDS), 2);
     assert!(all_white(&r.stub, 1));
 }
+
+/// A new colour temperature reaches the devices already held, once.
+#[test]
+fn white_hold_follows_a_temperature_change() {
+    let mut r = Rig::new(Mode::Off, None);
+    let strip = stub_id(&r.stub, 1);
+    hold(&mut r.e, &[&strip]);
+    r.run_until(1.5, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    assert!(all_white(&r.stub, 1), "neutral by default");
+    r.e.apply_config(ConfigPatch {
+        white_temperature: Some(2700),
+        ..ConfigPatch::default()
+    });
+    r.run_until(3.0, |_, _, _| {});
+    thread::sleep(Duration::from_millis(100));
+    let warm = crate::color::white_at(2700).to_rgb();
+    let colors = r.stub.controllers()[1].colors.clone();
+    assert!(colors.iter().all(|k| *k == warm), "{colors:?}");
+    assert!(r.e.status(r.now, 0).devices[1].white);
+    assert_eq!(r.count(1, packet_id::UPDATE_LEDS), 2);
+}
+
+/// Full brightness: the listed device shows the wallpaper's hue at full
+/// output whatever the brightness cap, the others keep the cap, and a
+/// blackout still turns it off.
+#[test]
+fn full_brightness_raises_only_the_listed_device_and_keeps_the_hue() {
+    let dir = temp_dir("full-brightness");
+    let frame = dir.join("frame");
+    let _writer = solid_frame(&frame, [80, 40, 0]);
+    for mode in [Mode::Ambient, Mode::AmbientPulse] {
+        let mut r = Rig::new(mode, Some(frame.clone()));
+        let strip = stub_id(&r.stub, 1);
+        r.e.apply_config(ConfigPatch {
+            brightness: Some(50),
+            full_brightness_devices: Some(vec![strip]),
+            ..ConfigPatch::default()
+        });
+        r.run_until(4.0, |_, _, _| {});
+        thread::sleep(Duration::from_millis(100));
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 3;
+        let c = r.stub.controllers();
+        assert!(
+            c[1].colors
+                .iter()
+                .all(|k| k.r == 255 && near(k.g, 128) && k.b == 0),
+            "{mode:?}: {:?}",
+            c[1].colors
+        );
+        assert!(
+            c[0].colors.iter().all(|k| k.r <= 43),
+            "{mode:?}: the keyboard keeps the cap: {:?}",
+            c[0].colors
+        );
+        blackout(&mut r.e, true);
+        r.run_until(8.0, |_, _, _| {});
+        thread::sleep(Duration::from_millis(100));
+        let c = r.stub.controllers();
+        assert!(c[1].colors.iter().all(|k| *k == Rgb::default()), "{mode:?}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}

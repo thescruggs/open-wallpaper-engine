@@ -168,7 +168,7 @@ fn enabled_spawns_with_settings_flags_and_feeds_frame_config_and_pause_without_r
         let deadline = Instant::now() + WAIT;
         loop {
             if let Ok(text) = fs::read_to_string(&path)
-                && text.contains("--disable-device")
+                && text.contains("--white-temperature\n6500\n")
             {
                 break text;
             }
@@ -187,7 +187,9 @@ fn enabled_spawns_with_settings_flags_and_feeds_frame_config_and_pause_without_r
             "--rate-hz",
             "15",
             "--disable-device",
-            "0123456789abcdef"
+            "0123456789abcdef",
+            "--white-temperature",
+            "6500"
         ]
     );
     // ... and the current frame source is the first stdin line.
@@ -1652,6 +1654,48 @@ fn display_off_blacks_out_in_one_line_and_wins_over_pause() {
     assert!(args.contains(&"--blackout"), "{args:?}");
     led.begin_shutdown();
     led.finish_shutdown();
+}
+
+/// Full brightness and the white temperature: argv carries them, and
+/// switching to the white hold moves the devices over in one config line.
+#[test]
+fn full_brightness_and_temperature_ride_argv_and_config() {
+    const ID: &str = "0123456789abcdef";
+    let root = temporary_directory("full-brightness");
+    let worker = fake_worker(&root, RECORDING_BODY);
+    let full = LedSettings {
+        full_brightness: true,
+        white_temperature: 2700,
+        white_devices: vec![ID.to_string()],
+        ..LedSettings::default()
+    };
+    let mut led = manager(&worker, full.clone());
+    led.set_timings_for_test(fast_timings());
+    tick_until(&mut led, "spawn", |led| led.running_pid().is_some());
+    let argv_path = PathBuf::from(format!("{}.argv", worker.display()));
+    let wanted = format!("--white-temperature\n2700\n--full-brightness-device\n{ID}\n");
+    let deadline = Instant::now() + WAIT;
+    while !fs::read_to_string(&argv_path).is_ok_and(|text| text.contains(&wanted)) {
+        assert!(Instant::now() < deadline, "no {wanted:?} in argv");
+        thread::sleep(Duration::from_millis(10));
+    }
+    led.set_settings(LedSettings {
+        white: true,
+        full_brightness: false,
+        white_temperature: 4000,
+        ..full
+    });
+    let lines = stdin_lines(&worker, 2);
+    let line = lines
+        .iter()
+        .find(|line| line.contains("white_devices"))
+        .unwrap();
+    assert!(
+        line.contains(&format!(r#""white_devices":["{ID}"]"#)),
+        "{line}"
+    );
+    assert!(line.contains(r#""white_temperature":4000"#), "{line}");
+    assert!(line.contains(r#""full_brightness_devices":[]"#), "{line}");
 }
 
 /// White light hold: argv carries the effective set, a change is one

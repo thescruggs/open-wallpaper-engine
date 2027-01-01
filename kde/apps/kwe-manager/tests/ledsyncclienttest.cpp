@@ -471,6 +471,46 @@ private slots:
         QCOMPARE(m_daemon.sets.size(), 4);
     }
 
+    void fullBrightnessAndWhiteLightTurnEachOtherOff() {
+        LedSyncClient client(m_socketPath);
+        client.refresh();
+        QTRY_COMPARE(client.support(), QStringLiteral("ready"));
+        QVERIFY(!client.fullBrightness());
+        client.setWhiteLight(true);
+        QTRY_COMPARE(m_daemon.sets.size(), 1);
+        QTRY_VERIFY(!client.busy());
+
+        client.setFullBrightness(true);
+        QVERIFY(client.fullBrightness() && !client.whiteLight()); // optimistic
+        QTRY_COMPARE(m_daemon.sets.size(), 2);
+        QCOMPARE(m_daemon.sets.at(1).value(QStringLiteral("led")).toObject(),
+                 (QJsonObject{{QStringLiteral("full_brightness"), true},
+                              {QStringLiteral("white"), false}}));
+        // Before the answer: the last click wins.
+        client.setWhiteLight(true);
+        QVERIFY(client.whiteLight() && !client.fullBrightness());
+        QTRY_COMPARE(m_daemon.sets.size(), 3);
+        QTRY_VERIFY(!client.busy());
+        QVERIFY(client.whiteLight() && !client.fullBrightness());
+    }
+
+    void whiteTemperatureIsClampedAndDebounced() {
+        LedSyncClient client(m_socketPath);
+        client.refresh();
+        QTRY_COMPARE(client.support(), QStringLiteral("ready"));
+        QCOMPARE(client.whiteTemperature(), 6500); // older daemon: neutral
+        client.setWhiteTemperature(9000);
+        QCOMPARE(client.whiteTemperature(), 6500);
+        client.setWhiteTemperature(1000);
+        QCOMPARE(client.whiteTemperature(), 2200);
+        client.setWhiteTemperature(2700);
+        QTRY_COMPARE(m_daemon.sets.size(), 1);
+        QCOMPARE(m_daemon.sets.at(0).value(QStringLiteral("led")).toObject(),
+                 (QJsonObject{{QStringLiteral("white_temperature"), 2700}}));
+        QTRY_VERIFY(!client.busy());
+        QCOMPARE(client.whiteTemperature(), 2700);
+    }
+
     void whiteDeviceCapIsRefusedWithAMessage() {
         QJsonArray full;
         for (int i = 0; i < LedSyncClient::MaxWhiteDevices; ++i)

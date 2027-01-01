@@ -182,9 +182,73 @@ pub fn apply_brightness(c: Rgbf, percent: u8) -> Rgbf {
     c.scale(f32::from(percent.min(100)) / 100.0)
 }
 
+/// White of a colour temperature in kelvin (clamped to the protocol's
+/// bounds), relative to the 6500 K neutral point, which is exactly full
+/// white. Red stays at 1, so every temperature is at full output.
+/// Tanner Helland's fit of the blackbody locus.
+pub fn white_at(kelvin: u16) -> Rgbf {
+    use kwe_led_protocol::{WHITE_TEMPERATURE_MAX_K, WHITE_TEMPERATURE_MIN_K};
+    let fit = |kelvin: u16| {
+        let t = f32::from(kelvin) / 100.0;
+        (
+            99.470_8 * t.ln() - 161.119_57,
+            138.517_73 * (t - 10.0).ln() - 305.044_8,
+        )
+    };
+    let (g, b) = fit(kelvin.clamp(WHITE_TEMPERATURE_MIN_K, WHITE_TEMPERATURE_MAX_K));
+    let (g_neutral, b_neutral) = fit(WHITE_TEMPERATURE_MAX_K);
+    Rgbf::new(1.0, g / g_neutral, b / b_neutral)
+}
+
+/// Below this brightest channel a colour has too little signal to take a
+/// hue from, and [`full_brightness`] fades to white.
+const FULL_BRIGHTNESS_FLOOR: f32 = 0.04;
+
+/// Raises a colour to full output with its hue and saturation kept: the
+/// brightest channel becomes 1. Near black it fades to white, so a dark
+/// wallpaper neither switches the light off nor amplifies noise.
+pub fn full_brightness(c: Rgbf) -> Rgbf {
+    let max = c.max_channel();
+    if max.is_nan() || max <= 0.0 {
+        return Rgbf::new(1.0, 1.0, 1.0);
+    }
+    let hue = (max / FULL_BRIGHTNESS_FLOOR).min(1.0);
+    let raise = |v: f32| v / max * hue + (1.0 - hue);
+    Rgbf::new(raise(c.r), raise(c.g), raise(c.b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn white_temperature_is_neutral_at_the_top_and_warms_downwards() {
+        assert_eq!(white_at(6500).to_rgb(), Rgb::new(255, 255, 255));
+        assert_eq!(white_at(u16::MAX), white_at(6500));
+        assert_eq!(white_at(0), white_at(2200));
+        let mut cooler = white_at(6500);
+        for kelvin in (2200..6500).step_by(100).rev() {
+            let c = white_at(kelvin);
+            assert_eq!(c.to_rgb().r, 255, "{kelvin} K is at full output");
+            assert!(c.g < cooler.g && c.b < cooler.b, "{kelvin} K: {c:?}");
+            assert!(c.b < c.g && c.b > 0.0, "{kelvin} K: {c:?}");
+            cooler = c;
+        }
+    }
+
+    #[test]
+    fn full_brightness_keeps_the_hue_and_fades_black_to_white() {
+        let c = full_brightness(Rgbf::new(0.2, 0.1, 0.05));
+        assert!(
+            close(c.r, 1.0) && close(c.g, 0.5) && close(c.b, 0.25),
+            "{c:?}"
+        );
+        let bright = Rgbf::new(1.0, 0.3, 0.0);
+        assert_eq!(full_brightness(bright), bright);
+        assert_eq!(full_brightness(BLACK), Rgbf::new(1.0, 1.0, 1.0));
+        let dim = full_brightness(Rgbf::new(0.0, 0.02, 0.0));
+        assert!(close(dim.g, 1.0) && close(dim.r, 0.5), "{dim:?}");
+    }
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3

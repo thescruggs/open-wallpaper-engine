@@ -172,6 +172,13 @@ one-line description; the switch covers "off", so Off is not a picker entry
 chosen), a brightness slider (0–100 %, steps of 5), an update-rate spin box
 (1–20 Hz) and one row per detected device (name, vendor, LED count) with
 two checkboxes beside the name: "Sync" and "White light".
+Light modes (maintainer, 2027-01-01): "White Light" and "Full Brightness"
+(wallpaper colours at full output) are checkable entries at the top of the
+gallery's More menu, shown while LED sync is on, with an entry that opens
+this section. Both act on the devices checked "White light" and turn each
+other off; without any they are disabled and the entry reads "Choose
+Lights…". The same two switches and the white temperature slider (2200–6500
+K, warm to cool) are in this section.
 Layout (UI pass, 2026-12-29): Settings and LED sync share one centred
 reading column capped at 36 grid units. Each control has one short line of
 help under it; longer background sits behind "More About This". A rejected

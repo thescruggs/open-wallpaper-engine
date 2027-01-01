@@ -21,7 +21,8 @@
 //! display power helper only while this is on.
 //!
 //! `led` (OpenRGB L3) — the LED sync record `{enabled, mode, brightness,
-//! rate_hz, disabled_devices, white, white_devices}`; the supervisor runs `kwe-led-worker` while
+//! rate_hz, disabled_devices, white, white_devices, white_temperature,
+//! full_brightness}`; the supervisor runs `kwe-led-worker` while
 //! `enabled` is on and forwards every other field to it live
 //! (`docs/LED_PROTOCOL_V1.md`, `docs/SUPERVISOR_API_V1.md` §LED sync).
 //!
@@ -59,7 +60,8 @@ use std::{
 use anyhow::{Result, bail};
 use kwe_led_protocol::{
     BRIGHTNESS_DEFAULT, BRIGHTNESS_MAX, MAX_DISABLED_DEVICES, MAX_WHITE_DEVICES, Mode,
-    RATE_DEFAULT_HZ, RATE_MAX_HZ, RATE_MIN_HZ, is_device_id,
+    RATE_DEFAULT_HZ, RATE_MAX_HZ, RATE_MIN_HZ, WHITE_TEMPERATURE_DEFAULT_K,
+    WHITE_TEMPERATURE_MAX_K, WHITE_TEMPERATURE_MIN_K, is_device_id,
 };
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +85,10 @@ fn default_true() -> bool {
 
 fn default_led_brightness() -> u8 {
     BRIGHTNESS_DEFAULT
+}
+
+fn default_led_white_temperature() -> u16 {
+    WHITE_TEMPERATURE_DEFAULT_K
 }
 
 fn default_led_rate_hz() -> u8 {
@@ -125,10 +131,19 @@ pub struct LedSettings {
     /// out of LED sync and held at steady white.
     #[serde(default)]
     pub white: bool,
-    /// Device ids the white light hold applies to; sorted, unique, at most
-    /// 32. Kept while `white` is off.
+    /// Device ids the white light hold and `full_brightness` apply to;
+    /// sorted, unique, at most 32. Kept while both are off.
     #[serde(default)]
     pub white_devices: Vec<String>,
+    /// Colour temperature of the white light, kelvin, 2200..=6500
+    /// (6500 = neutral, plain full white).
+    #[serde(default = "default_led_white_temperature")]
+    pub white_temperature: u16,
+    /// Full brightness (default off): `white_devices` keep the wallpaper's
+    /// colours, raised to full output. Never on together with `white`:
+    /// turning one on turns the other off.
+    #[serde(default)]
+    pub full_brightness: bool,
 }
 
 impl Default for LedSettings {
@@ -143,6 +158,8 @@ impl Default for LedSettings {
             game_mode: false,
             white: false,
             white_devices: Vec::new(),
+            white_temperature: WHITE_TEMPERATURE_DEFAULT_K,
+            full_brightness: false,
         }
     }
 }
@@ -166,6 +183,16 @@ impl LedSettings {
         if self.white { &self.white_devices } else { &[] }
     }
 
+    /// The devices that follow the wallpaper at full output right now. The
+    /// white hold wins should a hand-edited record have both on.
+    pub fn effective_full_brightness_devices(&self) -> &[String] {
+        if self.full_brightness && !self.white {
+            &self.white_devices
+        } else {
+            &[]
+        }
+    }
+
     /// Daemon-side bounds (the worker re-checks every line it receives).
     pub fn validate(&self) -> Result<()> {
         validate_led_values(
@@ -173,6 +200,7 @@ impl LedSettings {
             Some(self.rate_hz),
             Some(&self.disabled_devices),
             Some(&self.white_devices),
+            Some(self.white_temperature),
         )?;
         if normalized_ids(&self.disabled_devices) != self.disabled_devices {
             bail!("led.disabled_devices must be sorted and unique");
@@ -208,8 +236,22 @@ impl LedSettings {
         if let Some(game_mode) = patch.game_mode {
             next.game_mode = game_mode;
         }
+        // One light mode at a time: turning one on turns the other off
+        // (both on in one patch is refused by `validate`).
         if let Some(white) = patch.white {
             next.white = white;
+            if white {
+                next.full_brightness = false;
+            }
+        }
+        if let Some(full) = patch.full_brightness {
+            next.full_brightness = full;
+            if full {
+                next.white = false;
+            }
+        }
+        if let Some(kelvin) = patch.white_temperature {
+            next.white_temperature = kelvin;
         }
         if let Some(devices) = &patch.white_devices {
             next.white_devices = normalized_ids(devices);
@@ -234,6 +276,8 @@ pub struct LedPatch {
     pub game_mode: Option<bool>,
     pub white: Option<bool>,
     pub white_devices: Option<Vec<String>>,
+    pub white_temperature: Option<u16>,
+    pub full_brightness: Option<bool>,
 }
 
 impl LedPatch {
@@ -241,11 +285,15 @@ impl LedPatch {
     /// can reject a bad patch before any other setting in the same request
     /// is applied.
     pub fn validate(&self) -> Result<()> {
+        if self.white == Some(true) && self.full_brightness == Some(true) {
+            bail!("led.white and led.full_brightness cannot both be turned on");
+        }
         validate_led_values(
             self.brightness,
             self.rate_hz,
             self.disabled_devices.as_deref(),
             self.white_devices.as_deref(),
+            self.white_temperature,
         )
     }
 
@@ -259,7 +307,15 @@ fn validate_led_values(
     rate_hz: Option<u8>,
     devices: Option<&[String]>,
     white_devices: Option<&[String]>,
+    white_temperature: Option<u16>,
 ) -> Result<()> {
+    if white_temperature
+        .is_some_and(|value| !(WHITE_TEMPERATURE_MIN_K..=WHITE_TEMPERATURE_MAX_K).contains(&value))
+    {
+        bail!(
+            "led.white_temperature must be {WHITE_TEMPERATURE_MIN_K}..={WHITE_TEMPERATURE_MAX_K}"
+        );
+    }
     if brightness.is_some_and(|value| value > BRIGHTNESS_MAX) {
         bail!("led.brightness must be 0..={BRIGHTNESS_MAX}");
     }
@@ -580,6 +636,16 @@ fn recover_led(raw: &serde_json::Value) -> LedSettings {
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let white_devices = recover_ids(object.get("white_devices"), MAX_WHITE_DEVICES);
+    let white_temperature = object
+        .get("white_temperature")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|value| (WHITE_TEMPERATURE_MIN_K..=WHITE_TEMPERATURE_MAX_K).contains(value))
+        .unwrap_or(defaults.white_temperature);
+    let full_brightness = object
+        .get("full_brightness")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     LedSettings {
         enabled,
         mode,
@@ -590,6 +656,8 @@ fn recover_led(raw: &serde_json::Value) -> LedSettings {
         game_mode,
         white,
         white_devices,
+        white_temperature,
+        full_brightness,
     }
 }
 
@@ -1070,6 +1138,8 @@ mod tests {
                 game_mode: None,
                 white: None,
                 white_devices: None,
+                white_temperature: None,
+                full_brightness: None,
             })
             .unwrap();
         assert!(!next.off_when_display_off);
@@ -1265,8 +1335,51 @@ mod tests {
         assert!(store.led_reset_reason().is_none(), "no repair");
         assert!(!store.led().white);
         assert!(store.led().white_devices.is_empty());
+        assert_eq!(store.led().white_temperature, 6500);
+        assert!(!store.led().full_brightness);
         assert_eq!(store.led().brightness, 40);
         assert_eq!(std::fs::read(&path).unwrap(), old, "file not rewritten");
+    }
+
+    #[test]
+    fn white_and_full_brightness_share_the_devices_and_exclude_each_other() {
+        let set = |led: &LedSettings, white, full_brightness| {
+            led.patched(&LedPatch {
+                white,
+                full_brightness,
+                ..LedPatch::default()
+            })
+        };
+        let led = LedSettings {
+            white_devices: vec!["0123456789abcdef".into()],
+            ..LedSettings::default()
+        };
+        assert!(led.effective_full_brightness_devices().is_empty());
+        let full = set(&led, None, Some(true)).unwrap();
+        assert_eq!(full.effective_full_brightness_devices(), led.white_devices);
+        assert!(full.effective_white_devices().is_empty());
+        let white = set(&full, Some(true), None).unwrap();
+        assert!(white.white && !white.full_brightness);
+        let full = set(&white, None, Some(true)).unwrap();
+        assert!(!full.white && full.full_brightness);
+        // Turning the other one off changes nothing else.
+        assert!(set(&full, Some(false), None).unwrap().full_brightness);
+        assert!(set(&led, Some(true), Some(true)).is_err());
+
+        let both = recover_led(&serde_json::json!({
+            "white": true, "full_brightness": true, "white_temperature": 9000,
+            "white_devices": ["0123456789abcdef"]
+        }));
+        assert_eq!(both.white_temperature, 6500, "out of bounds: default");
+        assert_eq!(both.effective_white_devices(), both.white_devices);
+        assert!(both.effective_full_brightness_devices().is_empty());
+        for kelvin in [2199, 6501] {
+            let patch = LedPatch {
+                white_temperature: Some(kelvin),
+                ..LedPatch::default()
+            };
+            assert!(patch.validate().is_err(), "{kelvin}");
+        }
     }
 
     #[test]
