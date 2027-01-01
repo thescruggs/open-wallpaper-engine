@@ -67,6 +67,8 @@ Item {
     QtObject {
         id: playlistController
         property var names: ["Evening", "Work & Play"]
+        // The picker lists these: every playlist but the built-in "All".
+        readonly property var editableNames: names
         property string errorMessage: ""
         property var members: ({ "Evening": ["100"], "Work & Play": [] })
         signal changed()

@@ -257,8 +257,8 @@ build_playlist_boundary
 # --- Scenario 1: import contract and definition validation ---------------
 start_daemon
 call_daemon health >/dev/null
-[[ "$(jq -r '.result.playlists | length' <<<"$(call_daemon playlist.list)")" == "0" ]] \
-    || fail "playlist store must start empty"
+[[ "$(jq -r '[.result.playlists[].id] | join(",")' <<<"$(call_daemon playlist.list)")" == "All" ]] \
+    || fail "playlist store must start with only the built-in All playlist"
 
 import_params='{"playlists":[
   {"title":"Legacy One","entries":["1","2"],"shuffle":false,"repeat":true,"duration_seconds":300,"transition":"none","transition_seconds":0},
@@ -267,7 +267,7 @@ import_params='{"playlists":[
 imported="$(jq -r '.result.imported' <<<"$(call_daemon playlist.import "$import_params")")"
 [[ "$imported" == "2" ]] || fail "legacy import should accept 2 playlists"
 ids="$(jq -r '[.result.playlists[].id] | sort | join(",")' <<<"$(call_daemon playlist.list)")"
-[[ "$ids" == "Legacy One,Legacy Two" ]] || fail "import ids were not derived from titles: $ids"
+[[ "$ids" == "All,Legacy One,Legacy Two" ]] || fail "import ids were not derived from titles: $ids"
 
 if call_daemon playlist.import '{"playlists":[]}' >/dev/null 2>&1; then
     fail "second import must be blocked on a non-empty store"

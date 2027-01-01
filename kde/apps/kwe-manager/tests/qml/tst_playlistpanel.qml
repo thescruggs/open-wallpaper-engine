@@ -24,6 +24,8 @@ Item {
         property var stored: ["a", "b", "c", "d"]
         property int moves: 0
         property int plays: 0
+        property bool builtInFlag: false
+        function isBuiltIn(name) { return builtInFlag }
         function entries(name) { return stored.slice() }
         function shuffle(name) { return false }
         function repeat(name) { return true }
@@ -129,6 +131,25 @@ Item {
             verify(button.activeFocus, "the focus stays")
             keyClick(Qt.Key_Space)
             verify(!panel.isActive)
+        }
+
+        // The daemon's "All" playlist: its entries follow the library.
+        function test_built_in_entries_are_read_only() {
+            controller.builtInFlag = true
+            controller.changed()
+            verify(panel.builtIn)
+            const before = controller.stored.slice()
+            const moves = controller.moves
+            keyClick(Qt.Key_Delete)
+            keyClick(Qt.Key_Down, Qt.AltModifier)
+            compare(controller.stored, before)
+            compare(controller.moves, moves)
+            verify(!findChild(list.currentItem, "moveUpButton").visible)
+            verify(!findChild(list.currentItem, "dragHandle").visible)
+            controller.builtInFlag = false
+            controller.changed()
+            verify(!panel.builtIn)
+            verify(findChild(list.currentItem, "moveUpButton").visible)
         }
 
         function test_move_up_button() {

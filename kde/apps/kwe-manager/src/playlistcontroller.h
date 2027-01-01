@@ -16,6 +16,9 @@
 class PlaylistController final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QStringList names READ names NOTIFY changed)
+    // The playlists whose wallpapers the user chooses: every one except the
+    // daemon's built-in "All", whose entry list follows the library.
+    Q_PROPERTY(QStringList editableNames READ editableNames NOTIFY changed)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY changed)
     // Daemon playback session state (playlist.status, polled while the
     // window is open). playing/activeName say which playlist runs;
@@ -29,6 +32,10 @@ class PlaylistController final : public QObject {
 public:
     explicit PlaylistController(QString socketPath, QObject *parent = nullptr);
     QStringList names() const { return m_names; }
+    QStringList editableNames() const;
+    // True for the daemon-owned "All" playlist: its settings can change,
+    // its entries and its existence cannot.
+    Q_INVOKABLE bool isBuiltIn(const QString &name) const;
     QString errorMessage() const { return m_error; }
     bool playing() const { return m_playing; }
     QString activeName() const;

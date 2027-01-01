@@ -138,6 +138,10 @@ risk require confirmation.
 ### Playlists and displays
 
 - Playlist editing supports drag-and-drop plus keyboard Move up/down actions.
+- "All" is built in: it always holds every installed wallpaper, so it shows
+  its playback settings and its entries but no Add, Delete, reorder, or
+  remove controls, and it is not offered where a wallpaper is added to a
+  playlist. Custom playlists sit after it.
 - Show total duration, transition, shuffle/repeat behavior, and unavailable or
   quarantined entries before save.
 - Display overview mirrors the physical layout reported by Plasma and identifies

@@ -161,6 +161,46 @@ private slots:
         QTRY_VERIFY(m_daemon.stored.isEmpty());
     }
 
+    void builtInAllKeepsItsEntriesAndCannotBeRemoved() {
+        // What the daemon lists: its built-in "All" first, then custom ones.
+        m_daemon.stored.push_back(QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("All")},
+            {QStringLiteral("title"), QStringLiteral("All")},
+            {QStringLiteral("entries"), QJsonArray{QStringLiteral("1"), QStringLiteral("2")}},
+            {QStringLiteral("shuffle"), true},
+            {QStringLiteral("repeat"), true},
+            {QStringLiteral("duration_seconds"), 300},
+            {QStringLiteral("transition"), QStringLiteral("none")},
+            {QStringLiteral("transition_seconds"), 0},
+        });
+        PlaylistController controller(m_socketPath);
+        QTRY_COMPARE(controller.names(), QStringList{QStringLiteral("All")});
+        const QString all = QStringLiteral("All");
+        QVERIFY(controller.isBuiltIn(all));
+        QVERIFY(controller.editableNames().isEmpty());
+
+        controller.create(QStringLiteral("Mine"));
+        QVERIFY(!controller.isBuiltIn(QStringLiteral("Mine")));
+        QCOMPARE(controller.editableNames(), QStringList{QStringLiteral("Mine")});
+        QTRY_COMPARE(m_daemon.stored.size(), 2);
+
+        // Entry edits and removal are refused locally.
+        controller.addMany(all, {QStringLiteral("3")});
+        controller.removeMany(all, {QStringLiteral("1")});
+        controller.removeEntry(all, QStringLiteral("2"));
+        controller.moveEntry(all, 0, 1);
+        controller.remove(all);
+        const QStringList entries{QStringLiteral("1"), QStringLiteral("2")};
+        QCOMPARE(controller.entries(all), entries);
+        QVERIFY(controller.names().contains(all));
+
+        // Playback settings still reach the daemon.
+        controller.setDurationSeconds(all, 600);
+        QTRY_COMPARE(m_daemon.stored.first().value(QStringLiteral("duration_seconds")).toInt(), 600);
+        QCOMPARE(m_daemon.stored.first().value(QStringLiteral("entries")).toArray().size(), 2);
+        QCOMPARE(m_daemon.stored.size(), 2);
+    }
+
     void batchEditsChangeManyEntriesWithOneUpsertEach() {
         PlaylistController controller(m_socketPath);
         QSignalSpy changedSpy(&controller, &PlaylistController::changed);

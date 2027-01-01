@@ -3,6 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 const MAX_ENTRIES: usize = 1024;
+/// Largest entry list one playlist may hold.
+pub const MAX_PLAYLIST_ENTRIES: usize = MAX_ENTRIES;
+/// Identity (and title) of the built-in playlist that always holds every
+/// installed, playable wallpaper. The daemon owns its entry list; only its
+/// playback settings are editable. The manager derives a new playlist's id
+/// from its title, so a hand-made "All" playlist from before the built-in
+/// existed already carries this id and is adopted with its settings.
+pub const BUILTIN_ALL_PLAYLIST_ID: &str = "All";
 const MAX_PLAYLISTS: usize = 256;
 const MAX_STORE_BYTES: u64 = 4 * 1024 * 1024;
 const MIN_DURATION_SECONDS: u32 = 10;

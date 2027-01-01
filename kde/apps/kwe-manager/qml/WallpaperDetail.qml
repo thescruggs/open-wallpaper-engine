@@ -128,7 +128,7 @@ Kirigami.ScrollablePage {
     // the membership bindings after an edit. The names are mirrored so the
     // menu is only rebuilt when a playlist appears or goes, not on each edit.
     property int playlistRevision: 0
-    property var playlistNames: playlistController.names.slice()
+    property var playlistNames: playlistController.editableNames.slice()
     // The wallpaper last edited from here; scopes the playlist error message.
     property string playlistEditedFor: ""
 
@@ -154,7 +154,7 @@ Kirigami.ScrollablePage {
     Connections {
         target: playlistController
         function onChanged() {
-            const names = playlistController.names.slice();
+            const names = playlistController.editableNames.slice();
             if (JSON.stringify(names) !== JSON.stringify(detailPage.playlistNames))
                 detailPage.playlistNames = names;
             detailPage.playlistRevision += 1;

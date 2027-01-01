@@ -2022,6 +2022,7 @@ fn playlist_call<T: Serialize>(
             let name = match &error {
                 SessionError::NotFound(_) => "playlist_not_found",
                 SessionError::ImportBlocked => "playlist_import_blocked",
+                SessionError::BuiltIn => "playlist_builtin",
                 SessionError::StoreUnavailable(_) => "playlist_store_unavailable",
                 SessionError::Invalid(_) => "invalid_playlist",
                 SessionError::Busy(_) => "playlist_busy",
@@ -3576,14 +3577,16 @@ mod tests {
             Some(&handle),
         );
         assert!(ok);
-        assert_eq!(result["playlists"].as_array().unwrap().len(), 1);
+        // The built-in All playlist always leads the list.
+        assert_eq!(result["playlists"].as_array().unwrap().len(), 2);
+        assert_eq!(result["playlists"][0]["id"], "All");
         let (ok, result) = process(
             r#"{"version":1,"method":"playlist.status"}"#,
             &catalog,
             Some(&handle),
         );
         assert!(ok);
-        assert_eq!(result["definitions"]["count"], 1);
+        assert_eq!(result["definitions"]["count"], 2);
         assert_eq!(result["definitions"]["store_health"], "ok");
         assert!(!result["active"].as_bool().unwrap());
     }

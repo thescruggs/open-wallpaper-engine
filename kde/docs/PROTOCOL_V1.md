@@ -26,6 +26,12 @@ a symlink or regular file at the requested path.
 
 Playlist methods (additive, API version unchanged):
 
+- The built-in playlist with id `All` always exists and is listed first.
+  Its entries are every installed, playable wallpaper (derived at startup
+  and on each rescan: survivors keep their order, new ones are appended).
+  `playlist.put` on it changes playback settings only (entries and title
+  are re-derived); `playlist.remove` on it fails with `playlist_builtin`. A
+  stored playlist that already has the id `All` is adopted with its settings.
 - `playlist.list` → `{"playlists":[...]}` — all definitions, or
   `playlist_store_unavailable` when the definitions store is corrupt.
 - `playlist.put` `{"playlist":{...}}` — validated create-or-replace upsert

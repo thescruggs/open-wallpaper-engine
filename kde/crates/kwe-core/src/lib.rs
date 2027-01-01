@@ -44,7 +44,9 @@ pub use pkg::{
     MAX_SCENE_JSON_BYTES, MAX_SCRIPT_BYTES, PkgEntry, PkgError, PkgErrorKind, PkgReader,
     asset_entry, image_entry, preflight_pkg, scene_json_entry, script_entry, video_entry,
 };
-pub use playlist::{Playlist, PlaylistStore, PlaylistTransition};
+pub use playlist::{
+    BUILTIN_ALL_PLAYLIST_ID, MAX_PLAYLIST_ENTRIES, Playlist, PlaylistStore, PlaylistTransition,
+};
 pub use playlist_runtime::{PlaylistDecision, PlaylistRuntime, PlaylistRuntimeSnapshot};
 pub use policy::{
     PlaybackAction, PlaybackPolicy, PolicyDecision, PolicyRule, PolicySnapshot, PolicyTrigger,

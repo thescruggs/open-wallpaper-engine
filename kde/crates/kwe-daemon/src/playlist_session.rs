@@ -25,8 +25,8 @@ use std::{
 };
 
 use kwe_core::{
-    Playlist, PlaylistDecision, PlaylistRuntime, PlaylistRuntimeSnapshot, PlaylistStore,
-    PlaylistTransition,
+    BUILTIN_ALL_PLAYLIST_ID, MAX_PLAYLIST_ENTRIES, Playlist, PlaylistDecision, PlaylistRuntime,
+    PlaylistRuntimeSnapshot, PlaylistStore, PlaylistTransition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -136,6 +136,8 @@ pub struct ImportSummary {
 pub enum SessionError {
     NotFound(String),
     ImportBlocked,
+    /// The built-in All playlist cannot be removed.
+    BuiltIn,
     StoreUnavailable(String),
     Invalid(String),
     Busy(String),
@@ -146,6 +148,7 @@ impl std::fmt::Display for SessionError {
         match self {
             SessionError::NotFound(detail) => write!(formatter, "not found: {detail}"),
             SessionError::ImportBlocked => write!(formatter, "playlist store is not empty"),
+            SessionError::BuiltIn => write!(formatter, "the All playlist is built in"),
             SessionError::StoreUnavailable(detail) => write!(formatter, "store: {detail}"),
             SessionError::Invalid(detail) => write!(formatter, "invalid: {detail}"),
             SessionError::Busy(detail) => write!(formatter, "session busy: {detail}"),
@@ -425,6 +428,17 @@ impl SessionRuntime {
                 eprintln!("event=playlist.store_load_error detail={error}");
                 (Vec::new(), Some(error))
             }
+        };
+        let playlists = if store_error.is_none() {
+            let normalized = with_builtin_all(playlists.clone(), &config.valid_ids);
+            if normalized != playlists
+                && let Err(error) = store.save(&normalized)
+            {
+                eprintln!("event=playlist.builtin_save_error detail={error}");
+            }
+            normalized
+        } else {
+            playlists
         };
         let (persisted_active, snapshots) = load_runtime_state(&state_dir.join(RUNTIME_STATE_FILE));
         let active = persisted_active.and_then(|id| {
@@ -1016,6 +1030,7 @@ impl SessionRuntime {
                 }
                 Ok(SessionCommand::Availability { valid_ids }) => {
                     self.valid_ids = valid_ids;
+                    self.sync_builtin_all();
                 }
                 Ok(SessionCommand::Shutdown(ack)) => {
                     // Capture the final position before the daemon exits.
@@ -1054,6 +1069,26 @@ impl SessionRuntime {
         Ok(self.playlists.clone())
     }
 
+    /// Re-derives the built-in All playlist from the current catalog and
+    /// persists it when its entry list changed (startup and rescan).
+    fn sync_builtin_all(&mut self) {
+        if self.store_error.is_some() {
+            return;
+        }
+        let updated = with_builtin_all(self.playlists.clone(), &self.valid_ids);
+        if updated == self.playlists {
+            return;
+        }
+        if let Err(error) = self.store.save(&updated) {
+            eprintln!("event=playlist.builtin_save_error detail={error}");
+        }
+        // The entry list is derived, so the in-memory copy follows the
+        // catalog even when the save failed; the next sync retries it.
+        let entries = updated.first().map_or(0, |playlist| playlist.entries.len());
+        eprintln!("event=playlist.builtin_synced entries={entries}");
+        self.playlists = updated;
+    }
+
     fn put_playlist(&mut self, playlist: Playlist) -> Result<Playlist, SessionError> {
         if let Some(error) = &self.store_error {
             return Err(SessionError::StoreUnavailable(error.clone()));
@@ -1068,16 +1103,27 @@ impl SessionRuntime {
             .cloned()
             .collect();
         updated.push(playlist.clone());
+        // A put of the built-in playlist changes its playback settings
+        // only: the entry list (and title) are re-derived here.
+        let updated = with_builtin_all(updated, &self.valid_ids);
         if let Err(error) = self.store.save(&updated) {
             return Err(SessionError::Invalid(error));
         }
+        let stored = updated
+            .iter()
+            .find(|existing| existing.id == playlist.id)
+            .cloned()
+            .unwrap_or(playlist);
         self.playlists = updated;
-        Ok(playlist)
+        Ok(stored)
     }
 
     fn remove_playlist(&mut self, id: String) -> Result<String, SessionError> {
         if let Some(error) = &self.store_error {
             return Err(SessionError::StoreUnavailable(error.clone()));
+        }
+        if id == BUILTIN_ALL_PLAYLIST_ID {
+            return Err(SessionError::BuiltIn);
         }
         if !self.playlists.iter().any(|playlist| playlist.id == id) {
             return Err(SessionError::NotFound(id));
@@ -1174,7 +1220,11 @@ impl SessionRuntime {
         if let Some(error) = &self.store_error {
             return Err(SessionError::StoreUnavailable(error.clone()));
         }
-        if !self.playlists.is_empty() {
+        if self
+            .playlists
+            .iter()
+            .any(|playlist| playlist.id != BUILTIN_ALL_PLAYLIST_ID)
+        {
             return Err(SessionError::ImportBlocked);
         }
         let mut imported = Vec::new();
@@ -1217,12 +1267,28 @@ impl SessionRuntime {
                 "playlist count exceeds safety limit".into(),
             ));
         }
+        let imported_count = imported.len();
+        // A legacy playlist titled "All" maps onto the built-in id and
+        // hands it its playback settings; otherwise the current built-in
+        // (and whatever settings it already has) is kept.
+        if !imported
+            .iter()
+            .any(|playlist| playlist.id == BUILTIN_ALL_PLAYLIST_ID)
+        {
+            imported.extend(
+                self.playlists
+                    .iter()
+                    .filter(|playlist| playlist.id == BUILTIN_ALL_PLAYLIST_ID)
+                    .cloned(),
+            );
+        }
+        let imported = with_builtin_all(imported, &self.valid_ids);
         if let Err(error) = self.store.save(&imported) {
             return Err(SessionError::Invalid(error));
         }
         self.playlists = imported;
         Ok(ImportSummary {
-            imported: self.playlists.len(),
+            imported: imported_count,
             rejected,
         })
     }
@@ -1263,6 +1329,48 @@ impl SessionRuntime {
 
 /// The wallpaper a decision wants on the output; Exhausted and NoEligible
 /// want nothing (the session never applies for them).
+/// Returns `playlists` with the built-in All playlist first and its entry
+/// list derived from `valid_ids` (every installed, playable wallpaper).
+///
+/// Entries that are still valid keep their order, so sequential playback
+/// and a restored position are stable; newly installed wallpapers are
+/// appended in id order. An empty `valid_ids` (no catalog yet, or the Steam
+/// library is not mounted) leaves the stored entries alone: the session
+/// already routes around unavailable ids, and wiping the list would throw
+/// away the playback position for a transient outage.
+fn with_builtin_all(playlists: Vec<Playlist>, valid_ids: &BTreeSet<String>) -> Vec<Playlist> {
+    let (mut builtin, others): (Vec<Playlist>, Vec<Playlist>) = playlists
+        .into_iter()
+        .partition(|playlist| playlist.id == BUILTIN_ALL_PLAYLIST_ID);
+    let mut all = builtin.pop().unwrap_or_else(|| Playlist {
+        id: BUILTIN_ALL_PLAYLIST_ID.into(),
+        title: BUILTIN_ALL_PLAYLIST_ID.into(),
+        entries: Vec::new(),
+        shuffle: true,
+        repeat: true,
+        duration_seconds: default_duration_seconds(),
+        transition: PlaylistTransition::None,
+        transition_seconds: 0,
+    });
+    all.title = BUILTIN_ALL_PLAYLIST_ID.into();
+    if !valid_ids.is_empty() {
+        let mut entries: Vec<String> = all
+            .entries
+            .iter()
+            .filter(|id| valid_ids.contains(*id))
+            .cloned()
+            .collect();
+        let present: BTreeSet<&String> = all.entries.iter().collect();
+        entries.extend(valid_ids.iter().filter(|id| !present.contains(id)).cloned());
+        entries.truncate(MAX_PLAYLIST_ENTRIES);
+        all.entries = entries;
+    }
+    let mut result = Vec::with_capacity(others.len() + 1);
+    result.push(all);
+    result.extend(others);
+    result
+}
+
 fn decision_wallpaper_id(decision: &PlaylistDecision) -> Option<&str> {
     match decision {
         PlaylistDecision::Started { wallpaper_id, .. }
@@ -2060,7 +2168,7 @@ mod tests {
         assert_eq!(summary.rejected, 0);
         let playlists = handle.list().unwrap();
         let ids: Vec<&str> = playlists.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, vec!["First", "First-2"]);
+        assert_eq!(ids, vec!["All", "First", "First-2"]);
 
         // Import into a non-empty store is blocked.
         assert!(matches!(
@@ -2104,10 +2212,96 @@ mod tests {
             "long-titled duplicates must not be dropped"
         );
         assert_eq!(summary.rejected, 0);
-        let ids: Vec<String> = handle.list().unwrap().into_iter().map(|p| p.id).collect();
+        let ids: Vec<String> = handle
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .filter(|id| id != BUILTIN_ALL_PLAYLIST_ID)
+            .collect();
         assert_eq!(ids.len(), 2);
         assert!(ids.iter().all(|id| id.len() <= 128 && !id.is_empty()));
         assert_ne!(ids[0], ids[1], "collision suffix must keep ids distinct");
+    }
+
+    #[test]
+    fn builtin_all_holds_every_valid_wallpaper_and_follows_the_catalog() {
+        let dir = temporary_state_dir("builtin-all");
+        let service = PlaylistSessionService::start(config(dir.clone(), &["2", "1"]));
+        let handle = service.handle();
+        let all = handle.list().unwrap().remove(0);
+        assert_eq!(all.id, BUILTIN_ALL_PLAYLIST_ID);
+        assert_eq!(all.title, "All");
+        assert_eq!(all.entries, vec!["1", "2"]);
+        assert!(all.shuffle && all.repeat);
+
+        // A rescan appends new wallpapers and drops removed ones, keeping
+        // the order of the survivors.
+        assert!(handle.update_availability(valid_ids(&["2", "3", "0"])));
+        let all = handle.list().unwrap().remove(0);
+        assert_eq!(all.entries, vec!["2", "0", "3"]);
+
+        // An empty catalog (library not mounted) keeps the stored list.
+        assert!(handle.update_availability(valid_ids(&[])));
+        assert_eq!(handle.list().unwrap()[0].entries, vec!["2", "0", "3"]);
+        drop(service);
+
+        // The derived list is persisted and survives a restart.
+        let service = PlaylistSessionService::start(config(dir, &[]));
+        assert_eq!(
+            service.handle().list().unwrap()[0].entries,
+            vec!["2", "0", "3"]
+        );
+    }
+
+    #[test]
+    fn builtin_all_accepts_settings_but_not_entries_or_removal() {
+        let dir = temporary_state_dir("builtin-all-edit");
+        let service = PlaylistSessionService::start(config(dir, &["1", "2"]));
+        let handle = service.handle();
+        let mut edited = Playlist::new(BUILTIN_ALL_PLAYLIST_ID.into(), "Renamed".into()).unwrap();
+        edited.add("9".into()).unwrap();
+        edited.shuffle = false;
+        edited
+            .set_timing(60, PlaylistTransition::Crossfade, 2)
+            .unwrap();
+        let stored = handle.put(edited).unwrap();
+        assert_eq!(stored.title, "All");
+        assert_eq!(stored.entries, vec!["1", "2"]);
+        assert!(!stored.shuffle);
+        assert_eq!(stored.duration_seconds, 60);
+        assert_eq!(stored.transition, PlaylistTransition::Crossfade);
+        assert!(matches!(
+            handle.remove(BUILTIN_ALL_PLAYLIST_ID.into()),
+            Err(SessionError::BuiltIn)
+        ));
+        // Custom playlists sit after it and are unaffected.
+        handle.put(daily_playlist()).unwrap();
+        let ids: Vec<String> = handle.list().unwrap().into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec!["All", "daily"]);
+        handle.remove("daily".into()).unwrap();
+    }
+
+    #[test]
+    fn builtin_all_adopts_a_hand_made_all_playlist() {
+        let dir = temporary_state_dir("builtin-all-adopt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut legacy = Playlist::new("All".into(), "All".into()).unwrap();
+        legacy.add("2".into()).unwrap();
+        legacy.add("gone".into()).unwrap();
+        legacy
+            .set_timing(120, PlaylistTransition::Crossfade, 5)
+            .unwrap();
+        PlaylistStore::new(dir.join(DEFINITIONS_FILE))
+            .save(&[daily_playlist(), legacy])
+            .unwrap();
+        let service = PlaylistSessionService::start(config(dir, &["1", "2", "3"]));
+        let playlists = service.handle().list().unwrap();
+        assert_eq!(playlists[0].id, "All");
+        assert_eq!(playlists[0].entries, vec!["2", "1", "3"]);
+        assert_eq!(playlists[0].duration_seconds, 120);
+        assert_eq!(playlists[0].transition, PlaylistTransition::Crossfade);
+        assert_eq!(playlists[1].id, "daily");
     }
 
     #[test]

@@ -94,7 +94,7 @@ Kirigami.Page {
     // Choose the wallpapers of an existing playlist (Playlists page, or
     // right after creating one).
     function beginEditing(name) {
-        if (playlistController.names.indexOf(name) < 0)
+        if (playlistController.editableNames.indexOf(name) < 0)
             return
         clearSelection()
         rangeAnchorId = ""

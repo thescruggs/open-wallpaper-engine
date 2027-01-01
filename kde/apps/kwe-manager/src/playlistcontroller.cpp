@@ -24,6 +24,9 @@ const QString MigrationFlag = QStringLiteral("playlists/migrated");
 // bounds requests; the in-flight guard keeps a daemon outage from queueing
 // one poll per interval.
 constexpr int StatusPollMilliseconds = 3000;
+// kwe_core::BUILTIN_ALL_PLAYLIST_ID: the daemon derives this playlist's
+// entries from the installed library and refuses to remove it.
+const QString BuiltInAllId = QStringLiteral("All");
 
 bool isTransition(const QString &value) {
     return value == QStringLiteral("none") || value == QStringLiteral("crossfade");
@@ -108,6 +111,19 @@ PlaylistController::PlaylistController(QString socketPath, QObject *parent)
     });
     m_statusTimer.start();
     refresh();
+}
+
+bool PlaylistController::isBuiltIn(const QString &name) const {
+    return m_ids.value(name) == BuiltInAllId;
+}
+
+QStringList PlaylistController::editableNames() const {
+    QStringList names;
+    for (const QString &name : m_names) {
+        if (!isBuiltIn(name))
+            names.push_back(name);
+    }
+    return names;
 }
 
 QString PlaylistController::activeName() const {
@@ -342,6 +358,8 @@ void PlaylistController::create(const QString &name) {
 }
 
 void PlaylistController::remove(const QString &name) {
+    if (isBuiltIn(name))
+        return;
     const QString id = m_ids.value(name);
     if (!m_names.removeOne(name))
         return;
@@ -359,7 +377,7 @@ void PlaylistController::remove(const QString &name) {
 }
 
 void PlaylistController::add(const QString &name, const QString &workshopId) {
-    if (!m_names.contains(name) || workshopId.isEmpty() || workshopId.size() > 128) {
+    if (!m_names.contains(name) || isBuiltIn(name) || workshopId.isEmpty() || workshopId.size() > 128) {
         m_error = tr("Select a valid playlist and wallpaper first.");
         emit changed();
         return;
@@ -379,7 +397,7 @@ void PlaylistController::add(const QString &name, const QString &workshopId) {
 }
 
 void PlaylistController::removeEntry(const QString &name, const QString &workshopId) {
-    if (m_entries.contains(name) && m_entries[name].removeOne(workshopId)) {
+    if (!isBuiltIn(name) && m_entries.contains(name) && m_entries[name].removeOne(workshopId)) {
         ++m_pendingEdits;
         m_client.putPlaylist(playlistObject(name));
         emit changed();
@@ -387,7 +405,7 @@ void PlaylistController::removeEntry(const QString &name, const QString &worksho
 }
 
 void PlaylistController::addMany(const QString &name, const QStringList &workshopIds) {
-    if (!m_names.contains(name)) {
+    if (!m_names.contains(name) || isBuiltIn(name)) {
         m_error = tr("Select a valid playlist and wallpaper first.");
         emit changed();
         return;
@@ -420,7 +438,7 @@ void PlaylistController::addMany(const QString &name, const QStringList &worksho
 }
 
 void PlaylistController::removeMany(const QString &name, const QStringList &workshopIds) {
-    if (!m_entries.contains(name))
+    if (!m_entries.contains(name) || isBuiltIn(name))
         return;
     const QSet<QString> doomed(workshopIds.cbegin(), workshopIds.cend());
     auto &entries = m_entries[name];
@@ -435,7 +453,7 @@ void PlaylistController::removeMany(const QString &name, const QStringList &work
 }
 
 void PlaylistController::moveEntry(const QString &name, int from, int to) {
-    if (!m_entries.contains(name))
+    if (!m_entries.contains(name) || isBuiltIn(name))
         return;
     auto &entries = m_entries[name];
     if (from < 0 || from >= entries.size() || to < 0 || to >= entries.size() || from == to)

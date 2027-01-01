@@ -25,6 +25,9 @@ Flickable {
     property int durationSeconds: 300
     property string transition: "none"
     property int transitionSeconds: 0
+    // The daemon's "All" playlist: its entries follow the library, so only
+    // the playback settings can be changed here.
+    property bool builtIn: false
 
     // Set while an entry is dragged: the list on screen is ahead of the
     // controller until the entry is dropped.
@@ -53,6 +56,7 @@ Flickable {
     function reload() {
         const name = panel.playlistName
         panel.entryIds = name !== "" ? playlistController.entries(name) : []
+        panel.builtIn = name !== "" && playlistController.isBuiltIn(name)
         panel.shuffleOn = playlistController.shuffle(name)
         panel.repeatOn = playlistController.repeat(name)
         panel.durationSeconds = playlistController.durationSeconds(name)
@@ -87,7 +91,7 @@ Flickable {
     }
 
     function moveEntry(from, to) {
-        if (to < 0 || to >= entryModel.count)
+        if (panel.builtIn || to < 0 || to >= entryModel.count)
             return
         entryList.currentIndex = from
         playlistController.moveEntry(panel.playlistName, from, to)
@@ -97,6 +101,8 @@ Flickable {
     }
 
     function removeEntry(index) {
+        if (panel.builtIn)
+            return
         const id = entryModel.get(index).value
         playlistController.removeEntry(panel.playlistName, id)
         if (entryModel.count > 0) {
@@ -234,6 +240,7 @@ Flickable {
                 }
                 Controls.Button {
                     id: addButton
+                    visible: !panel.builtIn
                     text: qsTr("Add Wallpapers…")
                     icon.name: "list-add-symbolic"
                     highlighted: !panel.hasEntries && !panel.isActive
@@ -243,6 +250,7 @@ Flickable {
                 }
                 Item { Layout.fillWidth: true }
                 Controls.ToolButton {
+                    visible: !panel.builtIn
                     text: qsTr("Delete Playlist…")
                     icon.name: "edit-delete-symbolic"
                     display: panel.width < Kirigami.Units.gridUnit * 30
@@ -352,6 +360,12 @@ Flickable {
             }
             SecondaryLabel {
                 Layout.fillWidth: true
+                visible: panel.builtIn
+                text: qsTr("Built in: always holds every installed wallpaper.")
+            }
+            SecondaryLabel {
+                Layout.fillWidth: true
+                visible: !panel.builtIn
                 text: qsTr("Alt+Up and Alt+Down move the current wallpaper, Delete removes it from the playlist.")
             }
         }
@@ -456,6 +470,7 @@ Flickable {
 
                         Kirigami.ListItemDragHandle {
                             objectName: "dragHandle"
+                            visible: !panel.builtIn
                             listItem: rowItem
                             listView: entryList
                             // The keyboard way is Alt+Up and Alt+Down.
@@ -522,6 +537,7 @@ Flickable {
                         }
                         IconButton {
                             objectName: "moveUpButton"
+                            visible: !panel.builtIn
                             text: qsTr("Move Up")
                             icon.name: "go-up-symbolic"
                             focusPolicy: Qt.NoFocus
@@ -534,6 +550,7 @@ Flickable {
                         }
                         IconButton {
                             text: qsTr("Move Down")
+                            visible: !panel.builtIn
                             icon.name: "go-down-symbolic"
                             focusPolicy: Qt.NoFocus
                             enabled: entryRow.index < entryList.count - 1
@@ -545,6 +562,7 @@ Flickable {
                         }
                         IconButton {
                             text: qsTr("Remove")
+                            visible: !panel.builtIn
                             icon.name: "list-remove-symbolic"
                             focusPolicy: Qt.NoFocus
                             Accessible.name: qsTr("Remove: %1").arg(entryRow.itemTitle)
@@ -560,8 +578,10 @@ Flickable {
             Layout.fillHeight: true
             visible: !panel.hasEntries
             icon.name: "view-media-playlist-symbolic"
-            text: qsTr("This playlist is empty")
-            explanation: qsTr("Use “Add Wallpapers…” to choose what it plays.")
+            text: panel.builtIn ? qsTr("No wallpapers installed") : qsTr("This playlist is empty")
+            explanation: panel.builtIn
+                ? qsTr("Wallpapers you subscribe to in the Workshop appear here once Steam has downloaded them.")
+                : qsTr("Use “Add Wallpapers…” to choose what it plays.")
         }
     }
 
